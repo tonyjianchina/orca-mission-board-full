@@ -39,6 +39,14 @@ def navigation_predecessors(records,current,consent):
     return generations
 
 
+def fresh_install(control):
+    # An absent preference and a deliberate revocation have the same default
+    # scope. Existing transaction history also protects build-only installs.
+    return not control.disabled() and not any(
+        os.path.lexists(control.root/name)
+        for name in ('consent.json','ledger.json','transaction.json','backups'))
+
+
 def audit(control,b=None):
     tx=control.read('transaction')
     consent=control.consent()
@@ -56,6 +64,8 @@ def audit(control,b=None):
             status.update(backoff=True,reason=failure.get('reason'),permanent=bool(failure.get('permanent')))
         status.update(state=b.classify(control.read('ledger')),version=b.version,electron=b.electron,
                       hash=b.hash,appAsarHash=b.asar,qualified=qualified(b),active=bool(row))
+        status['installDefault']=(status['qualified'] and status['state'] in ('factory','grouped-base')
+                                  and not status.get('backoff') and fresh_install(control))
         if row:
             status['navigationPredecessors']=navigation_predecessors(
                 control.read('ledger').get('records',{}).values(),row,consent)
@@ -105,7 +115,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             result=control.recover()
             return dict(audit(control),recovery=result)
     control.idle()
-    combined=mode=='enable-auto'
+    initial=mode=='install-default'
+    combined=mode=='enable-auto' or initial
     if combined:
         mode='enable'
     require(mode in ('enable','revert','verify','coordinate','auto','grant','confirm','consume'),
@@ -120,7 +131,12 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             forward=control.coordinate(b)
             return dict(audit(control,b),forward=forward)
     b=Build(control.app)
-    if combined or mode=='grant':
+    if initial:
+        require(not o.get('clearDisabled') and not o.get('upgrade') and
+                expected==b.hash and o.get('appAsarHash')==b.asar and o.get('version')==b.version and
+                audit(control,b).get('installDefault'),'default installation unavailable')
+        original_instance=control.checked_instance()
+    elif combined or mode=='grant':
         require(expected==b.hash and o.get('confirm') is True and
                 o.get('appAsarHash')==b.asar and o.get('version')==b.version and qualified(b),
                 'confirmation required')
@@ -148,7 +164,7 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             require(state=='verified',state)
         return audit(control)
     require(qualified(b),'unqualified runtime')
-    if mode=='enable':
+    if mode=='enable' and not initial:
         require(o.get('confirm') is True,'confirmation required')
     require(b.classify(control.read('ledger'))!='unrecognized-reconstructable','explicit restore required')
     upgrade=mode=='enable' and o.get('upgrade') is True
@@ -207,7 +223,9 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         # under the same lock, so failures and concurrent revocation win.
         if combined:
             require(generation==control.consent()['generation'],'authorization changed')
-            grant=control.prepare_grant(b,i)
+            if initial:
+                require(fresh_install(control) and i==original_instance,'installation changed')
+            grant=control.prepare_grant(b,i,activation='default' if initial else 'manual')
         meta.update(staleAtCommit=o.get('panels',[]),pluginInstance=dict(pluginKey=i['pluginKey'],
                     version=i['pluginVersion'],contentHash=i['pluginContentHash'],installedAt=i['installedAt']))
         state=control.commit(b,'install',candidate,token,GENERATOR,meta)

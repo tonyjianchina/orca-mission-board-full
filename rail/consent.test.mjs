@@ -13,6 +13,31 @@ test('独立客户端无法审计活动栏时，任务列表仍能传输完整�
   assert.deepEqual(JSON.parse(JSON.stringify(status)),status)
 })
 
+test('首次启动后台安装，无需打开设置或模拟点击，完成后自动检查升级',async t=>{
+  t.mock.timers.enable({apis:['setInterval']})
+  const calls=[]
+  let complete,stamp='326'
+  const initial={scope:'revoked',state:'factory',version:'1.4.326',hash:'A',
+    appAsarHash:'asar',qualified:true,installDefault:true}
+  const installed={...initial,scope:'auto-heal-mac',active:true,hash:'B',installDefault:false}
+  const rail=railController(async (mode,hash,options)=>{
+    calls.push({mode,hash,options})
+    if(mode==='audit') return initial
+    if(mode==='install-default') return new Promise(resolve=>{complete=resolve})
+    return installed
+  },()=>{},()=>stamp)
+  t.after(()=>rail.dispose())
+  assert((await rail.status()).busy)
+  assert.deepEqual(calls[1],{mode:'install-default',hash:'A',options:{version:'1.4.326',appAsarHash:'asar'}})
+  complete(installed)
+  await settle()
+  assert((await rail.status()).active)
+  stamp='327'
+  t.mock.timers.tick(60000)
+  await settle()
+  assert.deepEqual(calls.map(call=>call.mode),['audit','install-default','coordinate'])
+})
+
 test('运行中换包只在新版本通过协调检查后恢复一次，撤销后停止检查',async t=>{
   t.mock.timers.enable({apis:['setInterval']})
   const calls=[]

@@ -78,6 +78,7 @@ const messages = {
   "关闭提示": "Dismiss",
   "重试": "Retry",
   "左侧入口": "Activity bar",
+  "更多设置": "More settings",
   "切换主机": "Switch host",
   "图片预览": "Image preview",
   "上一张": "Previous image",

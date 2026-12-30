@@ -771,8 +771,12 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 .chat-document .html-preview {padding:12px;max-height:320px;overflow:auto;background:white;color:#222}
 .chat-document [hidden] {display:none!important}
 
-#railOffer {padding:9px var(--gutter);background:var(--selection);border-top:1px solid var(--line);font-size:12px}
-#railNote {flex:1 1 240px;color:var(--copy)}
+#railOffer {padding:9px var(--gutter);background:var(--selection);border-top:1px solid var(--line);font-size:12px;max-height:50vh;overflow:auto}
+#railSummary {flex:1 1 240px;line-height:1.6}
+#railMain:not(:has(> button:not([hidden]))) {display:none}
+#railMore summary {cursor:pointer;color:var(--blue);padding:5px 0}
+#railMore[open] {flex-basis:100%;order:1}
+#railNote {color:var(--copy);line-height:1.6;margin-bottom:8px;overflow-wrap:anywhere}
 #railClose {border:0;font-size:16px;color:var(--sub)}
 #railToggle {color:var(--blue)}
 #railToggle[data-problem] {color:var(--destructive,#c52c32)}

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "mission-board",
   "name": "Mission Board · 任务看板",
-  "version": "1.7.4",
-  "description": "Track agents, reply to bots and read results across paired Macs. 跨主机查看任务、回复 Bot、阅读完成结果。",
+  "version": "1.7.5",
+  "description": "Cross-Mac task board. By default, setup backs up and modifies compatible Orca.app builds for navigation and restores it after upgrades. Strict signature checks fail. 跨主机任务看板。默认备份并修改兼容的 Orca.app 以启用跳转，升级后自动恢复。严格签名校验将失败。",
   "engines": {
     "orca": ">=1.4.323"
   },

@@ -213,7 +213,7 @@ class Control:
         self.save('consent',c)
         return c
 
-    def prepare_grant(self,b,i):
+    def prepare_grant(self,b,i,activation='manual'):
         require(self.locked,'lock required')
         self.idle()
         c=self.consent()
@@ -223,7 +223,7 @@ class Control:
         highest=c.get('lastAppliedBuild')
         if not highest or newer(build,highest):
             highest=build
-        c.update(**i,scope='auto-heal-mac',baselineBuild=build,lastAppliedBuild=highest,
+        c.update(**i,scope='auto-heal-mac',activation=activation,baselineBuild=build,lastAppliedBuild=highest,
                  generation=c['generation']+1,pausedReason=None)
         return c
 

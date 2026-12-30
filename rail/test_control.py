@@ -171,6 +171,49 @@ class CombinedGrant(Fixture):
     def enable(self,**changes):
         return action(self.ctrl,'enable-auto',self.b.hash,{**self.options,**changes},check=self.check)
 
+    def install_default(self,check=None):
+        return action(self.ctrl,'install-default',self.b.hash,
+                      dict(version=self.b.version,appAsarHash=self.b.asar),check=check or self.check)
+
+    def test_default_only_on_clean_install(self):
+        self.assertTrue(audit(self.ctrl)['installDefault'])
+        installed=self.install_default()
+        self.assertTrue(installed['active'])
+        self.assertFalse(installed['installDefault'])
+        self.assertEqual(self.ctrl.consent()['activation'],'default')
+        restored=action(self.ctrl,'revoke-revert',installed['hash'])
+        self.assertFalse(restored['installDefault'])
+        with self.assertRaises(Incompatible):
+            self.install_default()
+        self.assertEqual(self.b.target.read_bytes(),self.b.raw)
+
+    def test_default_respects_stop_flag_and_build_only_history(self):
+        with self.ctrl.lock():
+            stop=self.ctrl.root/'disabled-v2'
+            stop.touch()
+        with self.assertRaises(Incompatible):
+            self.install_default()
+        self.assertTrue(stop.exists())
+        stop.unlink()
+        self.install()
+        action(self.ctrl,'revert')
+        self.assertFalse(audit(self.ctrl)['installDefault'])
+
+    def test_default_rechecks_identity_and_revocation_after_preflight(self):
+        def change_source(build,notify):
+            self.plugin['sourceOrigin']='other'
+            return self.check(build,notify)
+        with self.assertRaises(Incompatible):
+            self.install_default(change_source)
+        def revoke(build,notify):
+            with self.ctrl.lock():
+                self.ctrl.revoke()
+            return self.check(build,notify)
+        with self.assertRaises(Incompatible):
+            self.install_default(revoke)
+        self.assertEqual(self.b.target.read_bytes(),self.b.raw)
+        self.assertEqual(self.ctrl.consent()['scope'],'revoked')
+
     def test_explicit_bridge_upgrade_preserves_consent(self):
         old=self.enable()
         before=self.ctrl.consent()

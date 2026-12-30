@@ -127,15 +127,24 @@
     </aside>
   </div>
   <div class="bar" id="railOffer" hidden>
-    <span role="status" id="railNote"></span>
-    <button id="railConfirm" class="primary" aria-describedby="railNote"></button>
-    <button id="railOnce" aria-describedby="railNote"></button>
-    <button id="railRestore"></button>
-    <button id="railAuto" aria-describedby="railNote"></button>
-    <button id="railRevoke"></button>
-    <button id="railRecover"></button>
-    <button id="railRetry"></button>
-    <button id="railCancel"></button>
+    <span role="status" id="railSummary"></span>
+    <div class="bar" id="railMain">
+      <button id="railConfirm" class="primary" aria-describedby="railSummary"></button>
+      <button id="railAuto" class="primary" aria-describedby="railSummary"></button>
+      <button id="railRecover"></button>
+      <button id="railCancel"></button>
+    </div>
+    <details id="railMore">
+      <summary>更多设置</summary>
+      <div id="railNote"></div>
+      <div class="bar" id="railAdvanced">
+        <button id="railOnce" aria-describedby="railNote"></button>
+        <button id="railRestore"></button>
+        <button id="railRetry"></button>
+        <button id="railRevoke"></button>
+        <button id="railUndo"></button>
+      </div>
+    </details>
     <button id="railClose"  aria-label="关闭提示">×</button>
   </div>
   <footer>

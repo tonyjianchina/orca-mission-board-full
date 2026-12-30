@@ -290,7 +290,10 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   const ready=execute('audit').then(async info=>{
     if(disposed) return
     set(info)
-    if(info.scope==='auto-heal-mac' && info.state!=='pending-recovery') await coordinate(observed)
+    if(info.installDefault) {
+      // Keep the board usable while the isolated compatibility check runs.
+      void work('install-default')
+    } else if(info.scope==='auto-heal-mac' && info.state!=='pending-recovery') await coordinate(observed)
   }).catch(error=>set({scope:current.scope ?? null,state:'needs-diagnostic',reason:error.message,active:false}))
   return {
     dispose() {

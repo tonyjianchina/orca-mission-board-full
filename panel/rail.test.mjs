@@ -29,7 +29,7 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
   display({state:'pending-recovery',transaction:'conflict-manual-recovery'})
   assert.ok($('railRecover').hidden && $('railRestore').hidden && !$('railRevoke').hidden)
   display({hash:'A',active:false,qualified:true,state:'factory',generation:0})
-  assert.match($('railNote').textContent,/Orca.app/)
+  assert.match($('railSummary').textContent,/Orca.app/)
   assert.deepEqual(calls,[])
   await $('railClose').onclick()
   assert.deepEqual(calls,[])
@@ -41,10 +41,13 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
   await Promise.all([$('railConfirm').onclick(),$('railConfirm').onclick()])
   assert.deepEqual(calls,[['railChange',{action:'enable-auto',confirm:true,hash:'A',clearDisabled:true,generation:0}]])
   $('railToggle').click()
-  assert.match($('railNote').textContent,/Automatic recovery is on/)
+  assert.match($('railSummary').textContent,/Automatic recovery is on/)
   assert.ok($('railAuto').hidden && $('railOnce').hidden)
-  assert.equal($('railConfirm').textContent,'Revoke and restore')
-  await $('railConfirm').onclick()
+  assert.equal($('railMore').open,false)
+  assert.equal($('railMain').querySelectorAll('button:not([hidden])').length,0)
+  $('railMore').open=true
+  assert.equal($('railUndo').textContent,'Revoke and restore')
+  await $('railUndo').onclick()
   assert.deepEqual(calls[1],['railChange',{action:'revoke-revert',confirm:true,hash:'B'}])
   $('railToggle').click()
   const once={hash:'X',state:'factory',qualified:true,generation:2}
@@ -58,8 +61,8 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
   await $('railAuto').onclick()
   assert.deepEqual(calls[3],['railChange',{action:'grant',confirm:true,hash:'X',generation:2}])
   display({...once,scope:'auto-heal-mac',active:true,pausedReason:'policy changed'})
-  assert.match($('railNote').textContent,/recovery is paused/)
-  assert.match($('railNote').textContent,/Plugin source or permissions changed/)
+  assert.match($('railSummary').textContent,/recovery is paused/)
+  assert.match($('railSummary').textContent,/Plugin source or permissions changed/)
   assert.ok(!$('railAuto').hidden)
   if ($('railOffer').hidden) $('railToggle').click()
   const legacy={...once,active:true,state:'recorded-installed',capabilities:{navigationBridge:true}}
@@ -74,7 +77,8 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
     display({...legacy,version,scope:'auto-heal-mac',capabilities:{...legacy.capabilities,...caps}})
     if (version==='1.4.324') assert.match($('railNote').textContent,/does not support model switching/)
     assert.equal($('railOnce').textContent,label)
-    assert.ok(!$('railOnce').hidden && $('railOnce').classList.contains('primary') && $('railAuto').hidden)
+    assert.ok(!$('railOnce').hidden && $('railMore').contains($('railOnce')) && $('railAuto').hidden)
+    $('railMore').open=true
     await $('railOnce').onclick()
     assert.deepEqual(calls.at(-1),['railChange',{action:'upgrade',confirm:true,hash:'X',generation:2}])
     $('railToggle').click()
@@ -83,7 +87,7 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
   assert.doesNotMatch($('railNote').textContent,/Compatible builds also support/)
   assert.ok(!$('railConfirm').hidden)
   display({...legacy,version:'1.4.326'})
-  assert.equal($('railAuto').classList.contains('primary'),false)
+  assert.equal($('railAuto').classList.contains('primary'),true)
   for (const patch of [{disabled:true},{transaction:'conflict-manual-recovery'},
     {version:'1.4.324',capabilities:{navigationBridge:true,ownerWindow:true}},
     ...([true,false].map(nativePicker=>({capabilities:{navigationBridge:true,ownerWindow:true,nativePicker,readSync:true}})))]) {

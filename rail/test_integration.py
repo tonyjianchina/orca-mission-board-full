@@ -36,8 +36,11 @@ class MacClone(unittest.TestCase):
             self.assertEqual(before['hash'],source.hash)
             self.assertFalse(before['active'])
             self.assertFalse(lab.root.exists())
-            installed=action(lab,'enable-auto',before['hash'],dict(confirm=True,panels=['editor'],
-                generation=before['generation'],version=before['version'],appAsarHash=before['appAsarHash']))
+            self.assertTrue(before['installDefault'])
+            installed=action(lab,'install-default',before['hash'],dict(panels=['editor'],
+                version=before['version'],appAsarHash=before['appAsarHash']))
+            self.assertFalse(installed['installDefault'])
+            self.assertEqual(lab.consent()['activation'],'default')
             self.assertEqual(installed['scope'],'auto-heal-mac')
             self.assertFalse(action(lab,'coordinate')['forward'])
             self.assertTrue(installed['active'])
@@ -66,6 +69,7 @@ class MacClone(unittest.TestCase):
             restored=action(lab,'revoke-revert',installed['hash'])
             self.assertEqual(restored['state'],'factory' if source.base==source.factory else 'grouped-base')
             self.assertFalse(restored['active'])
+            self.assertFalse(restored['installDefault'])
             self.assertEqual(restored['scope'],'revoked')
             reverted=Build(app)
             self.assertEqual(reverted.raw,source.base)

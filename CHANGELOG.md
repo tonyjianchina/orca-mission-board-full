@@ -1,3 +1,15 @@
+# v1.7.5
+
+- 完整版首次运行时，兼容性检查通过后自动备份并修改 Orca.app，开启左侧入口、精准跳转和升级自动恢复。修改后严格签名校验会失败，可在看板中撤销并还原。
+- 保留已撤销和仅本次启用的选择。换源或权限变化可能暂停自动恢复。常用设置显示当前状态，其他操作收进「更多设置」。
+- On first use, the full edition backs up and modifies compatible Orca.app builds for the activity bar, exact navigation and upgrade recovery. Strict signature checks fail after modification. Use Revoke and restore to undo it.
+- Previous revocations and build-only choices are respected. A source or permission change can pause recovery. Advanced controls are under More settings.
+
+# v1.7.4
+
+- 完整版详情页对照展示本轮原始问题和执行结果，底部回复框保持可用。
+- The full edition shows the original question and result together and keeps the reply box in view.
+
 # v1.7.3
 
 - 更新看板后，同一 Orca 构建中已验证兼容的旧窗口可自动恢复跳转。重连期间首次点击「原会话」会等待当前窗口响应。

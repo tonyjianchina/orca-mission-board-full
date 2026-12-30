@@ -8,7 +8,9 @@ Find the tasks that need you across paired Macs. Review a bot question, reply in
 
 ## Get started
 
-Use Orca 1.4.323 or later in `/Applications/Orca.app` on macOS. In **Settings → Plugins**, install from the Git repository `https://github.com/tonyjianchina/orca-mission-board` at a published version tag, or select a local release folder. Review the permissions and approve the installation in Orca.
+**On first run, after compatibility checks, Mission Board backs up and modifies the Orca.app renderer to enable the activity bar button, exact navigation and automatic recovery. This causes strict signature verification to fail.**
+
+Use Orca 1.4.323 or later in `/Applications/Orca.app` on macOS. In **Settings → Plugins**, install from the Git repository `https://github.com/tonyjianchina/orca-mission-board-full` at a published version tag, or select a local release folder. Review the permissions and approve the installation in Orca.
 
 Click the counts at the bottom left or run **Open Mission Board**. The board follows Orca’s interface language, using Chinese for Chinese locales and English otherwise. The editor file retains its Chinese name to preserve existing workspaces.
 
@@ -27,27 +29,27 @@ The board reads sidebar preferences from the active local Orca profile and the f
 
 Agent status notifications (`agent:read`) and workspace changes trigger a refresh. The board combines bursts of events. With a visible panel or editor, it normally checks agents four seconds after collection ends, reusing bot items and assignments for up to 12 seconds on routine polls. Events, replies and manual refreshes bypass this cache. Hidden boards poll every 60 seconds. Slow or failed reads increase the interval.
 
-Normal use needs no terminal commands, package downloads or edits to Orca.app. The plugin runs as a **trusted worker** with your account’s access. It calls the bundled Orca CLI and host API to read workspaces, agents and bot items on local and paired hosts. A reply goes to the selected session through Orca. Opening the full board creates a dedicated editor file and hides that folder from the project list. Read markers, unread summaries, delivery receipts and layout preferences use plugin storage. There is no analytics service.
+Normal use needs no terminal commands or package downloads. The plugin runs as a **trusted worker** with your account’s access. It calls the bundled Orca CLI and host API to read workspaces, agents and bot items on local and paired hosts. A reply goes to the selected session through Orca. Opening the full board creates a dedicated editor file and hides that folder from the project list. Read markers, unread summaries, delivery receipts and layout preferences use plugin storage. There is no analytics service.
 
 ## Activity bar and upgrade recovery
 
-Choose **Activity bar → Install button and restore after upgrades** in the board footer. This adds the button below **Customize** in Orca's own toolbar, enables exact navigation and includes model switching on compatible builds. The red badge counts requests, then switches to orange for unread results when requests reach zero. Click to open the full board.
+Setup adds the button below **Customize** in Orca's own toolbar, enables exact navigation and includes model switching on compatible builds. The red badge counts requests, then switches to orange for unread results when requests reach zero. Click to open the full board.
 
-The embedded button replaces the separate floating helper and needs no macOS Accessibility permission. If you previously enabled only the floating button, confirm installation here. Existing recovery grants appear in the same menu.
+The embedded button replaces the separate floating helper and needs no macOS Accessibility permission. Check the status in **Activity bar & navigation** in the board footer. If checks fail, the board stays in basic mode.
 
 The plugin checks Orca on startup. With automatic recovery enabled, it checks bundle metadata every minute while running. It verifies compatible upgrades on an isolated copy before restoring the button and retries temporary verification failures up to three times. If the window loaded the old interface, save your draft and use **View → Reload** or press ⌘R.
 
 Basic mode works on Orca 1.4.323 and later. It can request a Bot chat or open the owning workspace. On a paired Mac, a CLI request only confirms dispatch. Copying links works independently. Reopening a link without a card requires exact navigation.
 
-Choose **Enable for this build only** for a single installation. Updating the plugin preserves earlier choices, including revocations. If exact navigation is already active, choose **Allow automatic recovery after upgrades** to opt in without reinstalling it.
+Choose **More settings → Enable for this build only** for a single installation. Updating the plugin preserves earlier choices, including revocations. If exact navigation is already active, choose **Turn on automatic recovery** to opt in without reinstalling it.
 
-In v1.6.3, **Original chat** asks Orca to select the chat in the window that owns its workspace or detached tab. For an older integration, open **Activity bar** and choose **Update cross-window navigation** or **Update cross-window navigation and model switching**, then **View → Reload** in the board window.
+In v1.6.3, **Original chat** asks Orca to select the chat in the window that owns its workspace or detached tab. For an older integration, open **Activity bar & navigation → More settings** and choose **Update cross-window navigation** or **Update cross-window navigation and model switching**, then **View → Reload** in the board window.
 
 Recovery requires a strictly newer Orca 1.4.x release, a qualified Electron and generator pair, matching plugin identity and permissions, and all profiles enabled. Reinstalls, downgrades or uncertain continuity pause automatic recovery. Same-version replacements and external removal require explicit action. Orca 1.5.x, 2.x and unqualified runtimes stay in basic mode. This release installs no login item or additional Bot badge patch.
 
-**Changing the renderer makes strict application signature verification fail.** Python 3.9+ verifies a temporary factory copy first. Control records and read-only backups live under `~/Library/Application Support/orca/mission-board/rail-state/`. Use **Revoke and restore** before uninstalling. Revocation survives a failed restore. A recognized grouping preference or independent badge modification is preserved and may still affect signature checks.
+**Changing the renderer makes strict application signature verification fail.** Python 3.9+ verifies a temporary factory copy first. Control records and read-only backups live under `~/Library/Application Support/orca/mission-board/rail-state/`. Use **More settings → Revoke and restore** before uninstalling. Revocation survives a failed restore. A recognized grouping preference or independent badge modification is preserved and may still affect signature checks.
 
-Exact navigation requires a fresh handshake in the originating window. Local success without a new matching remote receipt is reported as local only. A reload reminder appears once for a known stale window. The integration checks native read sync during installation and authorized recovery. Orca 1.4.324 and 1.4.326 passed isolated replay. For an existing installation, choose **Update and check read sync** when offered, then reload the window. Only uniquely matched local completions sync. If the check fails, diagnostics shows the reason and the board keeps local read receipts.
+Exact navigation requires a fresh handshake in the originating window. Local success without a new matching remote receipt is reported as local only. A reload reminder appears once for a known stale window. The integration checks native read sync during installation and authorized recovery. Orca 1.4.324 and 1.4.326 passed isolated replay. For an existing installation, choose **More settings → Update and check read sync** when offered, then reload the window. Only uniquely matched local completions sync. If the check fails, diagnostics shows the reason and the board keeps local read receipts.
 
 From the extracted plugin directory, inspect the state, resume an interrupted transaction if present, or explicitly revoke and restore offline.
 
@@ -67,9 +69,9 @@ The integration checks the native picker and session controls together. Orca 1.4
 
 Changing agents stages a selection for the next message. You can cancel the selection before sending. Orca determines which agent actually runs. Changing the owner's Bot Home chat can also change the Bot's default for new chats, automations and groups. The board asks for a second confirmation there.
 
-If cross-window navigation already works, choose **Activity bar → Update to enable model switching** and reload the window. Updating changes the renderer and invalidates strict signature verification. Basic replies remain available without this integration.
+If cross-window navigation already works, choose **Activity bar & navigation → More settings → Update to enable model switching** and reload the window. Updating changes the renderer and invalidates strict signature verification. Basic replies remain available without this integration.
 
-Version 1.7.0 requests `agent:read` for status updates. Review the plugin permissions during the upgrade. If automatic recovery is paused, review the source and permissions, then choose **Allow automatic recovery after upgrades** to opt in again. Updating navigation or the model picker alone never grants recovery.
+Version 1.7.0 requests `agent:read` for status updates. Review the plugin permissions during the upgrade. If automatic recovery is paused, review the source and permissions, then choose **Turn on automatic recovery** to opt in again. Updating navigation or the model picker alone never grants recovery.
 
 ## Copy and open a chat link
 
