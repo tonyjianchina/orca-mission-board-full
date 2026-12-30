@@ -249,9 +249,10 @@ test('等待列跨主机按开始时间升序，同一时间按最近更新排�
 test('跳转仅使用工作进程解析的会话和工作区，独立主机路由',async()=>{
   const calls = []
   const run = async (...args)=>calls.push(args)
-  await navigate(null,board.rows[1],null,run)
+  await assert.rejects(navigate(null,board.rows[1],null,run),/精准跳转未就绪/)
+  await navigate(null,board.rows[1],null,assert.fail,run)
   await navigate(null,board.rows[0],0,assert.fail,run)
-  assert.deepEqual(calls[0],['peer',['bot','chats','open','thread','--bot','a','--focus']])
+  assert.deepEqual(calls[0],['peer',board.rows[1].jump])
   assert.deepEqual(calls[1],['local',{kind:'session',id:'repo::/a',session:'worker'}])
 })
 

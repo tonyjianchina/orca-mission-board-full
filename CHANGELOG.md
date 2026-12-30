@@ -1,3 +1,10 @@
+# v1.7.6
+
+- 首次安装时遇到授权记录延迟等临时问题，自动重新检查，最多重试三次。安装完成后，仍在使用旧界面的窗口会提示重载。
+- 项目和配对会话始终按原会话定位。无法直达时，按钮旁显示安装进度或处理方法。增加 Orca 1.4.327 隔离验证。
+- Retry transient first-install failures up to three times. Prompt stale windows to reload after setup.
+- Keep exact targets for project and paired chats and show guidance beside the jump button. Added isolated coverage for Orca 1.4.327.
+
 # v1.7.5
 
 - 完整版首次运行时，兼容性检查通过后自动备份并修改 Orca.app，开启左侧入口、精准跳转和升级自动恢复。修改后严格签名校验会失败，可在看板中撤销并还原。

@@ -47,7 +47,7 @@ def instance():
         try:
             settings=json.loads(conn.execute("SELECT payload FROM profile_state_documents WHERE domain='settings'").fetchone()[0])
             require(settings['pluginSystemEnabled'] is True and key not in settings['disabledPlugins'] and
-                    settings['pluginConsents'][key]==plugin['capabilityHash'],'profile conflict')
+                    settings['pluginConsents'].get(key)==plugin['capabilityHash'],'profile conflict')
         finally:
             conn.close()
     machine=subprocess.check_output(['/usr/sbin/ioreg','-rd1','-c','IOPlatformExpertDevice'],timeout=3)

@@ -16,6 +16,20 @@
     "evidence": "evidence/1.4.326.txt",
     "additionalBuilds": [
       {
+        "orcaVersion": "1.4.327",
+        "appAsarHash": "cd04aee6e4cc5606fac3cc4576b18f5afc7d4794f9ad8cf494b13e90882b6e19",
+        "userBaseHash": "7b97e8952c467760ecce0ba93aead8f6842d5ccd0cb6adcbe2b9b86cf2f59b73",
+        "protocolFetchResult": "pass",
+        "reactEntryResult": "pass",
+        "navigationResult": "pass",
+        "coldStartResult": "pass",
+        "readSyncResult": "pass",
+        "candidateDigest": "d7a8ab3ebc4bfa6ea124853d5fc2a1e1cd7e5c4e467121ea751b7fe2ca52e601",
+        "bridgeGen": "e77684525723",
+        "testedAt": "2026-12-30",
+        "evidence": "evidence/1.4.327.txt"
+      },
+      {
         "orcaVersion": "1.4.324",
         "appAsarHash": "38dde609b9e31b39aabf0e9ea90f3f88eb97fd1c907c384d5b786235c1d5ac98",
         "userBaseHash": "bd0741dfdd6d05cf9a59508a4c9175cc29ce2c318ca8c5ad867e5a8ccc54541e",

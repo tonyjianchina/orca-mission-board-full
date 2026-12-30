@@ -39,7 +39,7 @@ The embedded button replaces the separate floating helper and needs no macOS Acc
 
 The plugin checks Orca on startup. With automatic recovery enabled, it checks bundle metadata every minute while running. It verifies compatible upgrades on an isolated copy before restoring the button and retries temporary verification failures up to three times. If the window loaded the old interface, save your draft and use **View → Reload** or press ⌘R.
 
-Basic mode works on Orca 1.4.323 and later. It can request a Bot chat or open the owning workspace. On a paired Mac, a CLI request only confirms dispatch. Copying links works independently. Reopening a link without a card requires exact navigation.
+Basic mode works on Orca 1.4.323 and later. It can open local Bot chats, copy links and open workspace-only tasks. Project and paired chats retain their exact session targets. First-time setup retries transient failures up to three times. The jump button reports setup progress, settings to check or a window reload prompt.
 
 Choose **More settings → Enable for this build only** for a single installation. Updating the plugin preserves earlier choices, including revocations. If exact navigation is already active, choose **Turn on automatic recovery** to opt in without reinstalling it.
 

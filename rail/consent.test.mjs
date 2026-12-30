@@ -155,15 +155,47 @@ test('a click can change one exact build once and can be undone',async()=>{
   assert.deepEqual(calls,[['audit',undefined],['enable','A'],['revert','B']])
 })
 
-test('no bridge needed for a Bot chat or owning workspace', async()=>{
+test('配对会话无法直达时不在对端打开工作区，本机 Bot 可以直接打开', async()=>{
   const calls = []
   const run = async (host,args)=>calls.push([host,args])
-  for (const dest of [{kind:'session',id:'repo::main',session:'s'},{kind:'chat',bot:'bot',id:'folder:b',session:'s'}]) {
-    await navigate(null,{host:'peer',jump:standardTarget(dest)},null,run)
+  const bot={kind:'chat',bot:'bot',id:'folder:b',session:'s'}
+  for (const jump of [{kind:'session',id:'folder:abc',session:'s'},{kind:'session',session:'s'},bot]) {
+    assert.equal(standardTarget(jump).session,'s')
+    const task={host:'peer',jump,children:[{jump}]}
+    await assert.rejects(navigate(null,task,null,run),/精准跳转未就绪/)
+    await assert.rejects(navigate(null,task,0,run,null,{retrying:true}),/请稍后再试/)
+    await assert.rejects(navigate(null,task,null,run,null,{active:true,capabilities:{navigationBridge:true}}),/⌘R/)
   }
-  assert.deepEqual(calls,[['peer',['worktree','activate','--worktree','id:repo::main']],
-    ['peer',['bot','chats','open','s','--bot','bot','--focus']]])
-  assert.equal(standardTarget({kind:'session',session:'s'}),null)
+  await navigate(null,{host:'local',jump:bot},null,run)
+  assert.deepEqual(calls,[['local',['bot','chats','open','s','--bot','bot','--focus']]])
+})
+
+test('首次安装遇到授权落盘延迟会复查，撤销或停用后不会补装',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  for(const stop of ['resume','revoke','dispose','cancel','permanent','disabled','busy']) {
+    let attempts=0
+    const base={state:'factory',installDefault:true,hash:'abc'}
+    const rail=railController(async mode=>{
+      if(mode==='audit') return stop==='disabled' && attempts ? {disabled:true} : base
+      if(mode==='revoke') return {scope:'revoked'}
+      assert.equal(mode,'install-default')
+      attempts++
+      if(attempts===1 || stop==='busy')
+        return {...base,error:true,reason:'profile conflict',permanent:stop==='permanent'}
+      return {active:true}
+    })
+    await rail.status()
+    await settle()
+    if(stop==='dispose') rail.dispose()
+    if(['cancel','revoke'].includes(stop)) await rail.change({action:stop,confirm:true})
+    for(let i=0;i<5;i++) {
+      t.mock.timers.tick(66000)
+      await settle()
+    }
+    assert.equal(attempts,stop==='resume'?2:stop==='busy'?4:1,stop)
+    assert.equal((await rail.status()).active,stop==='resume')
+    rail.dispose()
+  }
 })
 
 test('combined action requires current consent, qualification and build, and runs once',async()=>{

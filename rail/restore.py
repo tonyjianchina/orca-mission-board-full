@@ -64,8 +64,10 @@ def audit(control,b=None):
             status.update(backoff=True,reason=failure.get('reason'),permanent=bool(failure.get('permanent')))
         status.update(state=b.classify(control.read('ledger')),version=b.version,electron=b.electron,
                       hash=b.hash,appAsarHash=b.asar,qualified=qualified(b),active=bool(row))
-        status['installDefault']=(status['qualified'] and status['state'] in ('factory','grouped-base')
-                                  and not status.get('backoff') and fresh_install(control))
+        fresh=status['qualified'] and status['state'] in ('factory','grouped-base') and fresh_install(control)
+        status['installDefault']=fresh and not status.get('backoff')
+        if fresh and status.get('backoff') and not status.get('permanent'):
+            status['retryDefault']=True
         if row:
             status['navigationPredecessors']=navigation_predecessors(
                 control.read('ledger').get('records',{}).values(),row,consent)

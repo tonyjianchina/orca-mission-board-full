@@ -4,6 +4,7 @@
 const assert = require('node:assert/strict')
 const {createHash} = require('node:crypto')
 const signature = '8f341bf1625af60030f89b19e2bb8d66d68d9132fb154c79b2245d61368cfd5d'
+const hookSignature = '1a03b0aac35f70693afd4a568a4e1bc306541631b642871082b80797f552e49f'
 const original = [
   'Q uU Es $ Cl Gl Zr Math Sp Z Gp fhe Symbol em dU km uhe jm hU ghe K cU iU aU oU sU',
   'G jhe Ahe iB OS uB dB ZH QH eU tU dH vU phe lU AS useLocalMissionBoardRail To',
@@ -53,9 +54,14 @@ module.exports = function components(source,load) {
     pos = end
   }
   normalized += code.slice(pos)
-  assert.equal(createHash('sha256').update(normalized).digest('hex'),signature,'活动栏组件逻辑变化')
-  assert.equal(names.length,original.length)
-  const bindings = original.map((name,i)=>{
+  const digest = createHash('sha256').update(normalized).digest('hex')
+  // 1.4.327 extracts the ZH subscription and QH snapshot into one hook.
+  // The remaining bindings and component logic are identical.
+  const expected = original.slice()
+  if (digest===hookSignature) expected.splice(expected.indexOf('ZH'),2,'QH')
+  else assert.equal(digest,signature,'活动栏组件逻辑变化')
+  assert.equal(names.length,expected.length)
+  const bindings = expected.map((name,i)=>{
     if (fixed.has(name) || fixed.has(names[i])) assert.equal(names[i],name)
     return [name,names[i]]
   })

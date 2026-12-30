@@ -47,11 +47,11 @@ export function copySessionLink(board,link,write=execFileSync) {
 
 export {pairedNavigation} from './navigation-tickets.mjs'
 
-// Without the optional renderer bridge, open the Bot chat via Orca CLI
-// or the owning workspace. Never guess a tab from its title.
+// The CLI can open a local Bot chat. A project session must keep its ID
+// until a renderer in the originating window can handle it.
 export function standardTarget(dest) {
   if (dest?.kind==='chat') return {...dest,id:undefined}
-  if (dest?.kind==='session' || dest?.kind==='remote') {
+  if (dest?.kind==='remote') {
     if (!dest.id) return null
     return {kind:dest.id.startsWith('folder:')?'workspace':'worktree',id:dest.id}
   }
@@ -63,10 +63,17 @@ export function resolveNavigationTarget(task,child,bridgeUsable) {
   return bridgeUsable ? dest : standardTarget(dest)
 }
 
-export async function navigate(orca, task, child, run = cli, openPaired) {
+export async function navigate(orca, task, child, run = cli, openPaired, status={}) {
   const dest = resolveNavigationTarget(task,child,!!openPaired)
   if (!dest) throw new Error('没有可用的跳转目标')
-  if (dest.kind==='session' || (dest.kind==='chat' && dest.id)) return openPaired(task.host,dest)
+  if (!openPaired && (dest.kind==='session' || (dest.kind==='chat' && task.host!=='local'))) {
+    if (status.busy || status.retrying) throw Error('正在安装左侧入口和精准跳转，请稍后再试')
+    if (status.active && status.capabilities?.navigationBridge)
+      throw Error('请按 ⌘R 重新加载当前 Orca 窗口后再打开原会话')
+    throw Error('精准跳转未就绪，请查看看板底部的「左侧入口与精准跳转」')
+  }
+  if (dest.kind==='session' || (dest.kind==='chat' && (dest.id || task.host!=='local')))
+    return openPaired(task.host,dest)
   if (openPaired && task.host!=='local' && (['worktree','remote'].includes(dest.kind) ||
       (dest.kind==='workspace' && dest.id.startsWith('folder:')))) {
     return openPaired(task.host,dest)
@@ -82,7 +89,7 @@ export async function navigate(orca, task, child, run = cli, openPaired) {
   }
   if (dest.kind === 'chat') {
     await run(task.host,['bot','chats','open',dest.session,'--bot',dest.bot,'--focus'])
-    return task.host === 'local' ? '已请求打开会话' : '已向配对主机请求打开会话'
+    return '已请求打开会话'
   }
   if (dest.kind === 'worktree') {
     await run(task.host,['worktree','activate','--worktree','id:' + dest.id])

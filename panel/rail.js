@@ -45,8 +45,9 @@ export function railControls(request) {
   }
   function display() {
     toggle.hidden=false
-    const warn=status.error || status.state==='pending-recovery' || status.transaction==='conflict-manual-recovery'
-    toggle.textContent=tr('左侧入口与精准跳转','Activity bar & navigation')+(warn?tr(' · 需处理',' · Check setup'):'')
+    const warn=status.error || status.state==='needs-diagnostic' || status.state==='pending-recovery' || status.transaction==='conflict-manual-recovery'
+    const progress=status.retrying ? tr(' · 正在重试',' · Retrying') : status.busy ? tr(' · 正在检查',' · Checking') : ''
+    toggle.textContent=tr('左侧入口与精准跳转','Activity bar & navigation')+(progress || (warn?tr(' · 需处理',' · Check setup'):''))
     toggle.toggleAttribute('data-problem',!!warn)
     box.hidden=!shown
     if (!shown) $('railMore').open=false
@@ -113,7 +114,7 @@ export function railControls(request) {
     control('railRevoke',tr('仅撤销授权','Revoke only'),'revoke',auto||s.active||pending||s.busy)
     control('railRecover',tr('恢复原事务','Resume transaction'),'recover',pending&&!conflict)
     control('railRetry',tr('重新检查','Check again'),'retry',!s.busy)
-    control('railCancel',tr('取消检查','Cancel checks'),'cancel',s.busy && s.stage!=='commit')
+    control('railCancel',tr('取消检查','Cancel checks'),'cancel',s.retrying || (s.busy && s.stage!=='commit'))
   }
   toggle.onclick=()=>{shown=!shown;display()}
   $('railClose').onclick=()=>{

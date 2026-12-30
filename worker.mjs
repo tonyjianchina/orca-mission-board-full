@@ -25,6 +25,12 @@ export default function activate(orca) {
   const refresh = () => schedule.refresh()
   let probe=0
   const rail = railController(undefined,status=>{
+    if(!status.busy) {
+      const result=status.active ? 'active' : status.retrying ? 'retrying' : 'inactive'
+      console.info('看板入口安装',result,status.state,status.transaction || '-',
+        status.capabilities?.navigationBridge===true,status.scope || '-',
+        status.reason?.split('\n')[0].slice(0,100) || '-')
+    }
     orca.panels.post('rail-progress',status)
     if(!status.busy) void refresh()
   })
@@ -263,12 +269,11 @@ export default function activate(orca) {
     const ready=input.tickets && status.active && status.capabilities?.navigationBridge
     const dest=resolveNavigationTarget(task,input.child,ready)
     if(!ready) {
-      if(fromLink && !dest) throw Error('请先启用精准会话跳转才能打开此链接')
-      return navigate(orca,task,input.child)
+      return navigate(orca,task,input.child,undefined,undefined,status)
     }
     // Even without a worktree hint, reveal an exact Bot session in this
     // window. A CLI focus on the paired Mac would leave the user behind.
-    if (dest?.kind==='chat' && !dest.id && (task.archived || fromLink || task.host!=='local')) {
+    if (dest?.kind==='chat' && !dest.id && (task.archived || fromLink)) {
       return navigation.open(task.host,dest,ctx.panel)
     }
     return navigate(orca,task,input.child,undefined,(host,target)=>navigation.open(host,target,ctx.panel))

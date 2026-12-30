@@ -28,7 +28,7 @@ export function installationKey(root, directory = plugins) {
 }
 
 const root = import.meta.url.startsWith('file:') ? dirname(dirname(fileURLToPath(import.meta.url))) : null
-export const pluginKey = root ? installationKey(root) : null
+export let pluginKey = root ? installationKey(root) : null
 
 const run = promisify(execFile)
 
@@ -59,6 +59,7 @@ export function parseRail(stdout) {
 }
 
 async function runRail(mode,expected,options={},job={}) {
+  if (!pluginKey && root && mode==='audit') pluginKey=installationKey(root)
   if (!pluginKey || installationKey(root)!==pluginKey) throw Error('inactive')
   // restore.py explicitly targets /Applications/Orca.app. A second copy of
   // Orca must neither inspect that installation as its own nor change it.
@@ -82,7 +83,9 @@ async function runRail(mode,expected,options={},job={}) {
       job.cancelled=true
       child.kill()
     }
-    const timer=setTimeout(job.cancel,60000)
+    // The isolated preflight has its own 60s budget. Let it persist the
+    // outcome even when discovery and interpreter startup took extra time.
+    const timer=setTimeout(job.cancel,90000)
     child.stdin.on('error',()=>{})
     createInterface({input:child.stderr}).on('line',line=>{
       let stage
@@ -137,7 +140,8 @@ export function bridgeWindows(status,persist,now=Date.now) {
         if(ready) {
           if(await persist('confirm',event)) s.firstLaunchConfirmed=true
         } else if(!gen && !canNavigate(id) && !s.noticeConsumed && now()-w.since>=6000 &&
-          (s.staleAtCommit?.includes(id) || (w.gen && w.gen!==s.bridgeGen && now()-w.pulse<15000))) {
+          (s.installedAtStartup || s.staleAtCommit?.includes(id) ||
+           (w.gen && w.gen!==s.bridgeGen && now()-w.pulse<15000))) {
           if(await persist('consume',event)) {s.noticeConsumed=true;notice=true}
         }
       }
@@ -183,6 +187,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   let current={active:false,state:'checking'},job,revision=0
   let disposed=false,checking=false,timer
   let observed,retries=0
+  let startupTimer,startupAttempts=0
   const failures=new Map()
   function set(info) {
     current={...info,active:info.active??info.state==='present'}
@@ -232,6 +237,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
         const permanent=/analyzer_missing|unqualified|shape|budget|ambiguous|binding|explicit restore/.test(result.reason)
         failures.set(key,permanent?Infinity:Date.now()+60000)
       } else failures.delete(key)
+      if(mode==='install-default' && result.active && !result.error) result.installedAtStartup=true
       return set({...result,changed:!result.error})
     } catch(error) {
       if(id===revision) {
@@ -243,6 +249,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     } finally {
       if(job===task) {
         job=null
+        if(mode==='install-default' && !task.cancelled) retryStartup()
         if(!disposed) notify(current)
       }
     }
@@ -287,18 +294,42 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     void coordinate(latest)
   }
 
-  const ready=execute('audit').then(async info=>{
-    if(disposed) return
+  // A freshly started worker may see the current pointer or the profile
+  // consent before the other one has been published. Re-audit both on each
+  // attempt. Only the locked installer can authorize a first installation.
+  function retryStartup() {
+    if(disposed || current.active || current.disabled || current.permanent || current.pausedReason ||
+       current.scope==='auto-heal-mac' || current.reason==='different_host' || startupAttempts>=3) return
+    if(!current.installDefault && !current.retryDefault && current.state!=='needs-diagnostic') return
+    const delay=current.retryDefault ? 65000 : [3000,15000,65000][startupAttempts]
+    startupAttempts++
+    current.retrying=true
+    startupTimer=setTimeout(startup,delay)
+    startupTimer.unref?.()
+  }
+
+  async function startup() {
+    const id=revision
+    const info=await execute('audit').catch(error=>({
+      scope:null,state:'needs-diagnostic',reason:error.message,active:false
+    }))
+    if(disposed || id!==revision || job) return
     set(info)
     if(info.installDefault) {
-      // Keep the board usable while the isolated compatibility check runs.
       void work('install-default')
-    } else if(info.scope==='auto-heal-mac' && info.state!=='pending-recovery') await coordinate(observed)
-  }).catch(error=>set({scope:current.scope ?? null,state:'needs-diagnostic',reason:error.message,active:false}))
+    } else if(info.scope==='auto-heal-mac' && info.state!=='pending-recovery') {
+      await coordinate(observed)
+    } else {
+      retryStartup()
+      notify(current)
+    }
+  }
+  const ready=startup()
   return {
     dispose() {
       disposed=true
       revision++
+      clearTimeout(startupTimer)
       clearInterval(timer)
       timer=undefined
       if(job && !job.committing) {
@@ -313,9 +344,15 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
       const mode=input?.action
       if(mode==='cancel') {
         if(job && !job.committing) {if(job.cancel)job.cancel();else job.cancelled=true}
+        if(!job && current.retrying) {
+          clearTimeout(startupTimer)
+          revision++
+          current={...current,retrying:false}
+        }
         return current
       }
       if(mode==='retry' && !job) {
+        clearTimeout(startupTimer)
         const id=++revision
         const info=await execute('retry')
         if(id!==revision) return current
@@ -333,6 +370,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
           (enabling && (current.active || failures.get(fingerprint(current))>Date.now()))) throw Error('活动栏状态已变化，请刷新')
       if(mode==='recover' && (current.state!=='pending-recovery'||current.transaction==='conflict-manual-recovery'))
         throw Error('活动栏状态已变化，请刷新')
+      clearTimeout(startupTimer)
       if(revoke) {
         current.active=false
         if(job && !job.committing) job.cancel?.()

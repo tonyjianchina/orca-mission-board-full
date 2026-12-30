@@ -177,11 +177,19 @@ test('negative JSON still carries diagnostics, retry never grants',async()=>{
   await c.change({action:'retry'})
   assert.deepEqual(calls,['audit','retry'])
 })
-test('typed fallback and truthful paired CLI',async()=>{
+test('有会话 ID 时保留目标，纯工作区仍可用 CLI 打开',async()=>{
   const task={host:'peer',jump:{kind:'session',session:'s'},children:[{jump:{kind:'remote',id:'tree'}}]}
-  assert.equal(resolveNavigationTarget(task,null,false),null)
+  assert.equal(resolveNavigationTarget(task,null,false),task.jump)
   assert.equal(resolveNavigationTarget(task,0,false).kind,'worktree')
   assert.equal(await navigate(null,task,0,async()=>{}),'已向配对主机请求打开工作区')
+})
+test('首次安装完成后才打开的面板也能收到一次重载提示',async()=>{
+  const w=windows()
+  w.status.installedAtStartup=true
+  await w.update('later')
+  w.advance(6000)
+  assert((await w.update('later')).notice)
+  assert.equal((await w.update('later')).notice,false)
 })
 test('all terminal responses include a bilingual message and unknown errors fail',async()=>{
   const locale=readFileSync(new URL('../panel/locale.js',import.meta.url),'utf8')

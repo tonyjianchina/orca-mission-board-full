@@ -1,0 +1,10 @@
+2026-12-30 · Isolated Orca 1.4.327 · Electron 45.8.2 · generator 1.7.1
+python3 -B rail/test_loader.py
+App-Bhbx3OQ9.js 1426748 bytes on disk, via ASAR and via the Electron file protocol
+Tier A 173 modules 605 edges 65 global names
+Initial and repeated Electron file protocol loads each resolved 173 modules.
+test_entry.cjs verified 1681 dependency paths and both toolbar layouts for both keys.
+test_native.cjs passed native read replay for both plugin keys.
+Navigation passed 60 cases, 238 assertions with simulated selection receipts.
+Hidden cold start reported a missing bundled plugin manifest in the lab.
+Factory baseline, COLD_START_PASS e77684525723
