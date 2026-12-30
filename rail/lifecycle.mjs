@@ -125,6 +125,15 @@ export function bridgeWindows(status,persist,now=Date.now) {
     return w.gen===s.bridgeGen || !!(navigationOnly && s.navigationPredecessors?.includes(w.gen))
   }
   const canNavigate=(id,generation)=>usable(id,generation,true)
+  // Confirmation belongs to the installation. A different window can still
+  // be running the factory UI, even after the one-time notice was consumed.
+  function reloadEvent(id) {
+    const w=windows.get(id),s=status()
+    if (w?.mounted==null || !s.active || s.busy || s.disabled || !s.capabilities?.navigationBridge ||
+        !s.installEventId || !s.bridgeGen || canNavigate(id) || now()-w.mounted>=15000 ||
+        now()-w.since<6000) return null
+    return s.installEventId
+  }
   function update(id,gen) {
     if(!id) return Promise.resolve({})
     const w=mount(id)
@@ -150,7 +159,7 @@ export function bridgeWindows(status,persist,now=Date.now) {
     queue=promise.catch(()=>{})
     return promise
   }
-  return {usable,canNavigate,update,panels:()=>[...windows].filter(([,w])=>now()-w.mounted<15000).map(([id])=>id)}
+  return {usable,canNavigate,update,reloadEvent,panels:()=>[...windows].filter(([,w])=>now()-w.mounted<15000).map(([id])=>id)}
 }
 
 // Cache only the expensive renderer digest. Authorization and transaction

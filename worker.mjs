@@ -10,6 +10,7 @@ import {modelBridge} from './model-bridge.mjs'
 import {sessionModels} from './session-model.mjs'
 import {markdownService} from './native/client.mjs'
 import {pluginKey,railController,bridgeStatus,railStatus,botBadgeStatus} from './rail/lifecycle.mjs'
+import {windowReload} from './rail/reload.mjs'
 import {illustrationFor,imageChunk,imageInfo} from './attachments.mjs'
 
 let disposeBoard
@@ -34,7 +35,9 @@ export default function activate(orca) {
     orca.panels.post('rail-progress',status)
     if(!status.busy) void refresh()
   })
+  const reload=windowReload(rail.windows.reloadEvent)
   disposeBoard = () => {
+    reload.dispose()
     rail.dispose()
     schedule.dispose()
   }
@@ -192,8 +195,10 @@ export default function activate(orca) {
     const status=await rail.status()
     if(board && status.active && !result.ready)
       await orca.host.call('statusBar.update',bridgeStatus(board.counts,status,++probe)).catch(()=>{})
-    return result
+    return {...result,reloadEvent:rail.windows.reloadEvent(ctx.panel.id)}
   })
+  orca.panels.handle('prepareReload',reload.prepare)
+  orca.panels.handle('reloadWindow',reload.commit)
   orca.commands.register('syncRead',input=>{
     if (!input?.turns) return schedule.afterCurrent().then(()=>'已刷新任务看板')
     return serialize(async ()=>{

@@ -37,7 +37,9 @@ Setup adds the button below **Customize** in Orca's own toolbar, enables exact n
 
 The embedded button replaces the separate floating helper and needs no macOS Accessibility permission. Check the status in **Activity bar & navigation** in the board footer. If checks fail, the board stays in basic mode.
 
-The plugin checks Orca on startup. With automatic recovery enabled, it checks bundle metadata every minute while running. It verifies compatible upgrades on an isolated copy before restoring the button and retries temporary verification failures up to three times. If the window loaded the old interface, save your draft and use **View → Reload** or press ⌘R.
+The plugin checks Orca on startup. With automatic recovery enabled, it checks bundle metadata every minute while running. It verifies compatible upgrades on an isolated copy before restoring the button and retries temporary verification failures up to three times.
+
+If the activity bar is still disconnected after setup, open the board from the status bar, save your drafts and click **Reload window** at the top. The button disappears when the window connects. It uses existing macOS Accessibility access to invoke Orca’s **View → Reload**. If access is unavailable, press ⌘R. The ↻ button only refreshes task data.
 
 Basic mode works on Orca 1.4.323 and later. It can open local Bot chats, copy links and open workspace-only tasks. Project and paired chats retain their exact session targets. First-time setup retries transient failures up to three times. The jump button reports setup progress, settings to check or a window reload prompt.
 
@@ -49,7 +51,7 @@ Recovery requires a strictly newer Orca 1.4.x release, a qualified Electron and 
 
 **Changing the renderer makes strict application signature verification fail.** Python 3.9+ verifies a temporary factory copy first. Control records and read-only backups live under `~/Library/Application Support/orca/mission-board/rail-state/`. Use **More settings → Revoke and restore** before uninstalling. Revocation survives a failed restore. A recognized grouping preference or independent badge modification is preserved and may still affect signature checks.
 
-Exact navigation requires a fresh handshake in the originating window. Local success without a new matching remote receipt is reported as local only. A reload reminder appears once for a known stale window. The integration checks native read sync during installation and authorized recovery. Orca 1.4.324 and 1.4.326 passed isolated replay. For an existing installation, choose **More settings → Update and check read sync** when offered, then reload the window. Only uniquely matched local completions sync. If the check fails, diagnostics shows the reason and the board keeps local read receipts.
+Exact navigation requires a fresh handshake in the originating window. Local success without a new matching remote receipt is reported as local only. The integration checks native read sync during installation and authorized recovery. Orca 1.4.324 and 1.4.326 passed isolated replay. For an existing installation, choose **More settings → Update and check read sync** when offered, then reload the window. Only uniquely matched local completions sync. If the check fails, diagnostics shows the reason and the board keeps local read receipts.
 
 From the extracted plugin directory, inspect the state, resume an interrupted transaction if present, or explicitly revoke and restore offline.
 

@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {registerBridgeHello} from '../worker.mjs'
+import {windowReload} from './reload.mjs'
 import {bridgeWindows,bridgeStatus,parseRail,railController,targetDigestCache} from './lifecycle.mjs'
 import {pairedNavigation} from '../navigation-tickets.mjs'
 import {navigate,resolveNavigationTarget} from '../actions.mjs'
@@ -21,6 +22,40 @@ function windows(stale=[]) {
   },()=>time)
   return {...api,status,events,advance:ms=>time+=ms}
 }
+test('重载仅限仍未接通的面板，其他窗口已接通或旧提示已读也可恢复',async()=>{
+  const w=windows()
+  await w.update('A',gen)
+  await w.update('B')
+  assert.equal(w.reloadEvent('B'),null)
+  w.advance(6500)
+  assert.equal(w.reloadEvent('B'),'id')
+  assert.equal(w.reloadEvent('A'),null)
+  assert.equal(w.reloadEvent('unknown'),null)
+  w.status.busy=true
+  assert.equal(w.reloadEvent('B'),null)
+  w.status.busy=false
+  w.advance(9000)
+  assert.equal(w.reloadEvent('B'),null)
+})
+test('仅原面板能确认一次重载，撤销、重连或安装变化会中止',async()=>{
+  let event='install',pressed=0
+  const reload=windowReload(()=>event,async()=>({
+    read:async()=>pressed?'requested':'ready',confirm(){pressed++},stop(){}
+  }))
+  const ctx={panel:{id:'A'},signal:new AbortController().signal}
+  const request=async()=>({...await reload.prepare({event},ctx),confirm:true})
+  const stale=await request()
+  event=null
+  assert.equal(await reload.commit(stale,ctx),'cancelled')
+  event='install2'
+  assert.equal(await reload.commit({...await request(),confirm:false},ctx),'cancelled')
+  const input=await request()
+  assert.equal(await reload.commit(input,{...ctx,panel:{id:'B'}}),'cancelled')
+  assert.equal(pressed,0)
+  assert.equal(await reload.commit(input,ctx),'requested')
+  assert.equal(await reload.commit(input,ctx),'cancelled')
+  assert.equal(pressed,1)
+})
 test('unknown window never asks for reload, heartbeat TTL is per window and generation',async()=>{
   const w=windows()
   await w.update('A')

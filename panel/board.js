@@ -1,5 +1,6 @@
 import {t,english,locale,translateShell} from './locale.js'
 import {railControls} from './rail.js'
+import {reloadControls} from './reload.js'
 import {modelSwitcher} from './model-switcher.js'
 import {initial,select,short,lanes,fullyReplied,unansweredChoices,directoryFor} from './filter.js'
 import {$,active,button,el} from './dom.js'
@@ -328,7 +329,7 @@ async function fetchBoard(refresh=false) {
     if (english) for (const host of board.hosts) {
       if (host.id==='local') host.name = host.name.replace(/^本机(?= |$)/,'Local')
     }
-    if(board.rail?.firstLaunchConfirmed) $('railResult').hidden=true
+    if(board.rail && !board.rail.active) displayReload(null)
     displayRail(board.rail)
     lastError = ''
     render()
@@ -898,21 +899,21 @@ $('quiet').onclick = ()=>{
 }
 for (const b of $('mode').children) b.onclick = ()=>switchMode(b.dataset.mode)
 if (editor) api.document.get().catch(e=>message(e.message))
+const displayReload=reloadControls(request,()=>sending || modelControls.busy() || drafts.size>0 ||
+  detail?.picks?.some((picks,index)=>picks.size && !detail.receipts?.[index]))
 let lastReady=false
+let probing=false
 async function probeBridge() {
+  if(probing) return
+  probing=true
   try {
     const result=await request('probeBridge')
-    if(result?.confirmed || result?.inactive) $('railResult').hidden=true
-    if(result?.notice) {
-      $('railResult').textContent=english?'Reload this Orca window once with ⌘R':'请按一次 ⌘R 重新加载此 Orca 窗口'
-      $('railResult').hidden=false
-    }
+    displayReload(result?.reloadEvent)
     if(result?.ready!==lastReady) {
       lastReady=!!result?.ready
-      if(lastReady) $('railResult').hidden=true
       if(board) void fetchBoard()
     }
-  } catch {}
+  } catch {} finally {probing=false}
 }
 void probeBridge()
 setInterval(probeBridge,5000)

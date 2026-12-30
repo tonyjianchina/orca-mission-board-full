@@ -1,3 +1,10 @@
+# v1.7.7
+
+- 安装或升级后，如果当前窗口的左侧入口还没接通，从底部状态栏打开看板，保存草稿后点击顶部的「重新加载窗口」。入口接通后，按钮自动消失。
+- 按钮使用 macOS 已有的辅助功能权限调用 Orca 的「查看 → 重新加载」。看板有未发送的回复或选项、窗口切换时会取消重载。权限不足时可按 ⌘R。
+- If the activity bar hasn’t connected after installation or an upgrade, open the board from the status bar, save your drafts and click **Reload window**. The button disappears once connected.
+- The button uses existing macOS Accessibility access to invoke Orca’s **View → Reload**. Pending board replies, unsent selections or a window switch cancel the request. If access is unavailable, press ⌘R.
+
 # v1.7.6
 
 - 首次安装时遇到授权记录延迟等临时问题，自动重新检查，最多重试三次。安装完成后，仍在使用旧界面的窗口会提示重载。

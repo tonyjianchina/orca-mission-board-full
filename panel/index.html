@@ -38,6 +38,10 @@
         <button id="openSession" aria-label="打开原对话链接" hidden>打开 ↵</button>
       </div>
     </div>
+    <div id="railResult" hidden>
+      <span id="reloadHint" role="status"></span>
+      <button id="reloadWindow" aria-describedby="reloadHint"></button>
+    </div>
     <div id="issues" role="status" hidden></div>
   </header>
   <div class="content">
@@ -149,7 +153,6 @@
   </div>
   <footer>
     <button id="railToggle" hidden aria-controls="railOffer">左侧入口</button>
-    <span role="status" id="railResult" hidden></span>
     <button id="quiet" hidden></button>
     <span id="keys"><kbd>⌘ K</kbd> 查找分组　<kbd>[</kbd><kbd>]</kbd> <span id="stepLabel">切换主机</span></span>
     <time id="updated"></time>

@@ -780,7 +780,10 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 #railClose {border:0;font-size:16px;color:var(--sub)}
 #railToggle {color:var(--blue)}
 #railToggle[data-problem] {color:var(--destructive,#c52c32)}
-#railResult {color:var(--sub)}
+#railResult {display:flex;align-items:center;gap:10px;justify-content:space-between;
+  background:var(--selection);padding:6px 10px;margin-bottom:8px;border-radius:8px;font-size:12px}
+#reloadWindow {color:var(--paper);background:var(--ink);font-weight:600}
+#reloadWindow:hover {opacity:.88}
 :lang(en).lane.done .lane-head {flex-wrap:wrap;gap:3px 6px}
 @container board (max-width:1000px) {
   :lang(en).lane.done .lane-title {font-size:13px;gap:4px}
