@@ -6,6 +6,7 @@ import {dirname,join} from 'node:path'
 import {imageInfo,imageChunk,latestIllustration} from './attachments.mjs'
 import {build,summary,badge,syncReplies} from './model.mjs'
 import {collector,day} from './sources.mjs'
+import {taskDataReady} from './panel/health.js'
 import {initial,select,directoryFor,ownerKey,searchDirectory} from './panel/filter.js'
 import {navigate,pairedNavigation,replyHandler,showBoard} from './actions.mjs'
 import {findPython,installationKey} from './rail/lifecycle.mjs'
@@ -156,6 +157,24 @@ test('数据源异常显示过期，首次缺失有明确标识，恢复后撤�
   assert.ok(result.problems[0].at)
   assert.equal(result.data[0].agents.length,2)
   assert.equal(badge(build(result,now)).tone,'warning')
+})
+
+test('按设备 ID 隔离同步失败，同名主机互不影响，全局失败和过期快照仍锁定',async()=>{
+  const hosts = [{kind:'local',id:'local',machineName:'Mac'},{kind:'environment',id:'remote',name:'Mac'}]
+  const run = async (host,args)=>{
+    if (!host) return {hosts}
+    if (host==='remote') throw Error('remote_runtime_unavailable')
+    return {agents:[],worktrees:[],bots:[],workers:[]}
+  }
+  const read = collector({host:{call:async()=>({workspaces:[]})}},run)
+  const board = build(await read())
+  assert.ok(board.problems.length>=4)
+  assert.ok(board.problems.every(p=>p.host==='remote' && p.source))
+  assert.equal(taskDataReady(board,'local'),true)
+  assert.equal(taskDataReady(board,'remote'),false)
+  assert.equal(taskDataReady({...board,at:Date.now()-91000},'local'),false)
+  board.problems.push({label:'主机目录',code:'timeout'})
+  assert.equal(taskDataReady(board,'local'),false)
 })
 
 test('轻量刷新仍拉取 Agent，事件和手动刷新穿透事项缓存，工作区事件还更新目录',async t=>{

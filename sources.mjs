@@ -177,7 +177,7 @@ export function collector(orca, run = cli) {
     const directoryTTL = reloadDirectory ? 0 : 60000
     const problems = []
     const used = new Set()
-    async function read(key, label, fetch, ttl = 0) {
+    async function read(key, label, fetch, ttl = 0, scope) {
       used.add(key)
       const old = cache.get(key)
       if (old && Date.now() - old.at < ttl) return old.data
@@ -186,7 +186,7 @@ export function collector(orca, run = cli) {
         cache.set(key, {at: Date.now(), data})
         return data
       } catch (error) {
-        problems.push({label, code: error.code || error.message, at: old?.at || null})
+        problems.push({...scope, label, code: error.code || error.message, at: old?.at || null})
         return old?.data || []
       }
     }
@@ -217,7 +217,9 @@ export function collector(orca, run = cli) {
     const data = await Promise.all(hosts.map(async host => {
       const id = host.id
       const query = (...args) => enqueue(() => run(id, args))
-      const load = (part, label, fn, ttl) => read(id + '/' + part, host.name + ' · ' + label, fn, ttl)
+      const load = (part, label, fn, ttl) =>
+        read(id + '/' + part, host.name + ' · ' + label, fn, ttl,
+          {host:id,source:label,botSource:part.startsWith('items/')})
       const list = async (key, ...args) => required(await query(...args), key)
       const [bots, agents, trees, projects, workers] = await Promise.all([
         load('bots', 'Bot 目录', async () => (await list('bots','bot','list')).filter(b => !b.server), directoryTTL),

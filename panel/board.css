@@ -52,7 +52,7 @@ header button,footer button {border:0;color:var(--sub);font-size:12px}
 .seg {background:var(--muted);padding:3px;border-radius:8px;gap:0}
 .seg button {padding:3px 12px;border-radius:6px}
 .seg button.active {background:var(--card);color:var(--fg);box-shadow:0 1px 3px #16294318;font-weight:600}
-.tools {gap:2px;border-left:1px solid var(--hair);padding-left:8px}
+.tools {position:relative;gap:2px;border-left:1px solid var(--hair);padding-left:8px}
 #density {gap:6px}
 #density i {width:14px;height:12px;border-block:1.5px solid currentColor;display:grid;align-items:center}
 #density i:after {content:"";height:1.5px;background:currentColor}
@@ -81,7 +81,17 @@ header button,footer button {border:0;color:var(--sub);font-size:12px}
 #openSession {flex:none;padding:4px 7px;border:0;font-size:12px;color:var(--blue)}
 .search input::placeholder {color:var(--sub)}
 .filters .search {width:clamp(180px,17vw,290px)}
-#issues {padding:7px 0;overflow:auto;max-height:75px;color:color-mix(in srgb,var(--fg) 42%,#d58205);white-space:pre-line;font-size:12px}
+#issueToggle {display:flex;gap:5px;align-items:center;padding:4px 6px;color:var(--orange-ink)}
+#issueToggle span:first-child {font:16px/1 sans-serif}
+#issueToggle[aria-expanded=true] {background:var(--unread-bg)}
+#issues {
+  position:absolute;top:calc(100% + 6px);right:0;z-index:10;width:min(360px,100vw - 2 * var(--gutter));
+  background:var(--card);border:1px solid var(--line);border-radius:10px;
+  box-shadow:0 5px 24px #101c3426;padding:8px 12px;font-size:12px
+}
+#issues .bar {justify-content:space-between}
+#retryIssues {color:var(--blue)}
+#issueList {max-height:45dvh;overflow:auto;white-space:pre-line;overflow-wrap:anywhere;color:var(--sub);padding-block:5px}
 .icon { display:inline-block; flex:none; position:relative; width:16px; height:16px; color:inherit; vertical-align:middle }
 .icon::before,.icon::after { content:""; position:absolute; box-sizing:border-box }
 .mac::before,.air::before { inset:1px 0 4px; border:1.55px solid currentColor; border-radius:2.5px }
@@ -495,6 +505,7 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
   #keys {display:none}
 }
 @media(max-width:960px) {
+  #issueLabel {display:none}
   #brand {display:none}
   .filters {gap:7px;padding-bottom:7px}
   #hosts {flex-basis:100%;height:39px;gap:19px;border-bottom:1px solid var(--hair)}

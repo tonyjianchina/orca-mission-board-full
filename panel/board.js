@@ -1,4 +1,5 @@
 import {t,english,locale,translateShell} from './locale.js'
+import {taskDataReady} from './health.js'
 import {railControls} from './rail.js'
 import {reloadControls} from './reload.js'
 import {modelSwitcher} from './model-switcher.js'
@@ -269,13 +270,49 @@ function group({lane,title,rows},unread=[]) {
   box.append(head,cards)
   return box
 }
+function showIssues(open) {
+  $('issues').hidden = !open
+  $('issueToggle').setAttribute('aria-expanded',String(open))
+}
+
 function health() {
-  const errors = board?.problems.map(p=>p.label+' · '+(p.at?t('数据过期 ')+time(p.at):t('数据缺失'))+' ('+p.code+')') || []
-  if (lastError) errors.unshift(lastError)
-  if (board?.railNotice) errors.unshift(board.railNotice)
+  const errors = [lastError,board?.railNotice].filter(Boolean)
   if (board && Date.now()-board.at>90000) errors.unshift(t('数据已过期，请刷新'))
-  $('issues').textContent = errors.join('\n')
-  $('issues').hidden = !errors.length
+  const affected = new Set()
+  const groups = new Map()
+  for (const problem of board?.problems || []) {
+    const status = problem.at ? t('数据过期 ')+time(problem.at) : t('数据缺失')
+    if (!problem.host) {
+      errors.push(t(problem.label)+' · '+status+' ('+problem.code+')')
+      continue
+    }
+    affected.add(problem.host)
+    const key = JSON.stringify([problem.host,problem.code,status])
+    if (!groups.has(key)) {
+      const name = hosts.get(problem.host)?.name || problem.host
+      groups.set(key,{title:name+' · '+status+' ('+problem.code+')',sources:[]})
+    }
+    groups.get(key).sources.push(problem.botSource ? problem.source : t(problem.source || problem.label))
+  }
+  const toggle = $('issueToggle')
+  toggle.hidden = !errors.length && !affected.size
+  if (toggle.hidden) {
+    showIssues(false)
+    $('issueList').textContent = ''
+    return
+  }
+  const count = affected.size
+  let label = t('同步异常')
+  if (!errors.length) {
+    label = english ? (count===1?'1 host affected':count+' hosts affected') : count+' 台设备数据异常'
+  }
+  toggle.title = label
+  toggle.setAttribute('aria-label',label)
+  $('issueLabel').textContent = label
+  $('issueTitle').textContent = label
+  for (const group of groups.values()) errors.push(group.title+'\n'+group.sources.join(english?', ':'、'))
+  const text = errors.join('\n\n')
+  if ($('issueList').textContent!==text) $('issueList').textContent = text
 }
 function renderList() {
   hosts = new Map(board.hosts.map(h=>[h.id,{...h,short:h.id==='local'?t('本机'):h.name}]))
@@ -323,7 +360,7 @@ function render() {
 async function fetchBoard(refresh=false) {
   if (loading) { pendingLoad = true; return }
   loading = true
-  $('refresh').disabled = true
+  $('refresh').disabled = $('retryIssues').disabled = true
   try {
     board = await request('snapshot',{refresh,mode:state.mode,locale})
     if (english) for (const host of board.hosts) {
@@ -340,7 +377,7 @@ async function fetchBoard(refresh=false) {
     syncDetail()
   } finally {
     loading = false
-    $('refresh').disabled = false
+    $('refresh').disabled = $('retryIssues').disabled = false
     if (pendingLoad) {pendingLoad = false; void fetchBoard()}
   }
 }
@@ -427,7 +464,7 @@ function syncDetail() {
     $('phase').className = answered ? 'waiting' : row.lane
     $('phase').textContent = answered ? t('已回复') : lanes[row.lane]
   }
-  const blocked = stale || !!lastError || board.problems.length>0 || Date.now()-board.at>90000
+  const blocked = stale || !!lastError || !taskDataReady(board,selected.host)
   if (!blocked && $('feedback').classList.contains('sync')) feedback('')
   const readOnly = blocked || sending || !!detail.receipts.manual
   for (const b of $('children').querySelectorAll('button')) b.disabled = stale
@@ -847,6 +884,12 @@ $('jump').onclick = ()=>action('jump',{id:selected.id},$('jump'))
 $('close').onclick = ()=>closeDetail()
 document.addEventListener('keydown',event=>{
   if (event.isComposing || event.defaultPrevented) return
+  if (event.key==='Escape' && !$('issues').hidden) {
+    event.preventDefault()
+    showIssues(false)
+    $('issueToggle').focus()
+    return
+  }
   if (event.key==='Escape' && modelControls.close(true)) {event.preventDefault();return}
   if (event.target.matches('input,select')) return
   if (event.key==='Escape' && (selected || state.lane)) {
@@ -860,13 +903,16 @@ document.addEventListener('keydown',event=>{
   }
 })
 document.addEventListener('click',event=>{
+  if (event.composedPath().includes($('issues')) || event.composedPath().includes($('issueToggle'))) return
+  if (!$('issues').hidden) showIssues(false)
   // React may already have replaced the clicked SVG when the event bubbles.
   if (event.composedPath().some(node=>node.matches?.('#drawer,.card,#sidebar,button,input,select,label,dialog'))) return
   closeDetail()
 })
 $('wide').hidden = editor
 $('wide').onclick = ()=>action('wide',null,$('wide'))
-$('refresh').onclick = ()=>fetchBoard(true)
+$('issueToggle').onclick = ()=>showIssues($('issues').hidden)
+$('refresh').onclick = $('retryIssues').onclick = ()=>fetchBoard(true)
 const search = $('search')
 const openSession = $('openSession')
 search.oninput = ()=>{

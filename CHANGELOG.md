@@ -1,3 +1,10 @@
+# v1.7.8
+
+- 刷新按钮旁按设备汇总同步异常。点击警告可查看受影响的数据源、上次成功时间和错误码，并重试。恢复后提示自动消失。
+- 单台设备采集失败时，其他数据正常的设备仍可回复任务、提交选项和切换模型。
+- Sync warnings appear beside Refresh, grouped by host. Open the warning to review sources, timestamps and errors or retry. It clears on recovery.
+- Replies, answers and model changes stay available on healthy hosts when another host fails to sync.
+
 # v1.7.7
 
 - 安装或升级后，如果当前窗口的左侧入口还没接通，从底部状态栏打开看板，保存草稿后点击顶部的「重新加载窗口」。入口接通后，按钮自动消失。

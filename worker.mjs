@@ -1,4 +1,5 @@
 import {linkTarget} from './panel/session-link.js'
+import {taskDataReady} from './panel/health.js'
 import {readBridge,completionState,sameCompletion} from './read-state.mjs'
 import {collector} from './sources.mjs'
 import {createRefreshScheduler} from './refresh-scheduler.mjs'
@@ -182,7 +183,7 @@ export default function activate(orca) {
   modelRequest('switchModel',async (task,input,panel)=>{
     const valid=()=>{
       const row=find(input)
-      return !board.problems.length && Date.now()-board.at<=90000 && row.canReply &&
+      return taskDataReady(board,row.host) && row.canReply &&
         row.session===task.session && row.at===task.at && row.version===task.version &&
         row.question?.revision===task.question?.revision
     }
@@ -286,8 +287,8 @@ export default function activate(orca) {
   orca.panels.handle('jumpResult',input=>navigation.result(input.ticket))
   orca.panels.handle('mark',mark)
   orca.panels.handle('reply',async (input,ctx)=>{
-    if (board.problems.length || Date.now()-board.at>90000) throw new Error('数据不完整，请先刷新')
     const task = find(input)
+    if (!taskDataReady(board,task.host)) throw new Error('数据不完整，请先刷新')
     try {
       return await reply(task,input,ctx.panel)
     } finally {

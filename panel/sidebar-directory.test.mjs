@@ -121,7 +121,9 @@ test('面板搜索临时展开，折叠、定位、键盘切换和刷新使用�
     }
   }}
   await import('./board.js')
-  assert.equal($('issues').textContent,'')
+  assert.equal($('issueList').textContent,'')
+  assert.equal($('issues').hidden,true)
+  assert.equal($('issueToggle').hidden,true)
   assert.equal($('allCount').textContent,'10')
   assert.equal(folder().querySelector('.needs').textContent,'1')
   assert.equal(folder().querySelector('.running').textContent,'1')

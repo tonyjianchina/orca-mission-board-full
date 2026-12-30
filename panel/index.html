@@ -18,6 +18,16 @@
       <select id="machine" aria-label="筛选主机"></select>
       <div class="tools">
         <button id="density" title="切换显示密度"><i aria-hidden="true"></i><span>单行</span></button>
+        <button id="issueToggle" aria-controls="issues" aria-expanded="false" hidden>
+          <span aria-hidden="true">⚠︎</span><span id="issueLabel"></span>
+        </button>
+        <div id="issues" hidden>
+          <div class="bar">
+            <strong id="issueTitle"></strong>
+            <button id="retryIssues">重试</button>
+          </div>
+          <div id="issueList" role="status"></div>
+        </div>
         <button id="refresh" title="刷新全部主机" aria-label="刷新全部主机">↻</button>
       </div>
     </div>
@@ -42,7 +52,6 @@
       <span id="reloadHint" role="status"></span>
       <button id="reloadWindow" aria-describedby="reloadHint"></button>
     </div>
-    <div id="issues" role="status" hidden></div>
   </header>
   <div class="content">
     <aside id="sidebar" aria-label="主机、Bot 和项目" hidden>

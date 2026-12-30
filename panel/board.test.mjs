@@ -34,10 +34,12 @@ test('刷新时保留未变的卡片与焦点，详情过期后仍按最新目�
   const copies = []
   const visibility = []
   const problems = []
+  let retries = 0
   window.orca = {plugin:{
     on:(name,fn)=>events.set(name,fn),
     async request(name,input) {
       if (name==='visibility') visibility.push(input)
+      if (name==='snapshot' && input.refresh) retries++
       if (name==='snapshot') return summary({hosts:[host],rows:[row],at:Date.now(),problems},{[row.id]:row.at})
       if (name==='detail') return detail
       if (name==='copySession') { copies.push(input.link); return true }
@@ -108,14 +110,42 @@ test('刷新时保留未变的卡片与焦点，详情过期后仍按最新目�
 
   // Connectivity can change independently of the task list.
   const stillOpen=document.querySelector('.card .title')
+  assert.equal($('issueToggle').hidden,true)
+  for (const source of ['Bot 目录','Agent','项目工作区','项目']) {
+    problems.push({host:'local',source,code:'remote_runtime_unavailable'})
+  }
+  await events.get('updated')()
+  assert.equal($('issueToggle').hidden,false)
+  assert.equal($('issueLabel').textContent,'1 台设备数据异常')
+  assert.equal($('issues').hidden,true)
+  assert.equal($('send').disabled,false)
+  $('issueToggle').click()
+  assert.equal($('issues').hidden,false)
+  assert.match($('issueList').textContent,/Bot 目录、Agent、项目工作区、项目/)
+  assert.equal($('issueList').textContent.match(/remote_runtime_unavailable/g).length,1)
+  $('retryIssues').click()
+  await delay(0)
+  assert.equal(retries,1)
+  assert.equal($('issues').hidden,false)
+  $('retryIssues').dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
+  assert.equal($('issues').hidden,true)
+  assert.equal($('drawer').hidden,false)
+  problems.push({host:host.id,source:'Agent',code:'timeout',at:row.at})
+  await events.get('updated')()
+  assert.equal($('issueLabel').textContent,'2 台设备数据异常')
+  assert.equal($('send').disabled,true)
+  assert.match($('issueList').textContent,/数据过期/)
+  problems.length=0
   problems.push({label:'来源',code:'offline'})
   await events.get('updated')()
   assert.equal(document.querySelector('.card .title')===stillOpen,true)
   assert.equal($('reply').readOnly,true)
   assert.equal($('send').disabled,true)
   assert.match($('issues').textContent,/offline/)
+  $('issueToggle').click()
   problems.length=0
   await events.get('updated')()
+  assert.equal($('issueToggle').hidden,true)
   assert.equal($('issues').hidden,true)
   assert.equal($('reply').value,'草稿')
   assert.equal($('send').disabled,false)
