@@ -63,6 +63,9 @@ header button,footer button {border:0;color:var(--sub);font-size:12px}
 .label,#reveal {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #hosts button:hover {background:none;color:var(--blue)}
 #hosts button.active {color:var(--blue);font-weight:610;box-shadow:inset 0 -2px currentColor}
+.host-total {flex:none;font-size:12px;font-weight:500}
+.host-total:not(.warning) {background:var(--muted);padding:0 5px;border-radius:5px}
+.host-total.warning {color:var(--orange-ink)}
 #machine,#treeButton {display:none}
 #treeButton[aria-expanded=true] {background:var(--selection);color:var(--blue)}
 #focus {display:flex;align-items:center;min-width:0;max-width:32%;gap:2px}
@@ -502,7 +505,9 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
   .filters .search {width:155px}
 }
 @media(max-width:1050px) {
-  #hosts .badge,.aside-top kbd {display:none}
+  .aside-top kbd {display:none}
+  #hosts button {gap:5px}
+  #hosts .badge+.badge {margin-left:-2px}
   .branch button {padding-inline:6px}
   #keys {display:none}
 }

@@ -76,10 +76,42 @@ export function navigation({changeScope,showGroups}) {
       node.title = host.name
       active(node,host.id===state.host)
       node.append(icon(host.id==='all' ? 'all-hosts' : hostIcon(host.id)),el('span','label',host.name))
-      if (state.mode==='status' || state.host!=='all') badges(node,host)
+      if (host.id!=='all') {
+        node.append(el('small','host-total'))
+        badges(node,host)
+      }
       return node
     }))
     if (focused) [...tabs.children].find(b=>b.dataset.host===focused)?.focus({preventScroll:true})
+  }
+
+  // Sync can fail or recover without a change to the task rows. Keep the
+  // existing buttons and their focus while updating both host selectors.
+  function updateHostStatus(isReady) {
+    if (!options) return
+    const tabs = $('hosts')
+    let resized = false
+    for (const [index,host] of options.entries()) {
+      if (host.id==='all') continue
+      const tab = tabs.children[index]
+      const count = tab.querySelector('.host-total')
+      const warning = !isReady(host.id)
+      const text = warning ? t('同步异常') : String(host.total)
+      if (count.textContent===text) continue
+      resized = true
+      count.textContent = text
+      count.classList.toggle('warning',warning)
+      const label = [host.name,warning ? text : t('全部任务')+' '+text]
+      for (const lane of ['needs','running','unread']) {
+        if (host[lane]) label.push(lanes[lane]+' '+host[lane])
+      }
+      tab.title = label.join(' · ')
+      tab.setAttribute('aria-label',tab.title)
+      const option = $('machine').options[index]
+      option.text = host.name+' · '+text
+      option.title = tab.title
+    }
+    if (!resized) return
     const current = tabs.querySelector('.active')
     if (current.offsetLeft<tabs.scrollLeft || current.offsetLeft+current.offsetWidth>tabs.scrollLeft+tabs.clientWidth) {
       tabs.scrollLeft = current.offsetLeft - (tabs.clientWidth-current.offsetWidth)/2
@@ -350,5 +382,5 @@ export function navigation({changeScope,showGroups}) {
     }
   })
   small.addEventListener('change',renderTree)
-  return {render}
+  return {render,updateHostStatus}
 }

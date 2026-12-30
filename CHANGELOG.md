@@ -1,3 +1,8 @@
+# v1.7.10
+
+- 选中「全部主机」时，各主机标签显示任务总数、待我处理数、进行中数量和未读提示。同步异常时，受影响主机的总数位置显示「同步异常」。
+- With All hosts selected, each host tab shows its task total, review and running counts, and unread indicator. A sync warning replaces the total when that host’s data is incomplete.
+
 # v1.7.9
 
 - 同一会话的同一轮任务更新后，可继续输入自由回复。点「重读并保留草稿」查看最新详情，再发送。重读失败时草稿仍可编辑。

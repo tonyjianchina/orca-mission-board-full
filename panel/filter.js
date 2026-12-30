@@ -75,7 +75,7 @@ function hostEntries(host,entries) {
 // leaf and the board's text search. Quiet workspaces are reachable but not tasks.
 export function directoryFor(board,state) {
   const all = state.host==='all'
-  const hosts = new Map(board.hosts.map(h=>[h.id,{...h,needs:0,running:0}]))
+  const hosts = new Map(board.hosts.map(h=>[h.id,{...h,total:0,needs:0,running:0,unread:0}]))
   const owners = new Map()
   let total = 0
   for (const row of board.rows) {
@@ -83,11 +83,13 @@ export function directoryFor(board,state) {
     if (!host) continue
     const inHost = all || state.host===row.host
     const visible = !(state.hideRead && row.read)
-    if (inHost && visible && row.lane!=='quiet') total++
+    const task = visible && row.lane!=='quiet'
+    if (inHost && task) total++
     if (state.source!=='all' && state.source!==row.source) continue
+    if (task) host.total++
     const badge = row.lane==='needs' || row.lane==='running'
     if (visible && badge) host[row.lane]++
-    if (row.lane==='done' && !row.read) host.unread = (host.unread || 0)+1
+    if (row.lane==='done' && !row.read) host.unread++
     if (!inHost) continue
     const id = ownerKey(row)
     if (!owners.has(id)) {

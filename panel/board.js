@@ -294,6 +294,7 @@ function health() {
     }
     groups.get(key).sources.push(problem.botSource ? problem.source : t(problem.source || problem.label))
   }
+  nav.updateHostStatus(host=>!lastError && taskDataReady(board,host))
   const toggle = $('issueToggle')
   toggle.hidden = !errors.length && !affected.size
   if (toggle.hidden) {

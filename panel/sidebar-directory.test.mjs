@@ -55,6 +55,7 @@ test('按主机原生顺序排列，文件夹和 Bot 去重，保留同名归属
   assert.deepEqual(select(board,{...initial,owner}).groups.flatMap(g=>g.rows.map(r=>r.id)),['unread','read','b'])
   const hidden = directoryFor(board,{...initial,owner,hideRead:true})
   assert.equal(hidden.total,9)
+  assert.deepEqual(hidden.hosts.map(host=>host.total),[8,1])
   assert.equal(hidden.owners.get(owner).total,2)
   assert.deepEqual(board,before)
 })
@@ -94,13 +95,11 @@ test('缺失侧栏时按名称回退，名称与 ID 不冲突，文件夹可仅�
   assert.equal(b.id,key)
 })
 
-test('面板搜索临时展开，折叠、定位、键盘切换和刷新使用同一份 Bot 顺序',async t=>{
+async function openPanel(t,view) {
   const html = readFileSync(new URL('./index.html',import.meta.url),'utf8')
   const {window} = new JSDOM(html,{pretendToBeVisual:true})
   const {document,Option} = window
   const $ = id=>document.getElementById(id)
-  const find = selector=>$('directory').querySelector(selector)
-  const folder = ()=>find('.folder-toggle')
   const cards = ()=>[...$('board').querySelectorAll('.card')].map(card=>card.dataset.rowId)
   const matchMedia = ()=>({matches:false,addEventListener(){}})
   class ResizeObserver { observe() {} }
@@ -120,11 +119,77 @@ test('面板搜索临时展开，折叠、定位、键盘切换和刷新使用�
       if (name==='snapshot') return structuredClone(board)
     }
   }}
-  await import('./board.js')
+  await import('./board.js?'+view)
+  return {window,$,cards,board,events}
+}
+
+test('分组及状态视图下全部主机保留各机计数，切换、筛选、缺数和恢复时同步更新',async t=>{
+  const {$,cards,board,events} = await openPanel(t,'hosts')
   assert.equal($('issueList').textContent,'')
   assert.equal($('issues').hidden,true)
   assert.equal($('issueToggle').hidden,true)
   assert.equal($('allCount').textContent,'10')
+  const tab = id=>$('hosts').querySelector('[data-host="'+id+'"]')
+  const totals = ()=>[...$('hosts').querySelectorAll('.host-total')].map(node=>node.textContent)
+  const checkHostBadges = ()=>{
+    assert.equal(tab('local').querySelector('.badge.needs')?.textContent,'1')
+    assert.equal(tab('local').querySelector('.badge.running')?.textContent,'1')
+    assert.ok(tab('local').querySelector('.unread-dot'))
+    assert.equal(tab('peer').querySelector('.badge.needs'),null)
+    assert.equal(tab('peer').querySelector('.badge.running')?.textContent,'1')
+    assert.equal(tab('peer').querySelector('.unread-dot'),null)
+    assert.deepEqual(totals(),['9','1'])
+  }
+  const allCards = cards()
+  assert.equal(tab('all').querySelector('.host-total,.badge,.unread-dot'),null)
+  checkHostBadges()
+  tab('local').click()
+  checkHostBadges()
+  const localCards = cards()
+  tab('peer').click()
+  assert.deepEqual(cards(),['peer'])
+  assert.deepEqual([...localCards,...cards()].sort(),[...allCards].sort())
+  tab('all').click()
+  assert.deepEqual(cards(),allCards)
+  checkHostBadges()
+  document.querySelector('[data-mode="status"]').click()
+  checkHostBadges()
+  document.querySelector('[data-mode="group"]').click()
+  document.querySelector('[data-source="project"]').click()
+  assert.deepEqual(totals(),['1','0'])
+  assert.equal($('hosts').querySelector('.badge,.unread-dot'),null)
+  document.querySelector('[data-source="all"]').click()
+  const beforeSync = document.querySelector('.card')
+  board.problems.push({host:'peer',code:'timeout',source:'Agent',at:Date.now()-120000})
+  await events.get('updated')()
+  assert.deepEqual(totals(),['9','同步异常'])
+  assert.equal(tab('peer').querySelector('.running')?.textContent,'1')
+  assert.ok(document.querySelector('.card')===beforeSync)
+  const peerRow = board.rows.find(row=>row.host==='peer')
+  board.rows = board.rows.filter(row=>row!==peerRow)
+  board.problems = [{host:'peer',code:'remote_runtime_unavailable',source:'Agent'}]
+  await events.get('updated')()
+  assert.deepEqual(totals(),['9','同步异常'])
+  assert.match($('machine').options[2].text,/同步异常/)
+  const activeTab = tab('peer')
+  activeTab.focus()
+  board.problems.length = 0
+  await events.get('updated')()
+  assert.deepEqual(totals(),['9','0'])
+  assert.ok(document.activeElement===activeTab)
+  board.rows.push(peerRow)
+  await events.get('updated')()
+  checkHostBadges()
+  assert.equal($('machine').options[2].text,'公司 · 1')
+  board.problems = [{code:'timeout',label:'主机目录'}]
+  await events.get('updated')()
+  assert.deepEqual(totals(),['同步异常','同步异常'])
+})
+
+test('面板搜索临时展开，折叠、定位、键盘切换和刷新使用同一份 Bot 顺序',async t=>{
+  const {window,$,cards,board,events} = await openPanel(t,'directory')
+  const find = selector=>$('directory').querySelector(selector)
+  const folder = ()=>find('.folder-toggle')
   assert.equal(folder().querySelector('.needs').textContent,'1')
   assert.equal(folder().querySelector('.running').textContent,'1')
   assert.ok(folder().querySelector('.unread-dot'))
