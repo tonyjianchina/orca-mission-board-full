@@ -66,6 +66,8 @@ const messages = {
   "写下你的回复…": "Write a reply…",
   "Enter 发送，Shift + Enter 换行": "Enter to send, Shift + Enter for a new line",
   "回复": "Send",
+  "原始问题": "Original question",
+  "执行结果": "Result",
   "任务描述": "Description",
   "完成条件": "Acceptance criteria",
   "上一个结果（←）": "Previous result (←)",

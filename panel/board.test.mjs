@@ -26,6 +26,7 @@ test('刷新时保留未变的卡片与焦点，详情过期后仍按最新目�
   const row = {id:host.id+'/agent/a',host:host.id,lane:'done',at:Date.now(),title:'已完成',
     source:'project',owner:'看板',canReply:true,jump:{kind:'session',session:'a'}}
   const detail = {at:row.at,revision:null,lane:row.lane,target:'session',choices:[],receipts:{},
+    original:'原话\n<b>纯文本</b>',detail:'完整回复\n\n'+ '正文\n\n'.repeat(8)+'结尾',
     children:[{title:'子任务',jump:true}]}
   const events = new Map()
   const jumps = []
@@ -87,6 +88,20 @@ test('刷新时保留未变的卡片与焦点，详情过期后仍按最新目�
     assert.notEqual($('context').textContent,'正在读取…')
   }
   await openCard()
+  assert.equal($('original').textContent,detail.original)
+  assert.equal($('original').childElementCount,0)
+  assert.equal($('result').hidden,false)
+  assert.match($('result').textContent,/结尾/)
+  assert.equal($('background').hidden,true)
+  assert.equal($('compose').parentElement,$('drawer'))
+  delete detail.original
+  detail.detail = ''
+  row.note = '**仅有摘要**'
+  await events.get('updated')()
+  await openCard()
+  assert.equal($('original').hidden,true)
+  assert.equal($('progress').hidden,true)
+  assert.match($('result').textContent,/仅有摘要/)
   $('reply').value = '草稿'
   $('reply').oninput()
   assert.equal($('send').disabled,false)

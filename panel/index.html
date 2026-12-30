@@ -80,6 +80,7 @@
         </div>
         <div id="meta"></div>
         <div id="schedule"></div>
+        <div id="original" role="group" aria-label="原始问题" dir="auto" hidden></div>
         <div id="askCard">
           <div class="bot-native" id="nativeCard"></div>
           <div id="askAuthor" class="bar" hidden></div>
@@ -87,23 +88,10 @@
           <div id="media"></div>
           <section id="progress" hidden><h3 id="noteLabel"></h3><div id="note"></div></section>
           <div id="choices"></div>
-          <section id="compose" hidden>
-            <div id="composeHead">
-              <label for="reply" id="recipient">自由回复</label>
-              <button id="modelTrigger" aria-expanded="false" aria-haspopup="dialog" hidden></button>
-            </div>
-            <div id="modelOptions" hidden>
-              <div id="modelStatus" role="status"></div>
-              <div class="model-actions">
-                <button id="modelRefresh">刷新</button>
-                <button id="modelCancel" hidden>取消待切换</button>
-                <button id="modelApply" class="primary" hidden>确认切换</button>
-              </div>
-            </div>
-            <textarea id="reply" maxlength="2000" rows="2" placeholder="写下你的回复…" aria-describedby="notice"></textarea>
-            <div class="bar"><span id="notice">Enter 发送，Shift + Enter 换行</span><button id="send" class="primary">回复</button></div>
-          </section>
         </div>
+        <section id="result" hidden>
+          <h3><i class="signal" aria-hidden="true"></i>执行结果</h3>
+        </section>
         <div id="links"></div>
         <details id="background"><summary><i class="chev" aria-hidden="true"></i>任务描述</summary><div id="description"></div></details>
         <details id="completion"><summary><i class="chev" aria-hidden="true"></i>完成条件</summary><div id="criteria"></div></details>
@@ -118,6 +106,24 @@
         <span id="answerCount" role="status"></span>
         <button class="primary" id="submitAll" aria-describedby="answerCount" disabled>一起提交</button>
       </div>
+      <section id="compose" hidden>
+        <div id="composeHead">
+          <label for="reply" id="recipient">自由回复</label>
+          <button id="modelTrigger" aria-expanded="false" aria-haspopup="dialog" hidden></button>
+        </div>
+        <div id="modelOptions" hidden>
+          <div id="modelStatus" role="status"></div>
+          <div class="model-actions">
+            <button id="modelRefresh">刷新</button>
+            <button id="modelCancel" hidden>取消待切换</button>
+            <button id="modelApply" class="primary" hidden>确认切换</button>
+          </div>
+        </div>
+        <div id="replyBox">
+          <textarea id="reply" maxlength="2000" rows="2" placeholder="写下你的回复…" aria-describedby="notice"></textarea>
+          <div class="bar"><span id="notice">Enter 发送，Shift + Enter 换行</span><button id="send" class="primary">回复</button></div>
+        </div>
+      </section>
     </aside>
   </div>
   <div class="bar" id="railOffer" hidden>

@@ -357,8 +357,9 @@ function updatePreview(row) {
   $('schedule').replaceChildren()
   if (row.lane==='waiting' && !row.replied) $('schedule').append(startTime(row.schedule,false))
   const notes = {needs:t('待你确认'),running:t('最新进展'),waiting:t('等待原因与计划'),done:t('完成结果')}
-  const content = [detail.detail,$('description').textContent,detail.context,...detail.choices.map(d=>d.question)]
-  $('progress').hidden = !row.note || content.some(text=>text?.includes(row.note))
+  const content = [detail.original,detail.detail,$('description').textContent,detail.context,...detail.choices.map(d=>d.question)]
+  $('progress').hidden = !row.note || row.lane==='done' ||
+    content.some(text=>text?.includes(row.note))
   $('noteLabel').textContent = notes[row.lane] || ''
   documents.show($('note'),$('progress').hidden ? '' : row.note)
 }
@@ -372,6 +373,7 @@ function pendingAnswers() {
 function syncCombined(locked,hidden) {
   const answers = detail.grouped && !hidden ? pendingAnswers() : []
   $('combined').hidden = !answers.length
+  $('compose').classList.toggle('separate',answers.length>0)
   $('recipient').textContent = answers.length ? t('自由回复（单独发送）') : t('自由回复')
   if (!answers.length) return
   const count = answers.filter(answer=>answer.picks.length).length
@@ -564,6 +566,8 @@ function displayDetail(r,data,native) {
   detail = data
   data.grouped = r.canReply && data.available && unansweredChoices(data.choices,data.receipts).length>1
   data.picks ??= data.choices.map(()=>new Set())
+  $('original').textContent = data.original || ''
+  $('original').hidden = !data.original
   const context = $('context')
   const useCard = mountCard && (data.context || data.choices.length || data.images)
   context.classList.remove('markdown')
@@ -616,13 +620,18 @@ function displayDetail(r,data,native) {
   void displayImages(r,data,api,source=>nativeCard || mount(source))
   const replyCount = data.choices.length===1 && !data.choices[0].multi ? data.choices[0].replies.length : 0
   $('compose').classList.toggle('other',replyCount>0)
-  $('compose').dataset.number = replyCount ? replyCount+1 : ''
+  $('replyBox').dataset.number = replyCount ? replyCount+1 : ''
   $('reply').placeholder = replyCount ? t('其他…') : t('写下你的回复…')
-  const description = data.detail || (r.context!==data.context ? r.context : '')
+  const completed = r.lane==='done'
+  const description = data.detail || (completed && r.note) ||
+    (!data.original && r.context!==data.context ? r.context : '')
+  const section = completed ? $('result') : $('background')
+  section.append($('description'))
   documents.show($('description'),description,node=>linkTaskFiles(node,data.files,(file,button)=>{
     if (detail===data) return action('openTaskFile',{id:r.id,at:data.at,file},button)
   }))
-  $('background').hidden = !description
+  $('result').hidden = !completed || !description
+  $('background').hidden = completed || !description
   $('background').open = !data.choices.length
   documents.show($('criteria'),data.criteria)
   $('completion').hidden = !data.criteria || data.criteria===description
@@ -719,7 +728,8 @@ async function openDetail(r,trigger) {
   $('context').textContent = t('正在读取…')
   $('children').replaceChildren()
   $('choices').replaceChildren()
-  for (const id of ['combined','compose','background','completion','progress']) $(id).hidden = true
+  $('original').textContent = ''
+  for (const id of ['original','result','combined','compose','background','completion','progress']) $(id).hidden = true
   syncJump(r)
   updateReading()
   $('reply').value = drafts.get(draftKey(r)) || ''

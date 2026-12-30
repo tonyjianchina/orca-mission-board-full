@@ -61,7 +61,7 @@ test('已归档的 Bot 和项目会话按主机读原文，跳过工具事件且
         {kind:'tool',role:'assistant',text:'工具事件'},
         {kind:'message',role:'assistant',text:'  '}]}
     })
-    assert.deepEqual(calls,[[host,'agent','read','orca_session_id:'+session,'--limit','32']])
+    assert.deepEqual(calls,[[host,'agent','read','orca_session_id:'+session,'--limit','100']])
     assert.deepEqual(detail,{detail:text,files:[]})
     assert.equal(row.detail,undefined)
     assert.equal((await taskDescription(row,async()=>({orcaSessionId:'other',
@@ -69,4 +69,73 @@ test('已归档的 Bot 和项目会话按主机读原文，跳过工具事件且
     assert.match((await taskDescription({...row,note:''},async()=>{throw Error('timeout')})).detail,/无法读取/)
     assert.equal((await taskDescription({...row,id:host+'/item/'+session},assert.fail)).detail,old.note)
   }
+})
+
+test('本轮原话跨过工具和进展消息，与完整长回复一起返回，保留事项说明',async()=>{
+  const session = '12345678-abcd'
+  const original = '推送代码\n再打包'
+  const answer = '结果\n\n'+ '正文 '.repeat(7400)+'最终链接'
+  const preview = answer.replace(/\s+/g,' ').slice(0,200)
+  const entries = [
+    {kind:'message',role:'user',text:'上一轮问题'},
+    {kind:'message',role:'assistant',text:'上一轮回复'},
+    {kind:'message',role:'user',text:original},
+    {kind:'message',role:'assistant',text:'正在检查'},
+    ...Array(76).fill({kind:'tool',role:'user',text:'工具记录'}),
+    {kind:'message',role:'assistant',text:answer}
+  ]
+  const run = async (host,args)=>{
+    assert.equal(host,'peer')
+    assert.equal(args.at(-1),'100')
+    return {orcaSessionId:session,entries}
+  }
+  const row = {session,host:'peer',lane:'done',agent:'codex',detail:preview}
+  assert.deepEqual(await taskDescription(row,run),{original,detail:answer,files:[]})
+  const item = {...row,agent:null,chatPreview:preview,detail:preview+'\n\n事项说明'}
+  assert.deepEqual(await taskDescription(item,run),{original,detail:answer+'\n\n事项说明',files:[]})
+  const old = {...row,archived:true,id:'peer/agent/'+session,jump:{session}}
+  assert.equal((await taskDescription(old,run)).original,original)
+})
+
+test('同会话新追问、通知、其他事项和错误会话不与旧结果配对',async()=>{
+  const session = '12345678-abcd'
+  const row = {host:'local',session,agent:'codex',lane:'done',detail:'回复'}
+  const entries = [{role:'user',text:'问题'},{role:'assistant',text:'回复'}]
+  const run = async()=>({orcaSessionId:session,entries})
+  assert.equal((await taskDescription({...row,detail:'其他事项'},run)).original,undefined)
+  assert.equal((await taskDescription(row,async()=>({orcaSessionId:'other',entries}))).original,undefined)
+  entries.push({role:'user',text:'继续'})
+  assert.equal((await taskDescription(row,run)).original,undefined)
+  assert.deepEqual(await taskDescription({...row,lane:'running'},run),{detail:'',files:[],original:'继续'})
+  entries.push({role:'user',text:'──── From: structworker_1'},{role:'assistant',text:'回复'})
+  assert.equal((await taskDescription(row,run)).original,undefined)
+})
+
+test('共享 Bot 会话只给当前事项还原原话和短多行回复',async()=>{
+  const {build} = await import('./model.mjs')
+  const session = '12345678-abcd'
+  const now = Date.now()
+  const owner = {name:'管家',botId:'bot'}
+  const items = ['done','done','waiting','needs_you','in_progress'].map((status,index)=>({
+    status,owner,uid:'item'+index,number:index+1,title:'任务'+index,chat:{id:session},
+    closedAt:now-index,lastActivityAt:now-index,description:index ? '已完成 是' : '原事项说明'
+  }))
+  const agent = {kind:'chat',state:'done',agent:'codex',orcaSessionId:session,
+    workspace:owner.name,updatedAt:now,lastAssistantMessage:'已完成 是'}
+  const data = [{host:{id:'local'},agents:[agent],items,bots:[],projects:[],trees:[],spaces:[],workers:[]}]
+  const {rows} = build({data,problems:[]},now)
+  assert.equal(rows.length,5)
+  for (const row of rows.filter(r=>r.uid!=='item0')) {
+    let called=false
+    const value=await taskDescription(row,async()=>{called=true})
+    assert.equal(called,false)
+    assert.equal(value.original,undefined)
+    assert.equal(value.detail,row.detail)
+  }
+  const run = async()=>({orcaSessionId:session,entries:[
+    {role:'user',text:'第一条的原话'},{role:'assistant',text:'已完成\n是'}
+  ]})
+  const value = await taskDescription(rows.find(r=>r.uid==='item0'),run)
+  assert.equal(value.original,'第一条的原话')
+  assert.equal(value.detail,'已完成\n是\n\n原事项说明')
 })

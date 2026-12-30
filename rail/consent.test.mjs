@@ -4,6 +4,15 @@ import {railController} from './lifecycle.mjs'
 import {standardTarget,navigate} from '../actions.mjs'
 import {setImmediate as settle} from 'node:timers/promises'
 
+test('独立客户端无法审计活动栏时，任务列表仍能传输完整的 JSON 状态',async t=>{
+  const rail=railController(async ()=>{throw Error('different_host')})
+  t.after(()=>rail.dispose())
+  const status=await rail.status()
+  assert.equal(status.active,false)
+  assert.equal(status.reason,'different_host')
+  assert.deepEqual(JSON.parse(JSON.stringify(status)),status)
+})
+
 test('运行中换包只在新版本通过协调检查后恢复一次，撤销后停止检查',async t=>{
   t.mock.timers.enable({apis:['setInterval']})
   const calls=[]

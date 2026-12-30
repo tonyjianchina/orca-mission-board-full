@@ -1,6 +1,6 @@
 import {realpath,stat} from 'node:fs/promises'
 import {isAbsolute,join,relative} from 'node:path'
-import {agentMessage,cli,expandDetail} from './sources.mjs'
+import {agentTurn,cli,expandDetail} from './sources.mjs'
 
 // The worker owns workspace resolution. Do not resolve paired or archived
 // references against the machine displaying the board.
@@ -30,20 +30,32 @@ async function localFiles(row,text,run) {
 }
 
 export async function taskDescription(row,run=cli) {
-  if (row.archived) {
-    // Only agent rows encode a session. An item UUID must never be used as one.
-    const session = row.jump?.session
-    const body = session && row.id===row.host+'/agent/'+session
-      ? await agentMessage(row.host,session,run,true) : ''
-    const fallback = row.detail || row.note || '暂时无法读取这条任务的正文，请稍后重试。'
-    return {detail:body || fallback,files:[]}
-  }
+  // A Bot chat can host many items. Only the linked chat turn owns the
+  // transcript. An item description or a shared close note cannot identify it.
+  const session = row.archived ? row.jump?.session : row.session
+  const ownsTurn = row.archived ? row.id===row.host+'/agent/'+session :
+    row.agent || row.followUp || row.chatPreview
+  const {answer,prompt,pending} = session && ownsTurn
+    ? await agentTurn(row.host,session,run,row.archived) : {}
   let detail = row.detail || ''
-  if (row.session && detail && (row.agent || detail.split('\n\n').at(-1).length>=40)) {
-    detail = expandDetail(detail,await agentMessage(row.host,row.session,run))
+  let original
+  if (row.archived) {
+    detail = answer || detail || row.note || '暂时无法读取这条任务的正文，请稍后重试。'
+    if (answer && !pending) original = prompt
+  } else if (pending && row.lane==='running' && (row.agent || row.followUp)) {
+    original = prompt
+    detail = ''
+  } else if (answer) {
+    // Compare the chat preview alone so item notes do not invalidate a
+    // short, exact reply after the CLI has flattened its line breaks.
+    const preview = row.chatPreview || detail
+    if (preview && detail.includes(preview) && expandDetail(preview,answer)===answer) {
+      if (!pending) original = prompt
+      if (!detail.includes(answer)) detail = detail.replace(preview,()=>answer)
+    }
   }
-  detail = detail.slice(0,20000)
-  return {detail,files:await localFiles(row,detail,run).catch(()=>[])}
+  const files = await localFiles(row,detail,run).catch(()=>[])
+  return {detail,files,...(original ? {original} : {})}
 }
 
 export async function openTaskFile(row,input,run=cli) {

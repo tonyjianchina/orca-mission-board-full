@@ -291,7 +291,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     if(disposed) return
     set(info)
     if(info.scope==='auto-heal-mac' && info.state!=='pending-recovery') await coordinate(observed)
-  }).catch(error=>set({scope:current.scope,state:'needs-diagnostic',reason:error.message,active:false}))
+  }).catch(error=>set({scope:current.scope ?? null,state:'needs-diagnostic',reason:error.message,active:false}))
   return {
     dispose() {
       disposed=true

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {agentMessage,expandDetail} from './sources.mjs'
+import {agentTurn,expandDetail} from './sources.mjs'
 
 // The real task "看下代码分支有哪些": agent list only returns a 200-character
 // preview with every newline collapsed to a space, so the table cannot render.
@@ -24,7 +24,7 @@ test('完整消息与前缀对不上时保留原详情', () => {
   assert.equal(expandDetail('',full),'')
 })
 
-test('agentMessage 取到最后一条助手消息的完整原文',async()=>{
+test('agentTurn 取到最后一条助手消息的完整原文',async()=>{
   const calls = []
   const run = async (host,args) => {
     calls.push([host,...args])
@@ -35,18 +35,18 @@ test('agentMessage 取到最后一条助手消息的完整原文',async()=>{
       {kind:'message',role:'assistant',text:full}
     ]}
   }
-  assert.equal(await agentMessage('local','e2203cc0-326c-4d61-a023-13eb6c58a8c3',run),full)
-  assert.deepEqual(calls[0],['local','agent','read','orca_session_id:e2203cc0-326c-4d61-a023-13eb6c58a8c3','--limit','4'])
+  assert.equal((await agentTurn('local','e2203cc0-326c-4d61-a023-13eb6c58a8c3',run)).answer,full)
+  assert.deepEqual(calls[0],['local','agent','read','orca_session_id:e2203cc0-326c-4d61-a023-13eb6c58a8c3','--limit','100'])
 })
 
-test('agentMessage 读取失败或无有效会话时返回空串',async()=>{
+test('agentTurn 读取失败或无有效会话时不返回正文',async()=>{
   const fail = async ()=>{ throw new Error('timeout') }
-  assert.equal(await agentMessage('local','e2203cc0-326c-4d61-a023-13eb6c58a8c3',fail),'')
+  assert.equal((await agentTurn('local','e2203cc0-326c-4d61-a023-13eb6c58a8c3',fail)).answer,undefined)
   let called = false
   const records = async ()=>{ called = true; return {entries:[]} }
-  assert.equal(await agentMessage('local','not a session',records),'')
+  assert.equal((await agentTurn('local','not a session',records)).answer,undefined)
   assert.equal(called,false)
-  assert.equal(await agentMessage('local','e2203cc0-326c-4d61-a023-13eb6c58a8c3',async()=>({entries:[{role:'user',text:'只有用户'}]})),'')
+  assert.equal((await agentTurn('local','e2203cc0-326c-4d61-a023-13eb6c58a8c3',async()=>({entries:[{role:'user',text:'只有用户'}]}))).answer,undefined)
 })
 
 test('短回复只在文字完全匹配时恢复分段和列表', () => {

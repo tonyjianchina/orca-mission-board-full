@@ -227,6 +227,16 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #copySession:hover,#copySession:focus-visible {color:var(--link);background:var(--hover)}
 #title {min-width:0;font-size:clamp(18px,1.5vw,21px);font-weight:680;letter-spacing:-.012em;line-height:1.38;margin:0;user-select:text}
 #meta {line-height:1.6}
+#original {
+  width:fit-content;max-width:86%;margin:24px 0 26px auto;padding:11px 16px;
+  border-radius:16px;background:color-mix(in srgb,var(--fg) 7%,var(--bg));
+  white-space:pre-wrap;user-select:text;line-height:1.7;font-size:var(--chat-font-size,15px)
+}
+#result {margin:22px 0;--chat-font-size:15px;--chat-prose-line-height:25px}
+#result >h3 {
+  display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:16px;font-weight:650
+}
+#result .signal {display:inline-block}
 #drawer button.task-file {display:inline;background:none;border:0;padding:0;margin:0;
   font:inherit;white-space:normal;text-align:inherit;cursor:pointer;user-select:text}
 #drawer a,#drawer button.task-file {color:var(--link);text-decoration:underline;text-underline-offset:3px;
@@ -271,7 +281,7 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 .option-row span {position:relative;pointer-events:none;min-width:0}
 .option-row a {pointer-events:auto}
 .option:disabled+span {opacity:.55}
-.option b,#compose.other:before {display:grid;place-items:center;flex:none;width:18px;height:18px;
+.option b,#compose.other #replyBox:before {display:grid;place-items:center;flex:none;width:18px;height:18px;
   font-size:11px;font-weight:500;background:var(--canvas);color:var(--sub);
   border:1px solid var(--hair);border-radius:4px;box-sizing:border-box}
 .option-row em {display:inline-block;font-size:11px;margin-left:8px;font-weight:500;color:var(--link);font-style:normal}
@@ -286,19 +296,20 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #combined {flex:none;justify-content:space-between;padding:10px var(--pad);border-top:1px solid var(--hair)}
 #answerCount {font-size:12px;color:var(--copy)}
 #submitAll {padding:6px 14px}
-#compose {margin:20px 0;padding:12px;background:var(--canvas);border-radius:10px}
-.ask #compose {margin:12px 0 0;background:var(--inset)}
-.ask:has(#compose.other:not([hidden])) .options {border-radius:10px 10px 0 0;border-bottom:0;padding-bottom:0}
-#compose.other {position:relative;margin:0;border:1px solid var(--hair);border-top:0;
-  border-radius:0 0 10px 10px;padding:0 6px 6px}
-#compose.other:before {content:attr(data-number);position:absolute;top:9px;left:15px;pointer-events:none}
+#compose {
+  flex:none;max-height:42%;overflow:auto;overscroll-behavior:contain;
+  border-top:1px solid var(--hair);padding:12px var(--pad) 15px
+}
+#replyBox {position:relative;border:1px solid var(--line);border-radius:11px;padding:8px 12px}
+#replyBox:has(textarea:focus) {border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
+#replyBox textarea {display:block;width:100%;padding:0;min-height:38px;height:42px;
+  border:none;outline:none;line-height:1.55;font-size:14px;resize:vertical}
+#replyBox .bar {margin-top:4px}
+#compose:not(.other):has(#modelTrigger[hidden]):has(#modelOptions[hidden]):not(.separate) #recipient,
 #compose.other #recipient {position:absolute;clip-path:inset(50%)}
-#compose.other textarea {margin:0;min-height:36px;height:36px;resize:none;padding:7px 9px 7px 35px;
-  background:transparent;border-color:transparent}
-#compose.other:focus-within textarea,#compose.other textarea:not(:placeholder-shown) {
-  height:76px;resize:vertical;background:var(--bg)}
-#compose.other .bar {margin:6px 4px 2px}
-#compose.other:not(:focus-within):has(textarea:placeholder-shown):has(#modelOptions[hidden]):not(:has(#modelTrigger[aria-expanded=true])) .bar {display:none}
+#compose.other #replyBox:before {content:attr(data-number);position:absolute;top:10px;left:12px;pointer-events:none}
+#compose.other textarea {padding-left:26px}
+#compose:not(.other) #composeHead:has(#modelTrigger:not([hidden])) {margin-bottom:7px}
 #composeHead,.model-actions {display:flex;align-items:center;gap:6px}
 #composeHead #recipient {flex:none}
 .model-actions {flex-wrap:wrap}
@@ -318,8 +329,9 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #compose.other .bar:has(#modelTrigger:not([hidden])) #notice {display:none}
 #compose.other #send {margin-left:auto}
 #recipient {display:block;font-weight:550;color:var(--copy)}
-textarea {display:block;width:100%;margin:7px 0;padding:8px 10px;resize:vertical;background:var(--bg);line-height:1.6;min-height:55px}
+#compose.separate #composeHead {margin-bottom:6px}
 #send {padding:5px 15px}
+#send:disabled {background:var(--muted);color:var(--sub);border-color:transparent;opacity:1}
 /* Section cards: header and body read as one block (task description, criteria). */
 #drawer>.sheet>details {margin:16px -8px 0;border:1px solid var(--hair);border-radius:10px;
   background:var(--bg);overflow:hidden}
@@ -646,15 +658,6 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 .bot-linked-option a {pointer-events:auto}
 .bot-linked-option button:disabled~div {opacity:.55}
 .bot-linked-option>span {margin-left:auto;color:var(--link)}
-#nativeCard:not(:empty)~#compose {margin:10px 0;border:1px solid var(--hair);border-radius:10px}
-.ask:has(#compose.other:not([hidden])) .bot-native [data-item-activity-card] {
-  border-radius:12px 12px 0 0;border-bottom:0;padding-bottom:0}
-.ask:has(#compose.other:not([hidden])) .bot-options {border-radius:10px 10px 0 0;padding-bottom:0;border-bottom:0}
-.ask:has(#compose.other:not([hidden])) .bot-native>div {margin-bottom:0}
-#nativeCard:not(:empty)~#compose.other {border-radius:0 0 12px 12px;border-top:0;margin:0;
-  background:var(--canvas);padding:0 23px 14px}
-#nativeCard:not(:empty)~#compose.other:before {left:32px}
-
 /* Orca 1.4.324 chat prose. The host itself is .markdown. Preserve whitespace
    only inside code blocks so HTML formatting newlines never add blank lines. */
 .markdown {

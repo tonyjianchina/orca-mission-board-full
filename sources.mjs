@@ -127,23 +127,28 @@ async function scheduleTimes(query,items) {
   }
 }
 
-// `agent list` keeps only a 200-character preview and flattens its newlines,
-// which turns Markdown tables into one broken line. Read the last assistant
-// message from the session transcript when opening a detail.
-export async function agentMessage(host, session, run = cli, archived = false) {
-  if (!/^[0-9a-f-]{8,}$/i.test(session || '')) return ''
+// The CLI counts tool events towards its 100-entry limit. Read the transcript
+// only for the open detail, never during polling or when saving unread cards.
+export async function agentTurn(host,session,run=cli,archived=false) {
+  if (!/^[0-9a-f-]{8,}$/i.test(session || '')) return {}
   try {
-    const reply = await run(host, ['agent','read','orca_session_id:'+session,'--limit',archived?'32':'4'])
-    // An archived row lacks a preview to compare. Require an exact identity.
-    if ((archived || reply?.orcaSessionId) && reply?.orcaSessionId!==session) return ''
-    const entries = reply?.entries
-    if (!Array.isArray(entries)) return ''
-    const message = entries.findLast(entry=>entry.role==='assistant' &&
-      (entry.kind==='message' || (!archived && !entry.kind)) &&
-      typeof entry.text==='string' && entry.text.trim())
-    return message?.text?.slice(0,20000) || ''
+    const reply = await run(host,['agent','read','orca_session_id:'+session,'--limit','100'])
+    if ((archived || reply?.orcaSessionId) && reply?.orcaSessionId!==session) return {}
+    if (!Array.isArray(reply?.entries)) return {}
+    const messages = reply.entries.filter(entry=>entry &&
+      (entry.kind==='message' || (!archived && !entry.kind)) && typeof entry.text==='string')
+    const lastUser = messages.findLastIndex(entry=>entry.role==='user')
+    const lastAnswer = messages.findLastIndex(entry=>entry.role==='assistant' && entry.text.trim())
+    const answer = messages[lastAnswer]?.text
+    if (lastUser<0 || reply.orcaSessionId!==session) return {answer}
+    const prompt = messages[lastUser].text.trim()
+    // Orca also delivers worker mail and scheduled wakes with the user role.
+    // Treat those as turn boundaries, never borrow a question from earlier.
+    const automated = /^(?:─+\s*From:|\[?ORCA:|You are (?:a dispatched worker|working inside Orca)|# AGENTS\.md instructions|<environment_context>)/i
+    if (!prompt || automated.test(prompt)) return {answer}
+    return {answer,prompt,pending:lastUser>lastAnswer}
   } catch {
-    return ''
+    return {}
   }
 }
 

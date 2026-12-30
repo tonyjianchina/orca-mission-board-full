@@ -207,6 +207,7 @@ function hostRows(source, now, retained, rounds) {
       if (ownChat) {
         parent.native = native
         parent.completedChat = chatKey(session)
+        parent.chatPreview = a.lastAssistantMessage
         parent.resultHash = resultHash(a)
         // A follow-up can finish after the Bot closed the original item.
         parent.at = Math.max(parent.at,a.updatedAt)
