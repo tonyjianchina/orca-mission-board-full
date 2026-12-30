@@ -445,11 +445,11 @@ function syncDetail() {
   syncJump(row)
   updateReading()
   if (!detail) return
-  const sameRound = row && row.roundId===selected.roundId
+  const sameRound = row && row.roundId===selected.roundId && draftSession(row)===draftSession(selected)
   const sameVersion = sameRound && row.at===selected.at && row.revision===detail.revision
   const accepted = fullyReplied(detail.choices,detail.receipts)
   const waiting = row?.lane==='waiting' && row.replied
-  const stale = !sameVersion || (row.lane!==selected.lane && !waiting)
+  const stale = !sameVersion || row.canReply!==selected.canReply || (row.lane!==selected.lane && !waiting)
   if (stale && sameRound && row.lane!=='done' && (waiting || accepted) && !sending && !$('reply').value) {
     void openDetail(row)
     return
@@ -464,15 +464,24 @@ function syncDetail() {
     $('phase').className = answered ? 'waiting' : row.lane
     $('phase').textContent = answered ? t('已回复') : lanes[row.lane]
   }
-  const blocked = stale || !!lastError || !taskDataReady(board,selected.host)
+  const unavailable = !!lastError || !taskDataReady(board,selected.host)
+  const blocked = stale || unavailable
   if (!blocked && $('feedback').classList.contains('sync')) feedback('')
-  const readOnly = blocked || sending || !!detail.receipts.manual
+  const pending = sending || !!detail.receipts.manual
+  // Only an explicit review can transfer text to a newer version of this chat.
+  const canKeepDraft = stale && sameRound && draftSession(row) && row.canReply && !waiting && !accepted &&
+    (draftKey(row)===draftKey(selected) || !drafts.has(draftKey(row)))
   for (const b of $('children').querySelectorAll('button')) b.disabled = stale
   $('compose').hidden = !selected.canReply || ((accepted || waiting) && !$('reply').value)
-  modelControls.update(selected,detail,readOnly,board.modelBridge && !$('compose').hidden,board.at)
-  const locked = readOnly || modelControls.busy()
+  modelControls.update(selected,detail,blocked || pending,board.modelBridge && !$('compose').hidden,board.at)
+  const locked = blocked || pending || modelControls.busy()
   $('send').disabled = locked || !$('reply').value.trim()
-  $('reply').readOnly = readOnly
+  $('reply').readOnly = pending || unavailable || (stale && !canKeepDraft)
+  $('notice').hidden = stale
+  const status = $('feedback')
+  const nearReply = canKeepDraft && !$('compose').hidden
+  if (nearReply && status.parentElement!==$('compose')) $('compose').prepend(status)
+  else if (!nearReply && status.parentElement===$('compose')) $('jumpFeedback').after(status)
   syncCombined(locked,stale || answered || !!detail.receipts.manual)
   const decisions = detail.choices.map((decision,index)=>{
     const available = selected.canReply && detail.available && decision.replies.length>0
@@ -483,7 +492,7 @@ function syncDetail() {
     const disabled = locked || !detail.available || !selected.canReply || !!receipt
     const replied = receipt==='accepted' || detail.receipts.manual==='accepted' || (sameVersion && row.replied)
     if (replied) guide = answered && detail.choices.length===1 ? t('原会话已接收，等待处理') : t('已回复')
-    else if (stale) guide = t('任务已更新，请重新打开详情')
+    else if (stale) guide = nearReply ? '' : t('任务已更新，请重新打开详情')
     else if (receipt==='unknown') guide = t('送达待核对，请查看原会话')
     else if (receipt==='failed') guide = t('提交失败，请重新打开详情核对')
     return {...decision,guide,disabled,hidden:replied || stale,picks:detail.picks[index],
@@ -500,31 +509,28 @@ function syncDetail() {
   }
   if (blocked && !sending && (stale || selected.canReply)) {
     const received = Object.values(detail.receipts).includes('accepted')
-    if (stale && sameRound && row.lane===selected.lane && (received || waiting) && row.lane!=='done') {
+    if (stale && !canKeepDraft && sameRound && row.lane===selected.lane && (received || waiting) && row.lane!=='done') {
       feedback(row?.lane==='needs' ? t('任务有新的待处理内容，请重新打开详情') : t('原会话已接收，任务已更新'),false,true)
       return
     }
     if (!stale) return feedback(t('数据不完整，请刷新后再答复'),true,true)
     if (!row) return feedback(t('当前列表中已找不到此任务'),false,true)
-    // Do not silently carry an old answer over to another chat or question.
     const draft=$('reply').value
-    const canKeepDraft=sameRound && board.modelBridge && row.canReply && row.sessionLink &&
-      row.sessionLink===selected.sessionLink && row.revision===detail.revision && !drafts.has(draftKey(row))
     if (modelControls.busy() || (draft && !canKeepDraft)) return feedback(t('任务已更新，请重新打开详情'),true,true)
     const moved = row.lane!==selected.lane
     const notice = moved ? t('任务已转为')+lanes[row.lane] :
       !sameRound && row.lane==='done' ? t('有新的完成结果') : t('任务已更新')
-    let review=$('feedback').querySelector('.review')
-    if (!review || $('feedback').firstChild.textContent!==notice) {
+    let review=status.querySelector('.review')
+    if (!review || status.firstChild.textContent!==notice) {
       feedback(notice,false,true)
       review=el('button','review')
-      $('feedback').append(review)
+      status.append(review)
     }
-    review.textContent=t(draft?'重读并保留草稿':moved?'查看最新进展':'重新读取详情')
+    if (!review.disabled) review.textContent=t(draft?'重读并保留草稿':moved?'查看最新进展':'重新读取详情')
     review.onclick=()=>{
-      if (!board.rows.includes(row) || selected?.id!==row.id) return
-      if (draft) drafts.set(draftKey(row),draft)
-      void openDetail(row)
+      if (!board.rows.includes(row) || selected?.id!==row.id || sending || modelControls.busy()) return
+      if (canKeepDraft) void reviewDetail(row,review)
+      else void openDetail(row)
     }
   }
 }
@@ -696,8 +702,12 @@ function cardFor(id) {
   return [...$('board').querySelectorAll('.card')].find(node=>node.dataset.rowId===id)
 }
 
+function draftSession(row) {
+  return row.sessionLink || row.replySession
+}
+
 function draftKey(row) {
-  return JSON.stringify([row.id,row.roundId,row.revision,row.at])
+  return JSON.stringify([row.id,draftSession(row),row.roundId,row.revision,row.at])
 }
 
 function closeDetail(restoreFocus=true) {
@@ -733,7 +743,39 @@ function showDetail(r,trigger) {
   if (trigger?.matches(':focus-visible')) $('close').focus({preventScroll:true})
 }
 
-async function openDetail(r,trigger) {
+async function loadDetail(row) {
+  const data = await request('detail',{id:row.id})
+  if (data.at!==row.at || data.revision!==row.revision || (data.roundId ?? null)!==(row.roundId ?? null) ||
+      data.lane!==row.lane) throw new Error(t('任务已变化，请重新打开'))
+  return data
+}
+
+async function reviewDetail(row,review) {
+  // Keep the current editor mounted until the replacement is ready, including during retries.
+  const origin = selected
+  review.disabled = true
+  review.textContent = t('正在读取…')
+  try {
+    const data = await loadDetail(row)
+    if (selected!==origin || !review.isConnected) return
+    const latest = board.rows.find(r=>r.id===row.id)
+    if (!latest || draftKey(latest)!==draftKey(row) || latest.lane!==row.lane || !latest.canReply) {
+      throw new Error(t('任务已变化，请刷新'))
+    }
+    const draft = $('reply').value
+    if (draft) {
+      drafts.delete(draftKey(origin))
+      drafts.set(draftKey(latest),draft)
+    }
+    void openDetail(latest,null,data)
+  } catch (error) {
+    review.disabled = false
+    review.textContent = t('重试')
+    review.title = error.message
+  }
+}
+
+async function openDetail(r,trigger,loaded) {
   // Only a card click starts a batch. Stepping and reloading keep the anchor.
   if (trigger) {
     reading = r.lane==='done' && !r.read
@@ -773,10 +815,8 @@ async function openDetail(r,trigger) {
   $('reply').value = drafts.get(draftKey(r)) || ''
   showDetail(r,trigger)
   try {
-    const [data,native] = await Promise.all([request('detail',{id:r.id}),renderer])
+    const [data,native] = await Promise.all([loaded ?? loadDetail(r),renderer])
     if (selected!==selection) return
-    if (data.at!==r.at || data.revision!==r.revision || (data.roundId ?? null)!==(r.roundId ?? null) ||
-        data.lane!==r.lane) throw new Error(t('任务已变化，请重新打开'))
     displayDetail(r,data,native)
     if (selected===selection && r.lane==='done' && !r.read &&
         board.rows.some(row=>row.id===r.id && row.lane==='done' && row.roundId===r.roundId)) {

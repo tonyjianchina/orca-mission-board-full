@@ -356,6 +356,74 @@ test('新轮次与旧轮次时间相同，旧回执和迟到详情都不能标�
   assert.equal($('reading').hidden,false)
 })
 
+test('任务更新后可继续写自由回复，重读前禁止发送，草稿留在原会话',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const session='chat-without-a-copyable-link'
+  const row={id:'local/item/a',host:host.id,lane:'needs',at:Date.now(),title:'订阅',
+    source:'bot',owner:'助手',canReply:true,session,jump:{kind:'chat',session},question:{revision:'a'}}
+  const events=new Map(),sends=[]
+  let loading
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows:[row],at:Date.now(),problems:[]},{})
+      if (name==='detail') {
+        if (loading) await loading.promise
+        return {at:row.at,revision:row.question.revision,lane:row.lane,available:true,
+          choices:[{question:'有效期？',replies:[]}],receipts:{}}
+      }
+      if (name==='reply') sends.push(input)
+    }
+  }}
+  await import('./board.js?reply-refresh')
+  const $=id=>document.getElementById(id)
+  const reply=$('reply')
+  document.querySelector('.card .title').click()
+  for (let i=0;i<200 && $('compose').hidden;i++) await delay(5)
+  assert.equal($('compose').hidden,false)
+  reply.focus()
+  row.at++
+  await events.get('updated')()
+  assert.equal(reply.readOnly,false)
+  assert.ok(document.activeElement===reply)
+  reply.value='下个月'
+  reply.oninput()
+  row.question.revision='b'
+  await events.get('updated')()
+  assert.equal(reply.readOnly,false)
+  reply.value+='到期'
+  reply.oninput()
+  assert.ok($('send').disabled)
+  reply.onkeydown({isTrusted:true,key:'Enter',preventDefault(){}})
+  $('send').onclick({isTrusted:true})
+  assert.deepEqual(sends,[])
+  const review=$('feedback').querySelector('.review')
+  assert.equal(review.textContent,'重读并保留草稿')
+  loading=Promise.withResolvers()
+  review.click()
+  loading.reject(new Error('读取失败'))
+  await delay(0)
+  assert.equal($('compose').hidden,false)
+  assert.equal(reply.value,'下个月到期')
+  assert.equal($('send').disabled,true)
+  loading=Promise.withResolvers()
+  $('feedback').querySelector('.review').click()
+  reply.value+='。'
+  reply.oninput()
+  loading.resolve()
+  await delay(0)
+  assert.equal(reply.value,'下个月到期。')
+  assert.equal($('send').disabled,false)
+  assert.deepEqual(sends,[])
+  row.session=row.jump.session='10000000-0000-4000-8000-000000000002'
+  await events.get('updated')()
+  assert.ok($('send').disabled && reply.readOnly)
+  document.querySelector('.card .title').click()
+  await delay(0)
+  assert.equal(reply.value,'')
+})
+
 test('model writes block every submission path, Escape closes the selector first, stale drafts require review',async t=>{
   const window=setupPanel(t)
   const host={id:'local',name:'Test'}
@@ -424,8 +492,9 @@ test('model writes block every submission path, Escape closes the selector first
   row.at++
   assert.equal(await events.get('updated')(),false)
   window.dispatchEvent(new window.Event('pageshow'))
-  for (let i=0;i<100 && !$('reply').readOnly;i++) await delay(5)
-  assert.ok($('send').disabled && $('reply').readOnly)
+  for (let i=0;i<100 && !$('feedback').querySelector('.review');i++) await delay(5)
+  assert.ok($('send').disabled && !$('reply').readOnly)
+  assert.ok($('modelTrigger').disabled)
   assert.equal($('feedback').querySelector('button').textContent,'重读并保留草稿')
   $('feedback').querySelector('button').click()
   await delay(10)

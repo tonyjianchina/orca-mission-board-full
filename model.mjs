@@ -351,6 +351,8 @@ export function summary(board, read) {
     workspace:row.workspace || (row.children || []).map(c=>c.workspace).join(' '),
     read:row.lane==='done' && read[row.id]===row.at,roundId:row.roundId ?? null,
     jump:!!row.jump,target:row.jump?.kind || null,sessionLink:sessionLink(row),
+    // Some chats can receive a reply but have no copyable session URL.
+    replySession:row.canReply && row.session ? chatKey(row.session) : null,
     canReply:!!row.canReply,revision:row.question?.revision || null
   }))}
 }

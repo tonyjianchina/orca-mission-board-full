@@ -1,3 +1,10 @@
+# v1.7.9
+
+- 同一会话的同一轮任务更新后，可继续输入自由回复。点「重读并保留草稿」查看最新详情，再发送。重读失败时草稿仍可编辑。
+- 右侧栏的原始问题、执行结果和回复框采用主对话的默认字体、字号和行高，标题也相应缩小。
+- Keep typing when a task updates in the same chat and round. Select **Reload and keep draft** to review the latest details before sending. Your draft stays editable if reloading fails.
+- The original question, result and reply box now use the main chat’s default font, size and line spacing. Sidebar headings are smaller.
+
 # v1.7.8
 
 - 刷新按钮旁按设备汇总同步异常。点击警告可查看受影响的数据源、上次成功时间和错误码，并重试。恢复后提示自动消失。

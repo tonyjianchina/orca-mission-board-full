@@ -213,6 +213,7 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #drawer {
   --pad:clamp(14px,1.65vw,24px);
   --link:color-mix(in srgb,var(--blue) 74%,var(--fg));
+  font:var(--chat-font-size,13px)/var(--chat-prose-line-height,20px) var(--chat-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif);
   position:absolute;inset:0 0 0 auto;z-index:3;
   --drawer-default:clamp(416px,38vw,620px);
   width:var(--drawer-width,var(--drawer-default));background:var(--bg);color:var(--fg);
@@ -230,21 +231,22 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #jumpFeedback:not(:empty),#feedback:not(:empty) {margin-top:8px;color:var(--copy);font-size:12px;padding:8px 10px;background:var(--canvas);border-radius:6px}
 #jumpFeedback.error:not(:empty) {color:color-mix(in srgb,#d97706 48%,var(--fg));background:color-mix(in srgb,#f59e0b 11%,var(--bg))}
 #feedback .review {margin-left:8px;padding:2px 6px;color:var(--blue)}
+#compose #feedback:not(:empty) {margin:0 0 8px}
 #feedback.error {color:color-mix(in srgb,#df5252 70%,var(--fg))}
 .sheet {flex:1;min-height:0;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;padding:20px var(--pad) 32px}
 .detail-heading {display:flex;align-items:flex-start;gap:8px;margin-bottom:6px}
 #copySession {display:grid;place-items:center;flex:none;width:29px;height:29px;padding:0;border:0;color:var(--sub)}
 #copySession:hover,#copySession:focus-visible {color:var(--link);background:var(--hover)}
-#title {min-width:0;font-size:clamp(18px,1.5vw,21px);font-weight:680;letter-spacing:-.012em;line-height:1.38;margin:0;user-select:text}
+#title {min-width:0;font-size:1.14286em;font-weight:600;line-height:1.45;margin:0;user-select:text}
 #meta {line-height:1.6}
 #original {
   width:fit-content;max-width:86%;margin:24px 0 26px auto;padding:11px 16px;
   border-radius:16px;background:color-mix(in srgb,var(--fg) 7%,var(--bg));
-  white-space:pre-wrap;user-select:text;line-height:1.7;font-size:var(--chat-font-size,15px)
+  white-space:pre-wrap;user-select:text
 }
-#result {margin:22px 0;--chat-font-size:15px;--chat-prose-line-height:25px}
+#result {margin:22px 0}
 #result >h3 {
-  display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:16px;font-weight:650
+  display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:1.07143em;font-weight:600
 }
 #result .signal {display:inline-block}
 #drawer button.task-file {display:inline;background:none;border:0;padding:0;margin:0;
@@ -281,8 +283,9 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #note {border-left:2px solid var(--tone);padding-left:10px}
 .needs #note {color:color-mix(in srgb,var(--tone) 55%,var(--fg))}
 .decision {margin-top:16px}
-.question {font-size:13.5px;font-weight:650;line-height:1.55;margin:0 0 4px}
+.question {font-size:inherit;font-weight:600;line-height:inherit;margin:0 0 4px}
 .guide {color:var(--sub);font-size:11.5px;margin:0 0 8px}
+.guide:empty {display:none}
 .options:has(.option:not([hidden])) {background:var(--inset);border-radius:10px;
   padding:6px;border:1px solid var(--hair)}
 .option-row {position:relative;display:flex;align-items:center;min-height:35px;padding:7px 9px 7px 36px}
@@ -312,8 +315,8 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 }
 #replyBox {position:relative;border:1px solid var(--line);border-radius:11px;padding:8px 12px}
 #replyBox:has(textarea:focus) {border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
-#replyBox textarea {display:block;width:100%;padding:0;min-height:38px;height:42px;
-  border:none;outline:none;line-height:1.55;font-size:14px;resize:vertical}
+#replyBox textarea {display:block;width:100%;padding:0;min-height:38px;height:2lh;
+  border:none;outline:none;resize:vertical}
 #replyBox .bar {margin-top:4px}
 #compose:not(.other):has(#modelTrigger[hidden]):has(#modelOptions[hidden]):not(.separate) #recipient,
 #compose.other #recipient {position:absolute;clip-path:inset(50%)}
@@ -337,10 +340,9 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #modelStatus.warning {color:var(--orca-destructive,#c24d2d)}
 #compose.other #modelTrigger {margin:0;max-width:min(66%,24em)}
 #compose.other .bar:has(#modelTrigger:not([hidden])) #notice {display:none}
-#compose.other #send {margin-left:auto}
 #recipient {display:block;font-weight:550;color:var(--copy)}
 #compose.separate #composeHead {margin-bottom:6px}
-#send {padding:5px 15px}
+#send {margin-left:auto;padding:5px 15px}
 #send:disabled {background:var(--muted);color:var(--sub);border-color:transparent;opacity:1}
 /* Section cards: header and body read as one block (task description, criteria). */
 #drawer>.sheet>details {margin:16px -8px 0;border:1px solid var(--hair);border-radius:10px;
@@ -627,14 +629,14 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 
 /* Native Bot utilities are scoped to this subtree by the local build. */
 .bot-native {
-  --spacing:4px;--radius:8px;--text-xs:12px;--text-2xs:11px;--text-sm:14px;
+  --spacing:4px;--radius:8px;--text-xs:12px;--text-2xs:11px;--text-sm:var(--chat-font-size,13px);
   --text-xs--line-height:16px;--text-2xs--line-height:16px;
   --font-weight-medium:500;--font-weight-semibold:600;--tw-border-style:solid;
   --foreground:var(--fg);--background:var(--bg);--muted-foreground:var(--sub);
   --border:var(--line);--ring:var(--blue);--chat-canvas:var(--canvas);
   --theme-accent:var(--link);--primary:var(--ink);--primary-foreground:var(--paper);
   --agent-question:var(--tone);--agent-question-text:var(--tone);
-  white-space:normal;user-select:text;overflow-wrap:anywhere;font-size:13px;line-height:19px;
+  white-space:normal;user-select:text;overflow-wrap:anywhere;
 }
 .bot-native:empty {display:none}
 #askCard.ask:has(#nativeCard:not(:empty)) {padding:0;border:0;background:transparent}
