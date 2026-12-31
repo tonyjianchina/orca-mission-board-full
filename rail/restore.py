@@ -39,6 +39,31 @@ def navigation_predecessors(records,current,consent):
     return generations
 
 
+def bots_sync(control,direction):
+    """Best-effort companion patch: Bots sidebar host grouping (rail/bots_group.py).
+
+    It touches a different lazy chunk than the App rail, so it is applied after
+    the App-rail commit and reverted after the App restore.  Any failure is
+    recorded and never changes the App-rail outcome; `bots_group.py status`
+    reports the companion state.
+    """
+    try:
+        import bots_group
+        if direction=='install':
+            result=bots_group.install(control.app)
+        else:
+            result=bots_group.revert(control.app)
+        return result
+    except Exception as error:
+        try:
+            import bots_group
+            if control.app.resolve()==APP.resolve():
+                bots_group.log(f'{direction} skipped: {type(error).__name__}: {error}')
+        except Exception:
+            pass
+        return dict(ok=False,error=str(error)[:200])
+
+
 def fresh_install(control):
     # An absent preference and a deliberate revocation have the same default
     # scope. Existing transaction history also protects build-only installs.
@@ -158,12 +183,14 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         require(o['appAsarHash']==b.asar and o.get('version')==b.version,'build changed')
     if mode=='revert':
         if b.raw==b.base:
+            bots_sync(control,'revert')
             return audit(control,b)
         token=Token(b,'revert',b.base,generation,GENERATOR)
         with control.lock():
             begin()
             state=control.commit(b,'revert',b.base,token,GENERATOR)
             require(state=='verified',state)
+        bots_sync(control,'revert')
         return audit(control)
     require(qualified(b),'unqualified runtime')
     if mode=='enable' and not initial:
@@ -236,6 +263,7 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             control.save('consent',grant)
         if control.read('failure'):
             control.save('failure',{})
+    bots_sync(control,'install')
     return audit(control)
 
 
