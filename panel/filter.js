@@ -126,7 +126,12 @@ export function searchDirectory(branches,query) {
   })).filter(branch=>branch.children.length)
 }
 
-export function select(board,state,owners) {
+// Host-scoped IDs can be reused by a later completion at the same timestamp.
+export function completionKey(row) {
+  return JSON.stringify([row.host,row.id,row.roundId ?? row.at])
+}
+
+export function select(board,state,owners,previous=new Map()) {
   const names = new Map(board.hosts.map(h=>[h.id,h.name]))
   const words = keywords(state.query)
   if (words.length && !owners) owners = directoryFor(board,state).owners
@@ -150,11 +155,14 @@ export function select(board,state,owners) {
   }
   const counts = Object.fromEntries(columns.map(column=>[column.lane,column.rows.length]))
   const done = byLane.get('done')
-  done.sort((a,b)=>Number(!!a.read)-Number(!!b.read) || b.at-a.at)
+  // New completions precede the surviving cards. Never retain stale row data.
+  const ranks = new Map(done.map(row=>[row,previous.get(completionKey(row))?.index ?? -1]))
+  done.sort((a,b)=>ranks.get(a)-ranks.get(b) || Number(!!a.read)-Number(!!b.read) || b.at-a.at)
   const unread = done.filter(row=>!row.read)
   const groups = columns.filter(column=>!state.lane || state.lane===column.lane)
   if (state.lane==='unread') {
-    groups.push({lane:'done',title:t('未读'),rows:unread})
+    // Keep the current reading queue visible. Counts and bulk actions use only live unread rows.
+    groups.push({lane:'done',title:t('未读'),rows:done.filter(row=>!row.read || ranks.get(row)>=0)})
   }
   return {counts,quiet,groups,unread}
 }

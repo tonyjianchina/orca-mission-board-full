@@ -4,7 +4,7 @@ import {taskDataReady} from './health.js'
 import {railControls} from './rail.js'
 import {reloadControls} from './reload.js'
 import {modelSwitcher} from './model-switcher.js'
-import {initial,select,short,lanes,fullyReplied,unansweredChoices,directoryFor} from './filter.js'
+import {initial,select,completionKey,short,lanes,fullyReplied,unansweredChoices,directoryFor} from './filter.js'
 import {$,active,button,el} from './dom.js'
 import {navigation} from './navigation.js'
 import {observeVisibility} from './visibility.js'
@@ -38,6 +38,12 @@ let nativeCard
 const drafts = new Map()
 let triggerClass
 let reading = []
+let completed = new Map()
+let readingQueue = []
+let scopeKey
+// A saved mark stays optimistic until a snapshot requested after its receipt arrives.
+const pendingReads = new Map()
+let snapshot
 const nav = navigation({changeScope,showGroups})
 const drawerSize = setupSidebars(request,message)
 api.plugin.on('drawer-width',drawerSize.sync)
@@ -178,6 +184,7 @@ function card(r) {
   item.dataset.rowId = r.id
   const unread = r.lane==='done' && !r.read
   item.classList.toggle('unread',unread)
+  if (r.read && completed.get(completionKey(r))?.read===false) item.classList.add('just-read')
   if (selected?.id===r.id) item.setAttribute('aria-current','true')
   const title = el('button','title',r.title)
   title.setAttribute('aria-controls','drawer')
@@ -189,7 +196,7 @@ function card(r) {
   const start = r.lane==='waiting' && !r.replied ? startTime(r.schedule) : null
   title.title = [r.title,start?.title || start?.textContent,r.context,r.note,workers,t(r.hint)].filter(Boolean).join('\n')
   title.setAttribute('aria-label',(unread?t('未读 · '):'')+[r.title,workers].filter(Boolean).join(' · '))
-  if (unread) title.prepend(el('i','bell'))
+  if (unread && !state.row) title.prepend(el('i','bell'))
   const date = el('time','',relative(r.at))
   if (r.at) {
     date.dataset.relativeAt = r.at
@@ -206,7 +213,17 @@ function card(r) {
   }
   if (r.replied && r.lane==='waiting' && state.row) parts.push(el('span','hint',t('已回复')))
   else if (r.hint==='计划' || r.hint==='Agent 待处理') parts.push(el('span','hint',t(r.hint)))
-  if (r.read) parts.push(el('span','read-label',t('✓ 已读')))
+  if (r.lane==='done') {
+    const label = el('span','read-slot')
+    if (r.read) {
+      label.classList.add('read-label')
+      label.textContent = t('✓ 已读')
+    } else {
+      label.dataset.reserve = t('✓ 已读')
+      if (state.row) label.append(el('i','bell'))
+    }
+    parts.push(label)
+  }
   const meta = el('div','meta')
   meta.append(...parts)
   let bottom = item
@@ -332,12 +349,21 @@ function health() {
   const text = errors.join('\n\n')
   if ($('issueList').textContent!==text) $('issueList').textContent = text
 }
-function renderList() {
+function renderList(reset,unchanged) {
   hosts = new Map(board.hosts.map(h=>[h.id,{...h,short:h.id==='local'?t('本机'):h.name}]))
   if (state.host!=='all' && !hosts.has(state.host)) state.host='all'
   const scope = directoryFor(board,state)
   if (state.owner && !scope.owners.has(state.owner)) state.owner = null
-  const {groups,counts,quiet,unread} = select(board,state,scope.owners)
+  const {mode,host,owner,source,lane,query,hideRead} = state
+  const key = JSON.stringify([mode,host,owner,source,lane,query,hideRead])
+  const previous = reset || key!==scopeKey ? undefined : completed
+  const {groups,counts,quiet,unread} = select(board,state,scope.owners,previous)
+  const done = groups.find(group=>group.lane==='done')?.rows || []
+  // A manual refresh can reset the order without changing a single row.
+  if (unchanged && done.length===completed.size &&
+      done.every((row,i)=>completed.get(completionKey(row))?.index===i)) return
+  scopeKey = key
+  readingQueue = lane==='unread' ? done : unread
   controls({...counts,unread:unread.length})
   nav.render(state,scope)
   const focused = document.activeElement
@@ -345,6 +371,7 @@ function renderList() {
   const heading = focused.closest('.lane-title')?.closest('.lane')?.dataset.lane
   const grid = el('div',state.lane ? 'grid single' : 'grid')
   grid.append(...groups.map(column=>group(column,unread)))
+  completed = new Map(done.map((row,index)=>[completionKey(row),{index,read:row.read}]))
   $('board').replaceChildren(grid)
   $('quiet').hidden = !quiet.length || !!state.lane
   const expanded = state.quiet
@@ -358,13 +385,17 @@ function renderList() {
 // A refresh may finish between pointer down and click. Preserve the controls
 // when the feed and filters match, even as the clock and diagnostics advance.
 let renderedList
-function render() {
-  if (!board) return
+function render(reset=false) {
+  if (!snapshot) return
+  board = pendingReads.size ? {...snapshot,rows:snapshot.rows.map(row=>
+    row.lane==='done' && pendingReads.has(completionKey(row)) ? {...row,read:true} : row)} : snapshot
   const key = JSON.stringify([board.hosts,board.rows,state,new Date().toDateString()])
-  if (key!==renderedList) {
-    renderList()
+  const unchanged = key===renderedList
+  if (!unchanged || reset) {
+    renderList(reset,unchanged)
     renderedList = key
-  } else {
+  }
+  if (unchanged) {
     for (const stamp of $('board').querySelectorAll('time[data-relative-at]')) {
       const label = relative(Number(stamp.dataset.relativeAt))
       if (label!==stamp.textContent) stamp.textContent = label
@@ -375,19 +406,24 @@ function render() {
   syncDetail()
 }
 
-async function fetchBoard(refresh=false) {
-  if (loading) { pendingLoad = true; return }
+async function fetchBoard(refresh=false,reset=refresh) {
+  if (loading) {
+    pendingLoad = {refresh:refresh || pendingLoad?.refresh,reset:reset || pendingLoad?.reset}
+    return
+  }
   loading = true
   $('refresh').disabled = $('retryIssues').disabled = true
   try {
-    board = await request('snapshot',{refresh,mode:state.mode,locale})
-    if (english) for (const host of board.hosts) {
+    const saved = [...pendingReads].filter(([,confirmed])=>confirmed)
+    snapshot = await request('snapshot',{refresh,mode:state.mode,locale})
+    for (const [key] of saved) pendingReads.delete(key)
+    if (english) for (const host of snapshot.hosts) {
       if (host.id==='local') host.name = host.name.replace(/^本机(?= |$)/,'Local')
     }
-    if(board.rail && !board.rail.active) displayReload(null)
-    displayRail(board.rail)
+    if(snapshot.rail && !snapshot.rail.active) displayReload(null)
+    displayRail(snapshot.rail)
     lastError = ''
-    render()
+    render(reset)
   } catch(error) {
     lastError = (board?t('数据过期'):t('数据缺失'))+' · '+error.message
     if (!board) $('board').textContent=t('点击刷新重试')
@@ -396,7 +432,11 @@ async function fetchBoard(refresh=false) {
   } finally {
     loading = false
     $('refresh').disabled = $('retryIssues').disabled = false
-    if (pendingLoad) {pendingLoad = false; void fetchBoard()}
+    if (pendingLoad) {
+      const next = pendingLoad
+      pendingLoad = null
+      void fetchBoard(next.refresh,next.reset)
+    }
   }
 }
 
@@ -809,8 +849,8 @@ async function reviewDetail(row,review) {
 async function openDetail(r,trigger,loaded) {
   // Only a card click starts a batch. Stepping and reloading keep the anchor.
   if (trigger) {
-    reading = r.lane==='done' && !r.read
-      ? select(board,state).unread.map(({id,roundId})=>({id,roundId})) : []
+    reading = r.lane==='done' && (!r.read || state.lane==='unread')
+      ? readingQueue.map(({id,roundId})=>({id,roundId})) : []
   }
   // The same card may be opened twice while its first request is still in flight.
   const selection = {...r}
@@ -850,7 +890,8 @@ async function openDetail(r,trigger,loaded) {
     if (selected!==selection) return
     displayDetail(r,data,native)
     if (selected===selection && r.lane==='done' && !r.read &&
-        board.rows.some(row=>row.id===r.id && row.lane==='done' && row.roundId===r.roundId)) {
+        board.rows.some(row=>row.lane==='done' && !row.read && completionKey(row)===completionKey(r) &&
+          row.at===r.at && row.revision===r.revision)) {
       await markRead([r],null,selection)
     }
   } catch(error) {
@@ -914,10 +955,20 @@ async function markRead(rows,control,origin) {
     control.disabled = true
     closeDetail(false)
   }
+  const key = origin && completionKey(origin)
+  if (key) {
+    pendingReads.set(key,false)
+    render()
+  }
   try {
     await request('mark',{rows:rows.map(({id,at,roundId})=>({id,at,roundId}))})
-    await fetchBoard()
+    if (key) pendingReads.set(key,true)
+    await fetchBoard(false,!!control)
   } catch(error) {
+    if (key) {
+      pendingReads.delete(key)
+      render()
+    }
     message(t('已读状态保存失败 · ')+error.message,origin)
   } finally {
     if (control) control.disabled = false
@@ -1035,7 +1086,7 @@ async function probeBridge() {
 void probeBridge()
 setInterval(probeBridge,5000)
 api.plugin.on('rail-progress',displayRail)
-const visible = observeVisibility(request,()=>fetchBoard())
+const visible = observeVisibility(request,()=>fetchBoard(false,true))
 api.plugin.on('updated',()=>visible() && fetchBoard())
 api.plugin.on('model-changed',data=>modelControls.changed(data.id))
 api.plugin.on('reply-state',data=>{
