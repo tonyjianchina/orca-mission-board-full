@@ -1,3 +1,4 @@
+import {progress,workerList} from './workers.js'
 import {t,english,locale,translateShell} from './locale.js'
 import {taskDataReady} from './health.js'
 import {railControls} from './rail.js'
@@ -184,9 +185,10 @@ function card(r) {
     if (event.target.closest('.go')) return
     openDetail(r,event.target.closest('button') || title)
   }
+  const workers=r.workers?.length ? progress(r.workers) : ''
   const start = r.lane==='waiting' && !r.replied ? startTime(r.schedule) : null
-  title.title = [r.title,start?.title || start?.textContent,r.context,r.note,t(r.hint)].filter(Boolean).join('\n')
-  title.setAttribute('aria-label',(unread?t('未读 · '):'')+r.title)
+  title.title = [r.title,start?.title || start?.textContent,r.context,r.note,workers,t(r.hint)].filter(Boolean).join('\n')
+  title.setAttribute('aria-label',(unread?t('未读 · '):'')+[r.title,workers].filter(Boolean).join(' · '))
   if (unread) title.prepend(el('i','bell'))
   const date = el('time','',relative(r.at))
   if (r.at) {
@@ -209,7 +211,13 @@ function card(r) {
   meta.append(...parts)
   let bottom = item
   if (state.row) {
-    item.append(meta,title,start || date)
+    item.append(meta,title)
+    if (workers) {
+      const count=el('span','worker-count',r.workers.length)
+      count.title=workers
+      item.append(count)
+    }
+    item.append(start || date)
   } else {
     item.append(title)
     if (start) item.append(start)
@@ -218,6 +226,15 @@ function card(r) {
       const note = el('div','note',r.note)
       note.title = r.note
       item.append(note)
+    }
+    if (workers) {
+      const info=el('div','worker-progress',workers)
+      const pending=r.workers.find(c=>c.lane==='needs')
+      if (pending) {
+        info.classList.add('attention')
+        info.append(el('div','worker-question',[pending.title,pending.preview].filter(Boolean).join(' · ')))
+      }
+      item.append(info)
     }
     bottom = el('div','bottom')
     bottom.append(meta,date)
@@ -442,7 +459,7 @@ function syncJump(row) {
 function syncDetail() {
   if (!selected) return
   const row = board.rows.find(r=>r.id===selected.id)
-  // Navigation uses the current task ID. Replies and child indices belong to the loaded revision.
+  // Navigation uses the current task ID. Replies belong to the loaded revision. Worker links use stable keys.
   syncJump(row)
   updateReading()
   if (!detail) return
@@ -472,7 +489,14 @@ function syncDetail() {
   // Only an explicit review can transfer text to a newer version of this chat.
   const canKeepDraft = stale && sameRound && draftSession(row) && row.canReply && !waiting && !accepted &&
     (draftKey(row)===draftKey(selected) || !drafts.has(draftKey(row)))
-  for (const b of $('children').querySelectorAll('button')) b.disabled = stale
+  const workers=row?.workers ?? (selected.workers ? [] : detail.children || [])
+  const ready=!board.rail || !!(board.rail.active && board.rail.capabilities?.navigationBridge)
+  const key=JSON.stringify([workers,ready])
+  if (detail.workerKey!==key) {
+    workerList($('children'),workers,ready,(child,b)=>action('jump',{id:selected.id,workerKey:child.key},b))
+    detail.workerKey=key
+  }
+  for (const b of $('children').querySelectorAll('button')) b.disabled = stale || unavailable
   $('compose').hidden = !selected.canReply || ((accepted || waiting) && !$('reply').value)
   modelControls.update(selected,detail,blocked || pending,board.modelBridge && !$('compose').hidden,board.at)
   const locked = blocked || pending || modelControls.busy()
@@ -681,16 +705,7 @@ function displayDetail(r,data,native) {
   documents.show($('criteria'),data.criteria)
   $('completion').hidden = !data.criteria || data.criteria===description
   $('completion').open = !data.choices.length && !description
-  if (data.children?.length) $('children').append(el('h3','',t('关联任务')))
-  for (const [index,c] of (data.children || []).entries()) {
-    const line = el('div','')
-    line.append(el('span','',[short[c.lane],c.title].filter(Boolean).join(' · ')))
-    if (c.jump) {
-      const b = button('',t('打开 ↗'),()=>action('jump',{id:r.id,child:index},b))
-      line.append(b)
-    }
-    $('children').append(line)
-  }
+  data.workerKey=null
   if (data.receipts.manual) feedback(data.receipts.manual==='accepted'?t('已提交到原会话'):t('请在原会话核对送达情况'))
   syncDetail()
   const visibleLinks = new Set([...$('askCard').querySelectorAll('a')].map(a=>a.href))

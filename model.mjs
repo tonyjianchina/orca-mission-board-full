@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto'
 import {day} from './sources.mjs'
-import {itemText,agentText,specificTitle,questionNote} from './card-text.mjs'
+import {foldWorkers} from './worker-groups.mjs'
+import {itemText,agentText,questionNote} from './card-text.mjs'
 import {sessionLink} from './panel/session-link.js'
 import {fullyReplied} from './panel/filter.js'
 
@@ -107,14 +108,12 @@ function resultHash(agent) {
 }
 
 function hostRows(source, now, retained, rounds) {
-  const {host,bots,items,workers,agents} = source
+  const {host,bots,items,agents} = source
   const {rows,byId,indexed} = workspaceIndex(source,now)
   const result = []
   const used = new Set()
   const botIds = new Map(bots.map(b=>[b.name,b.id]))
   const chats = new Map((source.chats || []).map(c=>[c.id,c]))
-  const endpoints = new Map(workers.filter(w=>w.endpoint?.startsWith('structured:'))
-    .map(w=>[w.dispatch,sid(w.endpoint)]))
   const uniqueAgents = new Map()
   for (const a of agents) {
     const key = sid(a.orcaSessionId) || a.paneKey
@@ -160,13 +159,6 @@ function hostRows(source, now, retained, rounds) {
     }
     result.push(task)
     if (session && (!linked.has(session) || linked.get(session).at < at)) linked.set(session,task)
-    for (const link of item.links || []) {
-      if (link.kind !== 'dispatch') continue
-      for (const ref of [link.ref,link.latest]) {
-        const endpoint = endpoints.get(ref)
-        if (endpoint) linked.set(endpoint,task)
-      }
-    }
   }
 
   for (const [key,a] of uniqueAgents) {
@@ -215,16 +207,6 @@ function hostRows(source, now, retained, rounds) {
           parent.detail = [a.lastAssistantMessage,parent.detail].filter(Boolean).join('\n\n')
         }
       }
-      if (session!==parent.session) {
-        parent.children.push({title:text.title,workspace:a.workspace,lane,jump})
-        if (parent.lane==='running' && lane==='running' && (!parent.noteAt || parent.noteAt<a.updatedAt)) {
-          const action = specificTitle(text.note || a.title,parent.title,parent.context,a.workspace,a.agent)
-          if (action) {
-            parent.note = action
-            parent.noteAt = a.updatedAt
-          }
-        }
-      }
       if (lane === 'needs') parent.agentNeedsAction = true
       if (lane === 'needs' && parent.lane !== 'needs') {
         parent.lane = lane
@@ -250,7 +232,8 @@ function hostRows(source, now, retained, rounds) {
       title:space.name, owner:space.project || space.name, source:'project',
       jump:space.jump, detail:[space.name,space.branch].filter(Boolean).join('\n')})
   }
-  return {rows:result, workspaces:indexed, bots}
+  const folded=source.staleRelations ? new Set() : foldWorkers(source,result)
+  return {rows:result.filter(row=>!folded.has(row.id)),folded,workspaces:indexed,bots}
 }
 
 function compareRows(a,b) {
@@ -302,6 +285,7 @@ export function build({data,problems}, now = Date.now(), retained = {}, rounds =
   for (const old of Object.values(retained)) {
     if (old.lane==='done' && !ids.has(old.id) && hosts.some(h=>h.id===old.host)) {
       const feed = feedFor(old.host)
+      if (feed.folded.has(old.id)) continue
       const candidates = old.source==='bot' && !old.botId ? feed.bots.filter(b=>b.name===old.owner) : []
       const botId = old.botId || (candidates.length===1 ? candidates[0].id : null)
       rows.push({...old, botId, archived:true, jump:archivedJump(old,feed)})
@@ -348,7 +332,9 @@ export function summary(board, read) {
     at:row.at ?? null,hint:row.hint || '',number:row.number || null,
     replied:!!row.replied,awaitingAnswer:!!row.awaitingAnswer && !row.agentNeedsAction,
     schedule:row.lane==='waiting' ? row.schedule : null,
-    workspace:row.workspace || (row.children || []).map(c=>c.workspace).join(' '),
+    workspace:[row.workspace,...(row.children || []).flatMap(c=>[c.workspace,c.title])].filter(Boolean).join(' '),
+    ...(row.children?.length ? {workers:row.children.map(c=>({key:c.key,lane:c.lane,title:c.title,preview:c.preview,
+      jump:!!c.jump}))} : {}),
     read:row.lane==='done' && read[row.id]===row.at,roundId:row.roundId ?? null,
     jump:!!row.jump,target:row.jump?.kind || null,sessionLink:sessionLink(row),
     // Some chats can receive a reply but have no copyable session URL.

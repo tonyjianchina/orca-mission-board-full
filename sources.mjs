@@ -1,3 +1,4 @@
+import {localWorkers,resolveCreators} from './worker-groups.mjs'
 import {execFile,execFileSync} from 'node:child_process'
 import {requestSubject,specificTitle} from './card-text.mjs'
 
@@ -57,8 +58,10 @@ async function pages(fetch, key, stop = () => false) {
     const page = response[key]
     if (!Array.isArray(page)) throw new Error('invalid_page')
     rows.push(...page)
-    if (!response.nextCursor || stop(page)) return rows
-    cursor = response.nextCursor
+    const next=response.nextCursor || response.page?.nextCursor
+    if (response.page?.hasMore && !next) throw new Error('invalid_cursor')
+    if (!next || stop(page)) return rows
+    cursor = next
   }
   throw new Error('page_limit')
 }
@@ -169,6 +172,7 @@ export function expandDetail(detail, full) {
 
 export function collector(orca, run = cli) {
   const cache = new Map()
+  const identities = new Map()
   const enqueue = pool(3)
   return async function collect({quick=false,reloadDirectory=false}={}) {
     // A routine foreground tick needs live agent states, not a fan-out to
@@ -177,6 +181,7 @@ export function collector(orca, run = cli) {
     const directoryTTL = reloadDirectory ? 0 : 60000
     const problems = []
     const used = new Set()
+    const failed = new Set()
     async function read(key, label, fetch, ttl = 0, scope) {
       used.add(key)
       const old = cache.get(key)
@@ -186,6 +191,7 @@ export function collector(orca, run = cli) {
         cache.set(key, {at: Date.now(), data})
         return data
       } catch (error) {
+        failed.add(key)
         problems.push({...scope, label, code: error.code || error.message, at: old?.at || null})
         return old?.data || []
       }
@@ -228,9 +234,10 @@ export function collector(orca, run = cli) {
         id === 'local' ? [] : load('projects','项目', () => list('projects','project','list'), directoryTTL),
         load('workers', '派发关联', async () => {
           const rows = await pages(tail => query('orchestration','worker-list','--full','--limit','100',...tail),'workers')
-          return rows.map(w => ({dispatch:w.dispatchId, endpoint:w.resource?.endpointIncarnation}))
+          return localWorkers(rows)
         },taskTTL)
       ])
+      const staleItems=new Set()
       const groups = await Promise.all(bots.map(async bot => {
         const getItems = (closed) => pages(tail => query('bot','item','list','--bot',bot.id,
           ...(closed ? ['--status','done','--limit','16'] : ['--limit','100']),...tail),
@@ -239,10 +246,17 @@ export function collector(orca, run = cli) {
           load('items/'+bot.id, bot.name, () => getItems(false),taskTTL),
           load('items/'+bot.id + '/done', bot.name + ' 完成记录', () => getItems(true),taskTTL)
         ])
-        return [...done, ...open]
+        const group=[...done,...open]
+        if (failed.has(id+'/items/'+bot.id) || failed.has(id+'/items/'+bot.id+'/done')) {
+          for (const item of group) staleItems.add(item.uid)
+        }
+        return group
       }))
       const items = groups.flat()
-      const [chats,times] = await Promise.all([
+      if (!identities.has(id)) identities.set(id,new Map())
+      const stale=failed.has(id+'/workers') || failed.has(id+'/agents')
+      const [relations,chats,times] = await Promise.all([
+        stale ? [] : resolveCreators(query,workers,agents,items,identities.get(id),Date.now()),
         load('chatSubjects','会话标题',()=>chatSubjects(query,bots,agents,items,workers),taskTTL),
         load('scheduleTimes','排期',()=>scheduleTimes(query,items),taskTTL)
       ])
@@ -253,8 +267,9 @@ export function collector(orca, run = cli) {
       const hiddenTrees = trees.filter(isBoardWorkspace).map(t=>({...t, hidden:true}))
       return {host, bots, items, chats, times, agents,
         trees:trees.filter(t=>!isBoardWorkspace(t)), hiddenTrees,
-        projects, workers, spaces:hostSpaces.filter(s=>!isBoardWorkspace(s)), hiddenSpaces}
+        projects, workers:relations, staleRelations:stale, staleItems, spaces:hostSpaces.filter(s=>!isBoardWorkspace(s)), hiddenSpaces}
     }))
+    for (const id of identities.keys()) if (!hosts.some(h=>h.id===id)) identities.delete(id)
     for (const key of cache.keys()) if (!used.has(key)) cache.delete(key)
     return {data, problems}
   }

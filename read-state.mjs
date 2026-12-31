@@ -120,6 +120,8 @@ export function completionState(board, previous, changes = []) {
   for (const row of board.rows) {
     const {id,host,lane,at,title,source,owner,note,number} = row
     present.add(id)
+    // Temporary worker attention does not invalidate the owner's completion.
+    if (row.workerOverride==='done') continue
     if (lane!=='done') {
       // Absence (including an offline host) is not a transition. Only an
       // observed active task can end the prior round without a new result.

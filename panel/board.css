@@ -368,11 +368,22 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #drawer :is(.bot-native,.chat-document) .native-chat-markdown ol {list-style-type:decimal}
 #drawer :is(.bot-native,.chat-document) .native-chat-markdown :is(ul,ol) {list-style-position:outside}
 #drawer #context details {padding:0}
-#children:not(:empty) {border-top:1px solid var(--hair);padding-top:14px}
-#children h3 {margin:0;font-size:12.5px;color:var(--sub)}
-#children>div {margin:8px 0;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
-#children>div span {min-width:0}
-#children button {font-size:11.5px;color:var(--link)}
+.worker-progress {margin-top:7px;font-size:11.5px;line-height:1.55;color:var(--sub);overflow-wrap:anywhere}
+.worker-progress.attention,.worker-list.attention summary {color:var(--fg)}
+.worker-question {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.worker-count {display:inline-flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums}
+.worker-count::before {content:"";width:13px;height:13px;background:currentColor;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4'%3E%3Ccircle cx='6' cy='5' r='3'/%3E%3Cpath d='M1 14a5 5 0 0 1 10 0M10 2a3 3 0 0 1 0 6m2 2q3 1 3 4'/%3E%3C/svg%3E") center/contain no-repeat}
+.worker-list {margin-block:10px;overflow-wrap:anywhere;font-size:12px;line-height:1.55}
+.worker-list summary {display:flex;align-items:center;gap:7px;color:var(--sub);cursor:pointer;white-space:normal}
+.worker-list summary::-webkit-details-marker {display:none}
+.worker-list[open] summary .chev {transform:rotate(90deg)}
+.worker-line {padding-block:8px;border-bottom:1px solid var(--hair)}
+.worker-heading {display:flex;gap:6px;flex-wrap:wrap;align-items:baseline}
+.worker-title {flex:1 1 80px;min-width:0}
+.worker-state,.worker-guide {color:var(--sub);font-size:11.5px}
+.needs>.worker-heading .worker-state,.failed>.worker-heading .worker-state {color:var(--fg)}
+.worker-preview {margin:4px 0;white-space:pre-wrap}
+#children button {margin-left:auto;font-size:11.5px;color:var(--link)}
 @media(max-width:355px) {
   #submitAll {padding-inline:8px}
   .drawer-top .bar {display:grid;grid-template-columns:auto 1fr 30px;gap:0 5px}

@@ -1,3 +1,4 @@
+import {workerIndex} from './worker-groups.mjs'
 import {linkTarget} from './panel/session-link.js'
 import {taskDataReady} from './panel/health.js'
 import {readBridge,completionState,sameCompletion} from './read-state.mjs'
@@ -256,7 +257,7 @@ export default function activate(orca) {
       context:row.question?.context || '',available:!!row.question?.available,
       revision:row.question?.revision || null,receipts:row.canReply ? await reply.receipts(row) : {},
       choices:row.choices || [],version:row.version ?? null,at:row.at ?? null,
-      target:target(null)?.kind || null,children:(row.children || []).map((c,i)=>({title:c.title,lane:c.lane,workspace:c.workspace || '',jump:!!target(i)}))}
+      target:target(null)?.kind || null,children:(row.children || []).map((c,i)=>({key:c.key,preview:c.preview,title:c.title,lane:c.lane,workspace:c.workspace || '',jump:!!target(i)}))}
   })
   orca.panels.handle('openTaskFile',input=>openTaskFile(find(input),input))
   orca.panels.handle('illustration',async input=>{
@@ -268,21 +269,23 @@ export default function activate(orca) {
   orca.panels.handle('copySession',input=>copySessionLink(board,input.link))
   orca.panels.handle('jump',async (input,ctx)=>{
     const fromLink = input.link!=null
-    const task = fromLink ? linkTarget(board,input.link) : find(input)
     // Queue the first click even before this panel's first heartbeat. Only a
     // verified renderer in the originating window can claim the ticket.
     const status=await rail.status()
     const ready=input.tickets && status.active && status.capabilities?.navigationBridge
-    const dest=resolveNavigationTarget(task,input.child,ready)
+    const task = fromLink ? linkTarget(board,input.link) : find(input)
+    const child=workerIndex(task,input)
+    if (child!=null && !taskDataReady(board,task.host)) throw Error('工作者已变化，请刷新后重试')
+    const dest=resolveNavigationTarget(task,child,ready)
     if(!ready) {
-      return navigate(orca,task,input.child,undefined,undefined,status)
+      return navigate(orca,task,child,undefined,undefined,status)
     }
     // Even without a worktree hint, reveal an exact Bot session in this
     // window. A CLI focus on the paired Mac would leave the user behind.
     if (dest?.kind==='chat' && !dest.id && (task.archived || fromLink)) {
       return navigation.open(task.host,dest,ctx.panel)
     }
-    return navigate(orca,task,input.child,undefined,(host,target)=>navigation.open(host,target,ctx.panel))
+    return navigate(orca,task,child,undefined,(host,target)=>navigation.open(host,target,ctx.panel))
   })
   orca.panels.handle('jumpResult',input=>navigation.result(input.ticket))
   orca.panels.handle('mark',mark)
