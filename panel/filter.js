@@ -142,6 +142,7 @@ export function select(board,state,owners) {
     if (words.length) {
       const owner = owners.get(ownerKey(row))
       if (!matches(words,[row.title,row.context,row.note,row.owner,row.workspace,owner?.label,
+        ...(row.workers || []).flatMap(worker=>[worker.title,worker.workspace]),
         owner?.folder?.label || owner?.folder?.name,
         names.get(row.host),row.number && '#'+row.number])) continue
     }

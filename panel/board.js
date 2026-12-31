@@ -458,7 +458,8 @@ function syncJump(row) {
 
 function syncDetail() {
   if (!selected) return
-  const row = board.rows.find(r=>r.id===selected.id)
+  const row = board.rows.find(r=>r.id===selected.id && r.host===selected.host &&
+    r.source===selected.source && r.botId===selected.botId)
   // Navigation uses the current task ID. Replies belong to the loaded revision. Worker links use stable keys.
   syncJump(row)
   updateReading()
@@ -473,7 +474,14 @@ function syncDetail() {
     return
   }
   const answered = waiting || (sameVersion && row.awaitingAnswer && accepted)
-  if (sameVersion && detail.preview!==row) {
+  if (stale) {
+    // An older close note must not turn into the current decision prompt.
+    $('progress').hidden=true
+    $('note').replaceChildren()
+    $('schedule').replaceChildren()
+    detail.preview=null
+  }
+  if (sameVersion && !stale && detail.preview!==row) {
     updatePreview(row)
     detail.preview = row
   }
@@ -489,15 +497,22 @@ function syncDetail() {
   // Only an explicit review can transfer text to a newer version of this chat.
   const canKeepDraft = stale && sameRound && draftSession(row) && row.canReply && !waiting && !accepted &&
     (draftKey(row)===draftKey(selected) || !drafts.has(draftKey(row)))
-  const workers=row?.workers ?? (selected.workers ? [] : detail.children || [])
+  const workers=row?.workers || []
   const ready=!board.rail || !!(board.rail.active && board.rail.capabilities?.navigationBridge)
   const key=JSON.stringify([workers,ready])
   if (detail.workerKey!==key) {
-    workerList($('children'),workers,ready,(child,b)=>action('jump',{id:selected.id,workerKey:child.key},b))
+    const origin=selected
+    workerList($('children'),workers,ready,(child,b)=>{
+      if (selected!==origin || !b.isConnected || b.disabled || lastError || !taskDataReady(board,origin.host)) return
+      const current=board.rows.find(r=>r.id===origin.id && r.host===origin.host &&
+        r.source===origin.source && r.botId===origin.botId)
+      if (!child.key || !current?.workers?.some(w=>w.jump && w.key===child.key)) return
+      return action('jump',{id:current.id,workerKey:child.key},b)
+    })
     detail.workerKey=key
   }
-  for (const b of $('children').querySelectorAll('button')) b.disabled = stale || unavailable
-  $('compose').hidden = !selected.canReply || ((accepted || waiting) && !$('reply').value)
+  for (const b of $('children').querySelectorAll('button')) b.disabled = !row || unavailable
+  $('compose').hidden = !selected.canReply || (row && !row.canReply && !$('reply').value) || ((accepted || waiting) && !$('reply').value)
   modelControls.update(selected,detail,blocked || pending,board.modelBridge && !$('compose').hidden,board.at)
   const locked = blocked || pending || modelControls.busy()
   $('send').disabled = locked || !$('reply').value.trim()

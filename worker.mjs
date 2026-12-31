@@ -105,8 +105,9 @@ export default function activate(orca) {
   }
 
   async function update(reason) {
-    const quick = reason==='timer' && !board?.problems.length
-    const reloadDirectory = workspaceChanged || !!board?.problems.length
+    const blocking=board?.problems.some(p=>!p.relationsOnly)
+    const quick = reason==='timer' && !blocking
+    const reloadDirectory = workspaceChanged || !!blocking
     workspaceChanged = false
     const [feed] = await Promise.all([collect({quick,reloadDirectory}),loadState()])
     const sidebar = await readBotSidebar(feed.data)
@@ -128,7 +129,7 @@ export default function activate(orca) {
   async function refreshBoard(reason) {
     try {
       await update(reason)
-      return !board.problems.length
+      return !board.problems.some(p=>!p.relationsOnly)
     } catch (error) {
       console.warn('看板同步失败', error.code || error.name)
       if (!board) board = build({data:[],problems:[]})
@@ -275,7 +276,7 @@ export default function activate(orca) {
     const ready=input.tickets && status.active && status.capabilities?.navigationBridge
     const task = fromLink ? linkTarget(board,input.link) : find(input)
     const child=workerIndex(task,input)
-    if (child!=null && !taskDataReady(board,task.host)) throw Error('工作者已变化，请刷新后重试')
+    if (child!=null && (!ready || !taskDataReady(board,task.host))) throw Error('工作者已变化，请刷新后重试')
     const dest=resolveNavigationTarget(task,child,ready)
     if(!ready) {
       return navigate(orca,task,child,undefined,undefined,status)

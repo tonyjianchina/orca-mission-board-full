@@ -236,6 +236,15 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             control.save('consent',grant)
         if control.read('failure'):
             control.save('failure',{})
+        # This optional companion has its own ledger and explicit revoke.
+        # Only maintain a previously verified installation after an upgrade.
+        if mode=='auto' or combined:
+            import bots_group
+            try:
+                bots_group.resume_after_upgrade(control.app)
+            except Exception as error:
+                if control.app.resolve()==APP.resolve():
+                    bots_group.log(f'grouping recovery skipped: {type(error).__name__}: {error}')
     return audit(control)
 
 

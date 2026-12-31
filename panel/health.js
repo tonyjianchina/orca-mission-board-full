@@ -2,5 +2,5 @@
 // failures without a host still affect the whole snapshot.
 export function taskDataReady(board, host) {
   return !!host && Date.now()-board.at<=90000 &&
-    !board.problems.some(problem=>!problem.host || problem.host===host)
+    !board.problems.some(problem=>!problem.relationsOnly && (!problem.host || problem.host===host))
 }

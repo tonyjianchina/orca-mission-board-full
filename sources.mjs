@@ -170,9 +170,65 @@ export function expandDetail(detail, full) {
   return detail.slice(0,-preview.length)+full
 }
 
+// Refresh the newest page on events. An overlapping head in the same CLI
+// scope can reuse the bounded tail until its independent expiry. Never treat
+// an unavailable dispatch directory as a failed agent or Bot data source.
+async function workerHistory(query,cache,id,quick) {
+  const now=Date.now()
+  const old=cache.get(id)
+  if (old && ((quick && now-old.at<12000 && now<old.until) ||
+      (!old.rows.length && old.warning && now<old.until))) return old
+  const result={at:now,rows:[],scope:'',until:now+60000}
+  const cursors=new Set()
+  let cursor
+  try {
+    for (let page=0;page<8;page++) {
+      const reply=await query('orchestration','worker-list','--full','--limit','100',...(cursor?['--cursor',cursor]:[]))
+      const scope=JSON.stringify(reply?.scope || null)
+      if (page && scope!==result.scope) throw Error('worker_scope_changed')
+      result.scope=scope
+      const rows=localWorkers(required(reply,'workers'))
+      result.rows.push(...rows)
+      cursor=reply.nextCursor || reply.page?.nextCursor
+      if (!cursor && reply.page?.hasMore) throw Error('invalid_cursor')
+      if (!cursor) break
+      if (typeof cursor!=='string' || cursors.has(cursor)) throw Error('invalid_cursor')
+      cursors.add(cursor)
+      if (!page && old && old.scope===scope && now<old.until && old.rows.length) {
+        // The list is newest first. Keep only the suffix after a shared
+        // boundary, with no duplicates when new dispatches shift a page.
+        const last=rows.at(-1)
+        const boundary=last ? old.rows.findIndex(w=>w.dispatch===last.dispatch && w.run===last.run && w.task===last.task) : -1
+        if (boundary>=0) {
+          const seen=new Set(rows.map(w=>w.dispatch))
+          result.rows.push(...old.rows.slice(boundary+1).filter(w=>!seen.has(w.dispatch)))
+          result.until=old.until
+          result.warning=old.warning
+          if (result.rows.length>800) {
+            result.rows.length=800
+            result.warning='worker_history_limit'
+          }
+          break
+        }
+      }
+      if (page===7) result.warning='worker_history_limit'
+    }
+  } catch (error) {
+    result.warning=error.message || 'worker_history_unavailable'
+    // Retry a failed page after a short cooldown. Only this attempt's
+    // verified prefix survives. A missing first page never hides any card.
+    result.until=now+5000
+  }
+  if (result.rows.slice(100).some(w=>!['completed','failed'].includes(w.status)))
+    result.until=Math.min(result.until,now+12000)
+  cache.set(id,result)
+  return result
+}
+
 export function collector(orca, run = cli) {
   const cache = new Map()
   const identities = new Map()
+  const histories = new Map()
   const enqueue = pool(3)
   return async function collect({quick=false,reloadDirectory=false}={}) {
     // A routine foreground tick needs live agent states, not a fan-out to
@@ -227,16 +283,16 @@ export function collector(orca, run = cli) {
         read(id + '/' + part, host.name + ' · ' + label, fn, ttl,
           {host:id,source:label,botSource:part.startsWith('items/')})
       const list = async (key, ...args) => required(await query(...args), key)
-      const [bots, agents, trees, projects, workers] = await Promise.all([
+      const [bots, agents, trees, projects, history] = await Promise.all([
         load('bots', 'Bot 目录', async () => (await list('bots','bot','list')).filter(b => !b.server), directoryTTL),
         load('agents', 'Agent', () => list('agents','agent','list')),
         load('trees', '项目工作区', () => list('worktrees','worktree','list','--limit','500'), directoryTTL),
         id === 'local' ? [] : load('projects','项目', () => list('projects','project','list'), directoryTTL),
-        load('workers', '派发关联', async () => {
-          const rows = await pages(tail => query('orchestration','worker-list','--full','--limit','100',...tail),'workers')
-          return localWorkers(rows)
-        },taskTTL)
+        workerHistory(query,histories,id,quick)
       ])
+      const workers=history.rows
+      if (history.warning) problems.push({host:id,label:host.name+' · 派发关联',source:'派发关联',
+        code:history.warning,at:null,relationsOnly:true})
       const staleItems=new Set()
       const groups = await Promise.all(bots.map(async bot => {
         const getItems = (closed) => pages(tail => query('bot','item','list','--bot',bot.id,
@@ -254,7 +310,7 @@ export function collector(orca, run = cli) {
       }))
       const items = groups.flat()
       if (!identities.has(id)) identities.set(id,new Map())
-      const stale=failed.has(id+'/workers') || failed.has(id+'/agents')
+      const stale=(!workers.length && !!history.warning) || failed.has(id+'/agents')
       const [relations,chats,times] = await Promise.all([
         stale ? [] : resolveCreators(query,workers,agents,items,identities.get(id),Date.now()),
         load('chatSubjects','会话标题',()=>chatSubjects(query,bots,agents,items,workers),taskTTL),
@@ -269,7 +325,7 @@ export function collector(orca, run = cli) {
         trees:trees.filter(t=>!isBoardWorkspace(t)), hiddenTrees,
         projects, workers:relations, staleRelations:stale, staleItems, spaces:hostSpaces.filter(s=>!isBoardWorkspace(s)), hiddenSpaces}
     }))
-    for (const id of identities.keys()) if (!hosts.some(h=>h.id===id)) identities.delete(id)
+    for (const id of identities.keys()) if (!hosts.some(h=>h.id===id)) { identities.delete(id); histories.delete(id) }
     for (const key of cache.keys()) if (!used.has(key)) cache.delete(key)
     return {data, problems}
   }

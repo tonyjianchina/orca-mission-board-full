@@ -88,6 +88,29 @@ def read_candidate(b,bindings,probe,approved):
     return candidate,gen,reason
 
 
+def grouping_for_signature(build,clone):
+    """Reconstruct only a known, ledger-backed companion in the disposable copy."""
+    import bots_group as bg
+    from discover import verify_entry
+    targets=bg.target_assets(clone.app)
+    if len(targets)!=1:
+        return {}
+    path=targets[0]
+    raw=clone.read(path)
+    if not bg.is_patched(raw):
+        return {}
+    original=build.app/path.relative_to(clone.app)
+    require(not path.samefile(original) and build.read(original)==raw,'grouping clone mismatch')
+    state=bg.status(build.app)
+    require(state.get('installed') and state['file']==path.name and state['hash']==sha(raw),
+            'unknown grouping patch')
+    entry=clone.meta(path)
+    base=verify_entry(entry,bg.strip_patch(raw,entry))
+    require(bg.generate(base)==raw,'unrecognized grouping payload')
+    path.write_bytes(base)
+    return {path:raw}
+
+
 def preflight(build,progress=lambda stage:None,trial=None):
     with tempfile.TemporaryDirectory(prefix='mb-') as tmp:
         root=Path(tmp).resolve()
@@ -114,7 +137,7 @@ def preflight(build,progress=lambda stage:None,trial=None):
         b=Build(clone)
         require(b.evidence()==build.evidence() and b.electron==build.electron,'clone mismatch')
         b.target.write_bytes(b.factory)
-        restore={}
+        restore=grouping_for_signature(build,b)
         if b.version=='1.4.324':
             for name in (BADGE_FILE_324,WORKTREE_FILE_324):
                 path=b.target.with_name(name)
@@ -171,7 +194,8 @@ for(let i=0;i<2;i++) {
                 require(b.read(path)==candidate and len(candidate)==b.meta(path)['size'],'candidate changed')
             else:
                 raw=b.read(path)
-                companion(raw,b.meta(path),path.name)
+                if path not in restore or raw!=restore[path]:
+                    companion(raw,b.meta(path),path.name)
                 require(build.read(original)==raw,'live dependency changed')
         progress('navigation')
         run(binary,HERE/'verify_navigation.cjs',b.target,config,node=True)

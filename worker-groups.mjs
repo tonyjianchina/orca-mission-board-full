@@ -28,42 +28,60 @@ export function localWorkers(rows) {
 // reply also contains private fields. Project to IDs before caching anything.
 export async function resolveCreators(query,workers,agents,items,cache,now) {
   const visible=new Set(agents.filter(a=>a.kind==='chat' && (a.state!=='done' || a.updatedAt>=now-86400000)).map(a=>a.orcaSessionId))
-  const linked=new Set(items.flatMap(item=>dispatches(item).flatMap(refs)))
-  const missing=workers.filter(w=>w.task && sessionOf(w) && visible.has(sessionOf(w)) &&
-    !linked.has(w.dispatch))
-  // Older steps can lose their resource after a follow-up. Resolve just the
-  // missing steps on a reused session, never infer order from list position.
-  const sessions=new Map(), previous=new Map()
-  for (const w of missing) index(sessions,sessionOf(w),w)
-  for (const [session,group] of sessions) if (group.size>1) {
-    for (const w of group) for (const id of w.prior || []) index(previous,id,session)
-  }
-  for (const w of workers) {
-    const session=only(previous.get(w.dispatch))
-    if (!w.endpoint && w.task && session) missing.push({...w,endpoint:'structured:'+session})
-  }
-  const result=new Map()
+  const links=items.flatMap(dispatches)
+  const linked=new Set(links.flatMap(refs))
+  const heads=new Set(links.map(l=>l.latest).filter(Boolean))
+  const records=new Map(workers.map(w=>[w.dispatch,w]))
+  const sessions=new Map()
+  for (const w of workers) index(sessions,sessionOf(w),w.dispatch)
+  let pending=workers.filter(w=>w.task && w.run && sessionOf(w) && visible.has(sessionOf(w)) &&
+    (!linked.has(w.dispatch) || (heads.has(w.dispatch) && [...sessions.get(sessionOf(w))].some(id=>!linked.has(id)))))
+  const result=new Map(), requests=new Map(), visited=new Set()
+  // A task lookup returns only the newest dispatch. Share that one lookup
+  // across retries, but apply its data only to the exact verified dispatch.
   let budget=32
-  await Promise.all(missing.map(async w=>{
+  async function resolve(w) {
     const old=cache.get(w.dispatch)
     if (old && old.until>now && old.endpoint===w.endpoint && old.task===w.task && old.run===w.run) {
       result.set(w.dispatch,old)
       return
     }
-    if (--budget<0) return
+    if (!requests.has(w.task)) {
+      if (budget<=0) return
+      budget--
+      requests.set(w.task,Promise.resolve().then(()=>query('orchestration','dispatch-show','--task',w.task)))
+    }
     let identity
     try {
-      const {dispatch:d}=await query('orchestration','dispatch-show','--task',w.task)
+      const {dispatch:d}=await requests.get(w.task)
       const scope=typeof d?.host_scope==='string' ? JSON.parse(d.host_scope) : d?.host_scope
       if (scope?.kind==='local' && scope.hostId==='local' && d.id===w.dispatch &&
           d.task_id===w.task && d.run_id===w.run && d.assignee_orca_session_id===sessionOf(w)) {
-        const origin=text(d.origin_ref)
-        identity={creator:text(d.creator_orca_session_id),origin,
-          previous:text(d.follow_up_of_dispatch_id),parentDispatch:text(d.creator_dispatch_id)}
+        identity={creator:text(d.creator_orca_session_id),origin:text(d.origin_ref),
+          previous:text(d.follow_up_of_dispatch_id),retry:text(d.retry_of_dispatch_id),
+          parentDispatch:text(d.creator_dispatch_id)}
       }
     } catch { /* Missing or scoped records leave a standalone card. */ }
     result.set(w.dispatch,{identity,endpoint:w.endpoint,task:w.task,run:w.run,until:now+(identity?300000:15000)})
-  }))
+  }
+  // Follow explicit predecessor IDs through missing resources. Every hop
+  // must prove the same host, run and assignee before we can traverse it.
+  while (pending.length) {
+    await Promise.all(pending.map(resolve))
+    const candidates=new Map()
+    for (const w of pending) {
+      visited.add(w.dispatch)
+      const d=result.get(w.dispatch)?.identity
+      const prior=records.get(d?.previous)
+      if (prior?.task && !prior.endpoint && prior.run===w.run && !visited.has(prior.dispatch))
+        index(candidates,prior.dispatch,w.endpoint)
+    }
+    pending=[]
+    for (const [id,endpoints] of candidates) {
+      const endpoint=only(endpoints)
+      if (endpoint) pending.push({...records.get(id),endpoint})
+    }
+  }
   cache.clear()
   for (const [id,entry] of result) cache.set(id,entry)
   return workers.map(w=>{
@@ -74,7 +92,7 @@ export async function resolveCreators(query,workers,agents,items,cache,now) {
 
 function workerState(w,link,agent) {
   const state=w?.state || link?.state
-  if (state==='stopped' || state==='abandoned' || state==='cancelled') return 'stopped'
+  if (state==='stopped' || state==='abandoned' || state==='cancelled' || state==='canceled' || ['canceled','cancelled'].includes(w?.status)) return 'stopped'
   if (state==='failed' || w?.status==='failed') return 'failed'
   if (state==='succeeded' || state==='completed' || w?.status==='completed') return 'done'
   if (['waiting','blocked'].includes(agent?.state)) return 'needs'
@@ -122,9 +140,15 @@ export function foldWorkers(source,rows) {
   const replaced=new Set()
   for (const w of records.values()) {
     // Prior terminal ownership alone cannot prove a follow-up.
-    const prior=records.get(w.previous)
-    if (prior && w.previous!==w.dispatch && sessionOf(prior)===sessionOf(w) &&
-        prior.run===w.run) replaced.add(w.previous)
+    const prior=records.get(w.previous || w.retry)
+    if (!prior || prior===w || !sessionOf(w) || sessionOf(prior)!==sessionOf(w) || prior.run!==w.run) continue
+    if (w.retry && (!w.run || !w.task || prior.task!==w.task)) continue
+    const old=only(owners.get(prior.dispatch))
+    if (owners.has(prior.dispatch) && (!old || (old!==only(owners.get(w.dispatch)) &&
+        w.origin!=='bot-item:'+old.uid))) continue
+    if (w.origin && prior.origin && w.origin!==prior.origin) continue
+    if (w.creator && prior.creator && w.creator!==prior.creator) continue
+    replaced.add(prior.dispatch)
   }
   const candidates=new Map(), withoutSession=[]
   const covered=new Set()
@@ -179,7 +203,9 @@ export function foldWorkers(source,rows) {
       const head=only(new Set([...group].filter(({w,link})=>link?.latest===w.dispatch)))
       if (head && [...group].every(({w})=>{
         const visited=new Set()
-        while (w && !visited.has(w.dispatch) && sessionOf(w)===session) {
+        while (w && !visited.has(w.dispatch)) {
+          if (w.run!==head.w.run || (sessionOf(w) && sessionOf(w)!==session)) return false
+          if (!sessionOf(w) && w.dispatch!==head.link.ref) return false
           if (w.dispatch===head.w.dispatch || w.dispatch===head.link.ref) return true
           visited.add(w.dispatch)
           w=records.get(w.previous)
@@ -187,10 +213,25 @@ export function foldWorkers(source,rows) {
         return false
       })) current=head
     }
+    // Independent tasks may reuse one chat. Keep one entry for that
+    // conversation and show all outcomes, never infer chronology.
+    let outcomes,dispatchIds
+    if (!current && !active.length) {
+      const entries=[...group]
+      if (!entries.every(({w})=>w.run && !w.previous && !w.retry &&
+          (w.creator===parent.session || (parent.uid && w.origin==='bot-item:'+parent.uid)))) continue
+      if (new Set(entries.map(({w})=>w.run)).size!==entries.length &&
+          !entries.every(({w})=>w.previous==='' && w.retry==='')) continue
+      if (entries.some(({w})=>w.workspaceId && live?.worktreeId && w.workspaceId!==live.worktreeId)) continue
+      const rank={failed:0,stopped:1,done:2}
+      outcomes=entries.map(({w,link})=>workerState(w,link,live)).sort((a,b)=>rank[a]-rank[b])
+      dispatchIds=entries.map(e=>e.w.dispatch).sort()
+      current=entries.find(({w})=>w.dispatch===dispatchIds[0])
+    }
     if (!current) continue
     const {w,link}=current
     if (live?.worktreeId && w.workspaceId && live.worktreeId!==w.workspaceId) continue
-    edges.set(session,{w,link,parent,live,row,session})
+    edges.set(session,{w,link,parent,live,row,session,outcomes,dispatchIds})
   }
 
   for (const edge of [...edges.values(),...withoutSession]) {
@@ -202,13 +243,14 @@ export function foldWorkers(source,rows) {
       parent=edges.get(parent.session).parent
     }
     if (parent.session && seen.has(parent.session)) continue
-    const lane=workerState(w,link,live)
+    const lane=edge.outcomes?.[0] || workerState(w,link,live)
     const jump=live?.worktreeId ? {kind:'session',id:live.worktreeId,session} : null
-    const key=createHash('sha256').update(JSON.stringify([parent.id,w.dispatch,session,jump?.id])).digest('hex')
+    const key=createHash('sha256').update(JSON.stringify([host.id,parent.id,parent.session,parent.source,parent.botId,
+      edge.dispatchIds || w.dispatch,w.task,w.run,session,jump?.id])).digest('hex')
     parent.children ??= []
     if (parent.children.some(c=>c.key===key)) continue
-    parent.children.push({key,title:live?.title ?? link?.title ?? '',workspace:live?.workspace || '',
-      lane,jump,preview:lane==='needs' ? questionNote(live?.lastAssistantMessage) : ''})
+    parent.children.push({key,title:text(live?.title) ? live.title : text(link?.title),workspace:live?.workspace || '',
+      lane,jump,...(edge.outcomes ? {outcomes:edge.outcomes} : {}),preview:lane==='needs' ? questionNote(live?.lastAssistantMessage) : ''})
     if (live && parent.lane==='running' && lane==='running' && (!parent.noteAt || parent.noteAt<live.updatedAt)) {
       const note=agentText(live,live.workspace).note
       const action=specificTitle(note || live.title,parent.title,parent.context,live.workspace,live.agent)
@@ -220,6 +262,7 @@ export function foldWorkers(source,rows) {
       parent.agentNeedsAction=true
       if (parent.lane!=='needs') {
         parent.workerOverride=parent.lane
+        parent.note=''
         parent.lane='needs'
         parent.canReply=false
         parent.hint='Agent 待处理'

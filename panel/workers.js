@@ -36,6 +36,10 @@ export function workerList(box,workers,ready,open) {
       heading.append(b)
     }
     line.append(heading)
+    if (c.outcomes) {
+      const label=english ? 'Dispatches' : '历次派单'
+      line.append(el('div','worker-guide',label+' · '+c.outcomes.map(status).join(' / ')))
+    }
     if (c.lane==='needs') {
       if (c.preview) line.append(el('div','worker-preview',t('最近消息 · ')+c.preview))
       line.append(el('div','worker-guide',t('请在工作者原会话核对并处理')))

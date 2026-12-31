@@ -155,7 +155,7 @@ test('刷新时保留未变的卡片与焦点，详情过期后仍按最新目�
   assert.match($('feedback').textContent,/任务已更新/)
   assert.equal($('reply').readOnly,true)
   assert.equal($('send').disabled,true)
-  assert.equal($('children').querySelector('button').disabled,true)
+  assert.equal($('children').querySelector('button'),null,'an old detail alone cannot supply a worker target')
   assert.equal($('jump').hidden,false)
   assert.equal($('jump').textContent,'配对主机 · 原会话 ↗')
   await $('jump').onclick()

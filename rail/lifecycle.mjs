@@ -401,7 +401,7 @@ export function railStatus(status,rail) {
 // items for each Bot. Only reconcile an exact match to that desktop snapshot.
 export function botBadgeStatus(sources,board) {
   const signal = {id:'bot-replies',visible:false,text:String(board.at),tooltip:''}
-  if (board.problems.length) return signal
+  if (board.problems.some(p=>!p.relationsOnly)) return signal
   const answered = new Map(board.rows.filter(row=>row.replied && row.lane==='waiting')
     .map(row=>[row.id,row]))
   if (!answered.size) return signal
