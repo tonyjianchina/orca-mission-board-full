@@ -232,7 +232,9 @@ function hostRows(source, now, retained, rounds) {
       title:space.name, owner:space.project || space.name, source:'project',
       jump:space.jump, detail:[space.name,space.branch].filter(Boolean).join('\n')})
   }
-  const folded=source.staleRelations ? new Set() : foldWorkers(source,result)
+  // Fresh item links still describe progress when the dispatch directory
+  // is unavailable. No stale worker may fold a row or enable navigation.
+  const folded=foldWorkers(source.staleRelations ? {...source,workers:[]} : source,result)
   return {rows:result.filter(row=>!folded.has(row.id)),folded,workspaces:indexed,bots}
 }
 

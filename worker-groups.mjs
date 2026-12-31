@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto'
 import {agentText,questionNote,specificTitle} from './card-text.mjs'
 
 const text = value => typeof value==='string' ? value.trim() : ''
-const sessionOf = w => w.endpoint?.startsWith('structured:') ? w.endpoint.slice(11) : ''
+const sessionOf = w => w?.endpoint?.startsWith('structured:') ? w.endpoint.slice(11) : ''
 const refs = link => [link.ref,link.latest].filter(Boolean)
 const dispatches = item => (item.links || []).filter(link=>link.kind==='dispatch' && link.ref && (!link.host || link.host==='local'))
 
@@ -118,6 +118,16 @@ function index(map,key,value) {
   map.get(key).add(value)
 }
 const only = set => set?.size===1 ? [...set][0] : undefined
+const settled = lane => ['done','failed','stopped'].includes(lane)
+
+// Several independent dispatches can address a single worker. Their
+// outcomes are unordered. Choose a stable label without guessing recency.
+function results(entries,live) {
+  const rank={running:0,unknown:1,failed:2,stopped:3,done:4}
+  const outcomes=entries.map(({w,link})=>workerState(w,link,live)).sort((a,b)=>rank[a]-rank[b])
+  const dispatchIds=entries.map(e=>e.w.dispatch).sort()
+  return {...entries.find(({w})=>w.dispatch===dispatchIds[0]),outcomes,dispatchIds}
+}
 
 // Build a graph *after* normal Bot/chat deduplication and visibility checks.
 // Missing, conflicting and cyclic edges must never remove a conversation.
@@ -125,28 +135,70 @@ export function foldWorkers(source,rows) {
   const {items,workers,host,agents}=source
   const byItem=new Map(rows.filter(r=>r.uid).map(r=>[r.uid,r]))
   const bySession=new Map(), links=new Map(), endpoints=new Map(), owners=new Map()
-  const locations=new Map()
+  const locations=new Map(), conflicts=new Set()
   for (const a of agents) {
     if (!a.orcaSessionId || a.kind!=='chat') continue
     index(locations,a.orcaSessionId,a.worktreeId)
     if (a.hostId && !['local',host.id,'runtime:'+host.id].includes(a.hostId)) index(locations,a.orcaSessionId,false)
   }
   for (const row of rows) index(bySession,row.session,row)
+  for (const item of items) {
+    if (byItem.get(item.uid)?.botId!==item.owner?.botId) byItem.delete(item.uid)
+  }
   for (const item of new Map(items.map(i=>[i.uid,i])).values()) {
     const parent=source.staleItems?.has(item.uid) ? undefined : byItem.get(item.uid)
     for (const link of dispatches(item)) {
       for (const id of refs(link)) {
         index(owners,id,parent)
-        links.set(id,link)
+        // A duplicate bare ref must not erase the explicit continuation.
+        const prior=links.get(id)
+        if (prior?.latest && link.latest && (prior.ref!==link.ref || prior.latest!==link.latest)) conflicts.add(id)
+        if (!prior?.latest || link.latest) links.set(id,link)
       }
     }
   }
   const records=new Map()
   for (const w of workers) {
     if (!w.dispatch) continue
+    const prior=records.get(w.dispatch)
+    if (prior && (prior.task!==w.task || prior.run!==w.run)) conflicts.add(w.dispatch)
     const session=sessionOf(w)
     if (session) index(endpoints,w.dispatch,session)
     records.set(w.dispatch,w)
+  }
+  // A link is evidence for this item only. Reject contradictory endpoints
+  // or runs even when no conversation is currently open.
+  function owner(link) {
+    const parent=only(owners.get(link.ref))
+    const first=records.get(link.ref), last=records.get(link.latest || link.ref)
+    if (!parent || refs(link).some(id=>only(owners.get(id))!==parent ||
+        conflicts.has(id) || endpoints.get(id)?.size>1)) return
+    if (first?.run && last?.run && first.run!==last.run) return
+    if (sessionOf(first) && sessionOf(last) && sessionOf(first)!==sessionOf(last)) return
+    if ([first,last].some(w=>w?.origin?.startsWith('bot-item:') && w.origin!=='bot-item:'+parent.uid)) return
+    return parent
+  }
+  // Keep item progress separate from permission to fold or open a session.
+  // A first/latest pair survives both missing intermediate steps and the
+  // disappearance of an Agent. Group by parent and stable identity only.
+  const linked=new Map(), unresolved=new Set(), progress=new Map(), detailsOnly=[]
+  for (const link of new Set(links.values())) {
+    const parent=owner(link)
+    const dispatch=link.latest || link.ref
+    const w=records.get(dispatch) || {dispatch}
+    const first=sessionOf(records.get(link.ref)), head=sessionOf(w)
+    // An older, still visible step cannot stand in for a missing head.
+    if (!head || !parent) {
+      for (const id of refs(link)) for (const session of endpoints.get(id) || []) unresolved.add(session)
+    }
+    if (!parent) continue
+    linked.set(link,parent)
+    const session=head || first
+    if (!session) detailsOnly.push({w,parent,link})
+    else if (parent.session!==session) {
+      if (!progress.has(session)) progress.set(session,new Map())
+      index(progress.get(session),parent,{w,parent,link})
+    }
   }
   const replaced=new Set()
   for (const w of records.values()) {
@@ -161,49 +213,36 @@ export function foldWorkers(source,rows) {
     if (w.creator && prior.creator && w.creator!==prior.creator) continue
     replaced.add(prior.dispatch)
   }
-  const candidates=new Map(), withoutSession=[]
-  const covered=new Set()
+  const candidates=new Map()
   for (const w of records.values()) {
     if (replaced.has(w.dispatch)) continue
     const session=sessionOf(w)
-    const parents=new Set(owners.get(w.dispatch))
     const link=links.get(w.dispatch)
+    let parent=linked.get(link)
     if (link?.latest && link.latest!==w.dispatch) continue
-    if (!parents.size && w.origin?.startsWith('bot-item:')) {
+    if (!link && w.origin?.startsWith('bot-item:')) {
       const uid=w.origin.slice(9)
-      if (!source.staleItems?.has(uid)) parents.add(byItem.get(uid))
+      if (!source.staleItems?.has(uid)) parent=byItem.get(uid)
     }
-    if (!parents.size && !w.origin && w.creator) {
+    if (!link && !w.origin && w.creator) {
       // A creator identifies a chat, not one of several items in that chat.
       const creator=only(bySession.get(w.creator))
       if (creator && !creator.uid && (!w.parentDispatch || only(endpoints.get(w.parentDispatch))===w.creator))
-        parents.add(creator)
+        parent=creator
     }
-    const parent=only(parents)
-    if (link) for (const ref of refs(link)) covered.add(ref)
-    if (endpoints.get(w.dispatch)?.size>1) continue
-    if (session) index(candidates,session,{w,parent,link})
-    else if (parent && link && (!link.latest || link.latest===w.dispatch))
-      withoutSession.push({w,parent,link})
-  }
-  // A visible Bot link may outlive the worker resource and its agent row.
-  for (const link of new Set(links.values())) {
-    if (refs(link).some(id=>covered.has(id))) continue
-    const dispatch=link.latest || link.ref
-    const parent=only(owners.get(dispatch))
-    if (parent) withoutSession.push({w:{dispatch},parent,link})
+    if (session && endpoints.get(w.dispatch)?.size===1) index(candidates,session,{w,parent,link})
   }
 
   const edges=new Map(), folded=new Set()
   for (const [session,group] of candidates) {
     const row=only(bySession.get(session))
     if (bySession.has(session) && (!row || row.uid)) continue
-    if (locations.get(session)?.size>1 || locations.get(session)?.has(false)) continue
+    if (unresolved.has(session) || locations.get(session)?.size>1 || locations.get(session)?.has(false)) continue
     const parent=only(new Set([...group].map(x=>x.parent)))
     if (!parent || parent===row || locations.get(parent.session)?.has(false)) continue
     const live=agents.find(a=>a.orcaSessionId===session && (!row || a.updatedAt===row.at) && a.kind==='chat')
     if (row && !live) continue
-    const active=[...group].filter(({w,link})=>!['done','failed','stopped'].includes(workerState(w,link,live)))
+    const active=[...group].filter(({w,link})=>!settled(workerState(w,link,live)))
     // A new turn in a previously settled worker tab is not proof of a new dispatch.
     if (!active.length && live && live.state!=='done') continue
     // A Bot dispatch link contains the first and latest dispatch IDs, not
@@ -226,7 +265,6 @@ export function foldWorkers(source,rows) {
     }
     // Independent tasks may reuse one chat. Keep one entry for that
     // conversation and show all outcomes, never infer chronology.
-    let outcomes,dispatchIds
     if (!current && !active.length) {
       const entries=[...group]
       if (!entries.every(({w})=>w.run && !w.previous && !w.retry &&
@@ -234,18 +272,39 @@ export function foldWorkers(source,rows) {
       if (new Set(entries.map(({w})=>w.run)).size!==entries.length &&
           !entries.every(({w})=>w.previous==='' && w.retry==='')) continue
       if (entries.some(({w})=>w.workspaceId && live?.worktreeId && w.workspaceId!==live.worktreeId)) continue
-      const rank={failed:0,stopped:1,done:2}
-      outcomes=entries.map(({w,link})=>workerState(w,link,live)).sort((a,b)=>rank[a]-rank[b])
-      dispatchIds=entries.map(e=>e.w.dispatch).sort()
-      current=entries.find(({w})=>w.dispatch===dispatchIds[0])
+      current=results(entries,live)
     }
     if (!current) continue
-    const {w,link}=current
+    const {w}=current
     if (live?.worktreeId && w.workspaceId && live.worktreeId!==w.workspaceId) continue
-    edges.set(session,{w,link,parent,live,row,session,outcomes,dispatchIds})
+    edges.set(session,{...current,parent,live,row,session})
   }
 
-  for (const edge of [...edges.values(),...withoutSession]) {
+  // A verified live edge always wins. The remaining links supply only
+  // their own dispatch titles and states, never a live action or a reply.
+  for (const [session,parents] of progress) {
+    for (const [parent,entries] of parents) {
+      if (edges.get(session)?.parent===parent) continue
+      const active=[...entries].filter(({w,link})=>!settled(workerState(w,link)))
+      const current=only(entries) || only(new Set(active)) || results([...entries])
+      const {w,link}=current
+      // An archived receipt is keyed by host and session. Suppress only
+      // its duplicate card, never the receipt or an open conversation.
+      const first=records.get(link.ref)
+      const archived=link.latest && !unresolved.has(session) && parents.size===1 &&
+        !locations.has(session) && !bySession.has(session) &&
+        w.run && w.task && first?.task && w.run===first.run && sessionOf(first)===session && sessionOf(w)===session &&
+        (!first.workspaceId || !w.workspaceId || first.workspaceId===w.workspaceId) &&
+        [...(candidates.get(session) || [])].every(e=>e.w.task && e.w.run===w.run && settled(workerState(e.w,e.link)) &&
+          (!e.w.workspaceId || !w.workspaceId || w.workspaceId===e.w.workspaceId) &&
+          !conflicts.has(e.w.dispatch) &&
+          (e.parent===parent || (!e.link && !e.parent && !e.w.origin && !e.w.creator)))
+      detailsOnly.push(archived ? {...current,session} : current)
+    }
+  }
+
+  const emitted=new Set()
+  for (const edge of [...edges.values(),...detailsOnly]) {
     const {w,link,live,row,session}=edge
     let {parent}=edge
     const seen=new Set([session])
@@ -258,8 +317,9 @@ export function foldWorkers(source,rows) {
     const jump=live?.worktreeId ? {kind:'session',id:live.worktreeId,session} : null
     const key=createHash('sha256').update(JSON.stringify([host.id,parent.id,parent.session,parent.source,parent.botId,
       edge.dispatchIds || w.dispatch,w.task,w.run,session,jump?.id])).digest('hex')
+    if (emitted.has(key)) continue
+    emitted.add(key)
     parent.children ??= []
-    if (parent.children.some(c=>c.key===key)) continue
     parent.children.push({key,title:text(live?.title) ? live.title : text(link?.title),workspace:live?.workspace || '',
       lane,jump,...(edge.outcomes ? {outcomes:edge.outcomes} : {}),preview:lane==='needs' ? questionNote(live?.lastAssistantMessage) : ''})
     if (live && parent.lane==='running' && lane==='running' && (!parent.noteAt || parent.noteAt<live.updatedAt)) {
