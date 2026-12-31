@@ -109,6 +109,10 @@ async function test(slots,menu,pluginKey) {
     if (Object.hasOwn(context,before)) globals[after]=context[before]
   }
   for (const k of ['workspace','host','tab','focus','frames','rpc','feed','pane']) if(args[k]) globals[args[k]]??=nothing
+  if (args.drawer) {
+    globals[args.drawer.dom]={createPortal:node=>node}
+    globals[args.drawer.draft]=()=>assert.fail('an idle rail must not read any conversation draft')
+  }
   globals[args.store]??=context.K
   const Rail = vm.runInNewContext(hook+'\n'+code,{
     window:context.window,document:{hasFocus:()=>focused},setInterval,clearInterval,...globals

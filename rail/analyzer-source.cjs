@@ -47,8 +47,22 @@ function links(ast) {
 // hooks. A renamed export is fine. Ambiguous or changed contracts are not.
 function nativePicker(chunk,read) {
   const composer=chunk('NativeChatComposer')
-  const ast=parse(read(composer)), {refs}=links(ast)
+  const root=parse(read(composer))
   const dropdown=chunk('AgentLaunchPickerDropdown'), menu=chunk('use-new-tab-agent-menu-rows')
+  let ast=root
+  // 1.4.328 moved the switcher into a directly rendered field. Follow
+  // that exact import, never any other picker with similar properties.
+  if (!root.body.some(n=>n.source?.value===dropdown)) {
+    const field=chunk('NativeChatComposerField'), linksRoot=links(root)
+    const call=one(calls(root).filter(c=>prop(c.callee)==='jsx' &&
+      linksRoot.refs.get(c.arguments[0])?.defs[0]?.parent?.source?.value===field &&
+      ['autocomplete','mentionFiles'].every(k=>c.arguments[1]?.properties?.some(p=>key(p)===k))),
+      'chat field')
+    ast=parse(read(field))
+    const name=linksRoot.refs.get(call.arguments[0]).defs[0].node.imported.name
+    one(exportsOf(ast).filter(e=>e.exported.name===name),'chat field export')
+  }
+  const {refs}=links(ast)
   const entries=chunk('useDetectedAgents')
   const binding=(node,file)=>{
     const def=refs.get(node)?.defs[0]
@@ -73,6 +87,143 @@ function nativePicker(chunk,read) {
     result[name]={file,symbol}
   }
   return result
+}
+// Start from the actual structured tab and follow its imports. None of
+// these internal names or minified exports are stable between builds.
+function nativeChat(chunk,read,app) {
+  const asset=(file,prefix)=>one(nodes(parse(read(file)),'ImportExpression')
+    .map(n=>literal(n.source)).filter(s=>s?.startsWith('./'+prefix+'-') && s.endsWith('.js')),prefix)
+  const parent=chunk('use-floating-terminal-create-actions')
+  const overlay=asset(parent,'StructuredAgentSessionPaneOverlayLayer')
+  const ast=parse(read(overlay)), {refs}=links(ast)
+  const terminal=chunk('TerminalPane')
+  const view=asset(terminal,'NativeChatView')
+  const result={parent,overlay,view,modules:{}}
+  const jsx=c=>prop(c.callee)==='jsx'
+  const props=c=>c.arguments[1]?.properties??[]
+  const propOf=(c,k)=>props(c).find(p=>key(p)===k)?.value
+  const all=calls(ast).filter(jsx)
+  const chat=one(all.filter(c=>prop(c.arguments[0])==='WithFallback' &&
+    literal(propOf(c,'mode'))==='structured'),'structured pane')
+  const fields=['tabId','groupId','sessionId','agent','target','isVisible','isFocusedGroup','fallback','mode']
+  assert.deepEqual(props(chat).map(key).sort(),fields.sort(),'chat props')
+  for (const [k,attr] of [['agent','agentSessionAgent'],['tabId','id'],['sessionId','entityId']])
+    assert.equal(prop(propOf(chat,k)),attr)
+  function bind(name,id,prefix) {
+    const def=refs.get(id)?.defs[0], file=chunk(prefix), symbol=def?.node.imported?.name
+    assert(def?.parent?.source?.value===file && /^[a-zA-Z_$][\w$]*$/.test(symbol),prefix)
+    const source=parse(read(file))
+    const local=one(exportsOf(source).filter(s=>s.exported.name===symbol),prefix).local.name
+    result.modules[name]={file,symbol}
+    return {source,local}
+  }
+  const lazy=bind('lazy',chat.arguments[0].object,'TerminalPane')
+  const init=one(nodes(lazy.source,'VariableDeclarator').filter(d=>d.id.name===lazy.local &&
+    nodes(d,'ImportExpression').some(n=>literal(n.source)===view)),'lazy chat')
+  const loaded=one(calls(init).filter(c=>prop(c.callee)==='then' &&
+    literal(c.callee.object?.source)===view),'lazy export').arguments[0]
+  assert(loaded.body.object.name===loaded.params[0].name)
+  const viewAst=parse(read(view))
+  // Verify that the session hook distinguishes an active subscription
+  // from a viewed chat, and is consumed by the structured controller.
+  const prepare=chunk('use-structured-prompt-response-hold')
+  const session=parse(read(prepare))
+  const hook=one(session.body.filter(f=>f.type==='FunctionDeclaration' &&
+    nodes(f,'MemberExpression').some(n=>prop(n)==='isViewed') &&
+    nodes(f,'Property').some(p=>key(p)==='observedCursor') &&
+    calls(f).some(c=>prop(c.callee)==='activate')),'observation gate')
+  const exported=one(exportsOf(session).filter(s=>s.local.name===hook.id.name),'session hook')
+  const controllerFile=one(nodes(viewAst,'ImportDeclaration').map(n=>literal(n.source))
+    .filter(s=>s?.startsWith('./structured-agent-session-delivery-notices-') && s.endsWith('.js')),'controller')
+  const controller=parse(read(controllerFile))
+  const link=one(nodes(controller,'ImportDeclaration').filter(n=>literal(n.source)===prepare),'session import')
+  assert(link.specifiers.some(s=>s.imported?.name===exported.exported.name))
+  result.modules.prepare={file:prepare,symbol:exported.exported.name}
+  const component=one(exportsOf(viewAst).filter(s=>s.exported.name===prop(loaded.body)),'native chat').local.name
+  assert(viewAst.body.some(n=>n.declarations?.some(d=>d.id.name===component && d.init)))
+  assert(has(viewAst,'structured'))
+  assert(nodes(viewAst,'MemberExpression').some(n=>prop(n)==='sessionId'))
+  const tree=one(nodes(ast,'FunctionExpression').filter(f=>f.start<chat.start && f.end>chat.end),'pane owner')
+  const providers=[
+    ['portal','activity-portal-container','visible'],['editor','native-chat-composer-editor-owner'],
+    ['outage','native-chat-host-outage-owner','target'],['lifetime','native-chat-pane-lifetime','isVisible'],
+    ['memory','native-chat-view-memory','value'],['card','PaneCard']
+  ]
+  for (const [name,prefix,field] of providers) {
+    const file=chunk(prefix)
+    const call=one(all.filter(c=>c.start>tree.start && c.end<tree.end &&
+      refs.get(c.arguments[0])?.defs[0]?.parent?.source?.value===file),prefix)
+    assert(propOf(call,'children') && (!field || propOf(call,field)),prefix)
+    const child=bind(name,call.arguments[0],prefix)
+    if (name==='portal') {
+      const edge=one(calls(child.source).filter(n=>jsx(n) && propOf(n,'value') && propOf(n,'children')),'portal context')
+      const ref=links(child.source).refs.get(edge.arguments[0])?.defs[0]
+      const file=chunk('ime-overlay-escape'), symbol=ref?.node.imported?.name
+      assert(ref?.parent?.source?.value===file && /^[a-zA-Z_$][\w$]*$/.test(symbol))
+      const provider=parse(read(file))
+      const local=one(exportsOf(provider).filter(s=>s.exported.name===symbol),'portal scope').local.name
+      assert(nodes(provider,'VariableDeclarator').some(n=>n.id.name===local && prop(n.init?.callee)==='createContext'))
+      result.modules.scope={file,symbol}
+    }
+  }
+  const appScope=links(app)
+  const portals=calls(app).filter(c=>prop(c.callee)==='createPortal' &&
+    prop(c.arguments[1])==='body' && c.arguments[1].object.name==='document')
+  const dom=one([...new Set(portals.map(c=>appScope.refs.get(c.callee.object)))],'ReactDOM')
+  assert(dom && dom===appScope.top.get(dom.name))
+  // On 328 the editor uses the provider's shared session-scoped draft map.
+  // Resolve the actual import, and pin its use and scope key in the signed view.
+  const provider=chunk('I18nProvider')
+  const providerAst=parse(read(provider)), viewRefs=links(viewAst).refs
+  // Follow the host's own structured-view subscription and per-subject
+  // capture helper. The observed cursor never crosses the plugin boundary.
+  const services=parse(read(chunk('AppShellDeferredServices')))
+  const subscribe=one(nodes(services,'Property').filter(p=>key(p)==='subscribeStructuredViews' &&
+    p.value?.type==='Identifier'),'view subscription').value
+  const linkView=links(services).refs.get(subscribe)?.defs[0]
+  assert.equal(linkView?.parent?.source?.value,provider)
+  const observer=linkView.node.imported.name
+  const observe=one(exportsOf(providerAst).filter(s=>s.exported.name===observer),'view observer').local.name
+  const definitionOf=name=>one(providerAst.body.filter(f=>f.type==='FunctionDeclaration' && f.id.name===name),'view helper')
+  const emitted=one(nodes(hook,'Property').filter(p=>key(p)==='observedCursor'),'current observation')
+  const dispatch=one(calls(hook).filter(c=>c.arguments.some(arg=>arg.properties?.includes(emitted))),'publish observation')
+  const origin=links(session).refs.get(dispatch.callee)?.defs[0]
+  assert.equal(origin?.parent?.source?.value,provider)
+  const publish=definitionOf(one(exportsOf(providerAst).filter(s=>s.exported.name===origin.node.imported.name),'view publisher').local.name)
+  const listeners=one(nodes(publish,'ForOfStatement'),'observers').right.name
+  assert(listeners && ['add','delete'].every(op=>calls(definitionOf(observe)).some(c=>
+    c.callee?.object?.name===listeners && prop(c.callee)===op)))
+  const capture=one(providerAst.body.filter(f=>f.type==='FunctionDeclaration' &&
+    has(f,'[agent-subject-read] could not capture accepted view') &&
+    ['subjectKey','structured'].every(k=>nodes(f,'Property').some(p=>key(p)===k))),'capture subject')
+  const captured=direct(providerAst,capture.id.name)
+  imported(services,provider,captured)
+  result.modules.observe={file:provider,symbol:observer}
+  result.modules.capture={file:provider,symbol:captured}
+  function definition(id) {
+    const def=viewRefs.get(id)?.defs[0]
+    assert(def?.parent?.source?.value===provider,'draft import')
+    const symbol=def.node.imported.name
+    const local=one(exportsOf(providerAst).filter(s=>s.exported.name===symbol),'draft export').local.name
+    return {symbol,fn:one(providerAst.body.filter(f=>f.type==='FunctionDeclaration' && f.id.name===local),'draft helper')}
+  }
+  const scope=one(nodes(viewAst,'Property').filter(p=>key(p)==='draftScopeKey' &&
+    prop(p.value?.arguments?.[0])==='sessionId'),'session scope')
+  const scoped=definition(scope.value.callee).fn
+  const expr=one(nodes(scoped,'TemplateLiteral'),'draft template').expressions
+  assert(expr.length===2 && expr[1].name===scoped.params[0].name)
+  const prefix=one(nodes(providerAst,'VariableDeclarator').filter(n=>n.id.name===expr[0].name),'draft key')
+  assert.equal(literal(prefix.init),'agent-session:')
+  const reads=nodes(viewAst,'VariableDeclarator').filter(n=>n.id.type==='ObjectPattern' &&
+    ['images','pastedTextFiles'].every(k=>n.id.properties.some(p=>key(p)===k)) &&
+    viewRefs.get(n.init?.callee)?.defs[0]?.parent?.source?.value===provider)
+  const get=one(reads,'draft images').init
+  const {symbol,fn}=definition(get.callee)
+  assert(calls(fn).some(c=>prop(c.callee)==='get'))
+  assert(nodes(viewAst,'MemberExpression').some(n=>prop(n)==='text' &&
+    viewRefs.get(n.object?.callee)===viewRefs.get(get.callee) &&
+    n.object.arguments[0]?.name===get.arguments[0].name))
+  return {...result,dom:dom.name,draft:imported(app,provider,symbol)}
 }
 const pickerImports=b=>b.picker?['dropdown','menu','entries'].map(k=>b.picker[k].file):[]
 function discover(base,paths,read,version) {
@@ -177,14 +328,25 @@ function discover(base,paths,read,version) {
   const exports=new Set(exportsOf(providerAst).filter(x=>parsers.some(f=>f.id.name===x.local.name)).map(x=>x.exported.name))
   const parser=appCalls.filter(c=>bound(c.callee,provider) && c.arguments.length===1 &&
     prop(c.arguments[0])==='paneKey' && exports.has(appLinks.refs.get(c.callee).defs[0].node.imported.name))
-  if(parser.length===1 && rpc.length===1 && uses(rpc[0].callee.name,a=>literal(a[1])===methods[1]) &&
-      feeds.length===1 && ['getSessionObservation','getSnapshot','activate'].every(k=>
+  // The tab close and keep-alive paths may read the same feed. Require
+  // one bound import (including scope), not a particular number of users.
+  const feedBindings=new Set(feeds.map(c=>appLinks.refs.get(c.callee.object.callee.object.callee)))
+  if(parser.length===1 && feedBindings.size===1 && ['getSessionObservation','getSnapshot','activate'].every(k=>
         nodes(w,'Property').some(p=>key(p)===k))) {
-    // This optional surface must not affect ordinary replies or navigation.
-    try { result.picker=nativePicker(chunk,read) } catch { return result }
-    result.pane=parser[0].callee.name
-    result.rpc=rpc[0].callee.name
-    result.feed=feeds[0].callee.object.callee.object.callee.name
+    // Each optional surface has a separate, fail-closed contract.
+    if (rpc.length===1 && uses(rpc[0].callee.name,a=>literal(a[1])===methods[1])) {
+      try {
+        result.picker=nativePicker(chunk,read)
+        result.rpc=rpc[0].callee.name
+      } catch {}
+    }
+    if (version) {
+      try { result.drawer=nativeChat(chunk,read,app) } catch {}
+    }
+    if (result.picker || result.drawer) {
+      result.pane=parser[0].callee.name
+      result.feed=feeds[0].callee.object.callee.object.callee.name
+    }
   }
   return result
 }
@@ -197,18 +359,20 @@ function audit(base,candidate,b) {
   assert.deepEqual([...after.top.keys()].filter(k=>!before.top.has(k)),['useLocalMissionBoardRail'])
   const call=after.top.get('useLocalMissionBoardRail').defs[0].node.init
   const params=['__mbStore','__mbActivateWorktree','__mbTabHost','__mbActivateTab','__mbFocusInput','__mbFrames','__mbRpc','__mbFeed','__mbPane']
+  if (b.drawer) params.push('__mbDOM','__mbDraft')
   assert.deepEqual(call.callee.params.map(n=>n.name),params)
   assert.equal(call.arguments.length,params.length)
   for (const s of after.s.scopes) if(s.block!==call.callee)
     for (const p of params) assert(!s.set.has(p),'shadowed factory parameter')
-  ;[b.store,b.workspace,b.host,b.tab,b.focus,b.frames,b.rpc,b.feed,b.pane].forEach((name,i)=>{
+  ;[b.store,b.workspace,b.host,b.tab,b.focus,b.frames,b.rpc,b.feed,b.pane,...b.drawer?[b.drawer.dom,b.drawer.draft]:[]].forEach((name,i)=>{
     const a=call.arguments[i]
     if (!name) return assert.equal(literal(a),null)
     assert.equal(a.name,name,'factory binding')
     assert(before.top.has(name) && after.refs.get(a)===after.top.get(name),'unbound argument')
   })
   const imports=ast=>nodes(ast,'ImportExpression').map(n=>literal(n.source)??'<expression>').sort()
-  assert.deepEqual(imports(ast),[...imports(parse(base)),b.open,...pickerImports(b)].sort(),'dynamic edges')
+  const chats=Object.values(b.drawer?.modules||{}).map(m=>m.file)
+  assert.deepEqual(imports(ast),[...imports(parse(base)),b.open,...pickerImports(b),...chats].sort(),'dynamic edges')
   return {globals:old.size}
 }
 async function graph(config,source) {
@@ -243,6 +407,9 @@ async function graph(config,source) {
   assert.deepEqual(rails,[file])
   await link(resolve(file,b.open))
   if (b.picker) await link(resolve(file,b.picker.composer))
+  if (b.drawer) {
+    for (const name of ['parent','overlay','view']) await link(resolve(file,b.drawer[name]))
+  }
   await link(status)
   for (const id of paired) await link(id)
   const exports=[...modules].map(([id,m])=>[id,Object.getOwnPropertyNames(m.namespace).sort()]).sort()
@@ -258,6 +425,6 @@ async function main(c) {
   assert.deepEqual(b,a,'static graph changed')
   return {...scope,edges:b.edges.length,files:b.exports.map(e=>e[0])}
 }
-module.exports={discover,audit,graph,nativePicker,nativeSlices}
+module.exports={discover,audit,graph,nativePicker,nativeChat,nativeSlices}
 if(require.main===module && process.argv[2]) main(JSON.parse(fs.readFileSync(process.argv[2],'utf8')))
   .then(value=>console.log(JSON.stringify(value))).catch(e=>{console.error(e.message.slice(0,300),e.stack.split('\n').slice(-5));process.exitCode=1})

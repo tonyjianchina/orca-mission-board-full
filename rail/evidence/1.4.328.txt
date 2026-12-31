@@ -1,0 +1,13 @@
+2026-12-31 · Isolated Orca 1.4.328 · Electron 45.8.2 · generator 1.7.1
+python3 -B rail/test_loader.py
+App-kq9H5Q_L.js, 1480328 bytes on disk, via ASAR and via the Electron file protocol
+SHA-256 649ebe876f52ac3940569888403400ce51934341912bca39e1a67e1592594a28
+Tier A verified 799 modules, 3853 edges and 68 global names.
+Initial and repeated Electron file protocol loads each resolved 799 modules.
+test_entry.cjs verified 1701 dependency paths and both toolbar layouts for both keys.
+test_native.cjs passed native read replay for both plugin keys.
+Navigation passed 60 cases and 238 assertions with simulated selection receipts.
+The hidden cold start logged a missing bundled plugin manifest and an offline model list lookup failure.
+Factory baseline, COLD_START_PASS ffa12e2d6855
+The loader checks startup and rail integration. Test conversations require separate component checks.
+Remaining padding: 1566 bytes.

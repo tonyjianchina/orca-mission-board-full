@@ -28,7 +28,7 @@ test('agentTurn 取到最后一条助手消息的完整原文',async()=>{
   const calls = []
   const run = async (host,args) => {
     calls.push([host,...args])
-    return {entries:[
+    return {orcaSessionId:'e2203cc0-326c-4d61-a023-13eb6c58a8c3',entries:[
       {kind:'message',role:'user',text:'看下代码分支有哪些'},
       {kind:'tool',name:'bash'},
       {kind:'message',role:'assistant',text:'旧消息'},

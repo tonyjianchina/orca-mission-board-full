@@ -231,6 +231,31 @@ class CombinedGrant(Fixture):
         with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
             upgrade()
 
+    def test_drawer_upgrade_never_trades_away_capabilities_or_changes_scope(self):
+        self.b=fixture(self.app,'1.4.328')
+        self.data,self.gen=generate(self.b,self.analyze(self.b))
+        caps=dict(navigationBridge=True,ownerWindow=True,nativePicker=True,readSync=True)
+        def checked(features):
+            return lambda b,_:(self.data,dict(bridgeGen=self.gen,capabilities=features))
+        old=action(self.ctrl,'enable-auto',self.b.hash,dict(self.options,version=self.b.version,appAsarHash=self.b.asar),
+                   check=checked(caps))
+        prior=self.ctrl.consent()
+        opts=dict(confirm=True,generation=old['generation'],upgrade=True)
+        def upgrade(**changes):
+            return action(self.ctrl,'enable',old['hash'],opts,check=checked(dict(caps,**changes)))
+        with self.assertRaises(Incompatible):
+            upgrade(nativeChatEmbed=True)
+        with patch('restore.drawer_build',return_value=True):
+            for change in ({},{'nativeChatEmbed':'yes'},*[dict(nativeChatEmbed=True,**{k:False}) for k in caps]):
+                with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
+                    upgrade(**change)
+                self.assertEqual(prior,self.ctrl.consent())
+            result=upgrade(nativeChatEmbed=False)
+            self.assertFalse(result['capabilities']['nativeChatEmbed'])
+            self.assertEqual(prior,self.ctrl.consent())
+            with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
+                upgrade(nativeChatEmbed=True)
+
     def test_upgrade_local_reads_once(self):
         def legacy(build,progress):
             return self.data,dict(bridgeGen=self.gen,capabilities=dict(navigationBridge=True,

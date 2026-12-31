@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {setTimeout as delay} from 'node:timers/promises'
 import {JSDOM} from 'jsdom'
-import {summary} from '../model.mjs'
+import {summary,conversationKey} from '../model.mjs'
 
 function setupPanel(t) {
   const {window} = new JSDOM(readFileSync(new URL('./index.html',import.meta.url),'utf8'),{pretendToBeVisual:true})
@@ -176,7 +176,8 @@ test('刷新时保留未变的卡片与焦点，详情过期后仍按最新目�
   row.jump = {kind:'session',session:'a'}
   await events.get('updated')()
   assert.equal($('jump').textContent,'配对主机 · 原会话 ↗')
-  assert.equal(document.getElementById('conversation'),null)
+  assert.equal($('conversation').hidden,true)
+  assert.equal($('thread').childElementCount,0)
   await $('jump').onclick()
   assert.equal(jumps.length,2)
   assert.equal($('jumpFeedback').textContent,'已打开原会话')
@@ -370,7 +371,7 @@ test('任务更新后可继续写自由回复，重读前禁止发送，草稿�
       if (name==='snapshot') return summary({hosts:[host],rows:[row],at:Date.now(),problems:[]},{})
       if (name==='detail') {
         if (loading) await loading.promise
-        return {at:row.at,revision:row.question.revision,lane:row.lane,available:true,
+        return {at:row.at,conversationKey:input.conversationKey,revision:row.question.revision,lane:row.lane,available:true,
           choices:[{question:'有效期？',replies:[]}],receipts:{}}
       }
       if (name==='reply') sends.push(input)
@@ -512,7 +513,7 @@ test('model writes block every submission path, Escape closes the selector first
   assert.equal(stateReads,before+1,'refresh the new task revision once it arrives')
 })
 
-async function completionPanel(t,name) {
+async function completionPanel(t,name,native=false) {
   const window=setupPanel(t)
   const $=id=>document.getElementById(id)
   $('board').scrollTo=()=>{}
@@ -526,9 +527,15 @@ async function completionPanel(t,name) {
   })
   const seen={[rows[0].id]:now}
   const hooks={}
-  window.orca={plugin:{
+  window.IntersectionObserver=class {
+    constructor(notify) { hooks.intersect=isIntersecting=>notify([{isIntersecting}]) }
+    observe() {}
+  }
+  window.orca={...native&&{document:{get:async()=>{}}},plugin:{
     on:(name,fn)=>events.set(name,fn),
     async request(name,input) {
+      if (name==='drawerPrepare') return true
+      if (name==='drawerSignal') { hooks.signals.push(input);return true }
       if (name==='snapshot') {
         const snapshot=summary({rows,hosts,at:Date.now(),problems:[]},seen)
         await hooks.snapshot?.()
@@ -536,11 +543,12 @@ async function completionPanel(t,name) {
       }
       if (name==='detail') {
         const row=rows.find(r=>r.id===input.id)
-        return {at:row.at,lane:row.lane,roundId:row.roundId,revision:null,choices:[],receipts:{}}
+        return {at:row.at,lane:row.lane,roundId:row.roundId,revision:row.question?.revision??null,
+          conversationKey:input.conversationKey,choices:[],receipts:{},...hooks.detail?.(row)}
       }
       if (name==='mark') {
         marks.push(input.rows.map(r=>r.id))
-        await hooks.mark?.()
+        await hooks.mark?.(input.rows)
         for (const {id,at} of input.rows) seen[id]=at
       }
     }
@@ -562,7 +570,7 @@ async function completionPanel(t,name) {
     await delay(0)
   }
   const key=key=>document.body.dispatchEvent(new window.KeyboardEvent('keydown',{key,bubbles:true}))
-  return {window,$,rows,seen,marks,hooks,check,click,key,update:()=>events.get('updated')()}
+  return {window,$,rows,seen,marks,hooks,events,check,click,key,update:()=>events.get('updated')()}
 }
 
 test('最近完成原位已读，原生同步、刷新、新轮次与状态迁移分别处理',async t=>{
@@ -719,4 +727,168 @@ test('原位已读保留已归并工作者和标题，归档状态更新时卡�
   $('density').click()
   check('ABCD',2)
   assert.equal(document.querySelector('.card .worker-count').textContent,'2')
+})
+
+async function historyPanel(t,name,native=false) {
+  const panel=await completionPanel(t,name,native)
+  const {rows,hooks,update}=panel
+  for (const row of rows) {
+    row.session='session-'+row.id
+    row.canReply=true
+    row.conversation={paneKey:'pane-'+row.id,worktreeId:'project',kind:'chat'}
+  }
+  hooks.detail=row=>({history:{messages:[{role:'user',text:row.title},{role:'assistant',text:'reply'}]}})
+  await update()
+  return panel
+}
+
+test('右栏历史可见后只标读一次，延迟回执不换输入框、不移动已读卡，未读视图手动刷新再重排',async t=>{
+  const {$,rows,marks,hooks,check,click,update}=await historyPanel(t,'history-read')
+  const row=rows[1],saved=Promise.withResolvers()
+  let request
+  hooks.mark=async rows=>{request=rows;await saved.promise}
+  document.querySelector('#stats .unread').click()
+  const board=$('board')
+  board.scrollTop=254
+  board.scrollLeft=120
+  await click('A')
+  const first=$('thread').firstChild,editor=$('reply')
+  editor.value='草稿 A'
+  editor.dispatchEvent(new window.Event('input'))
+  $('thread').scrollTop=7
+  check('ABC',3)
+  await delay(110)
+  await update()
+  assert.equal(marks.length,0)
+  await delay(230)
+  check('ABC',2)
+  assert.deepEqual(request,[{id:row.id,at:row.at,roundId:row.roundId,conversationKey:conversationKey(row)}])
+  await update()
+  check('ABC',2)
+  saved.resolve()
+  await delay(0)
+  check('ABC',2)
+  assert.equal(document.querySelector('.card[aria-current=true] .read-label').textContent,'✓ 已读')
+  assert.equal($('reply'),editor)
+  assert.equal(editor.value,'草稿 A')
+  assert.equal($('thread').firstChild,first)
+  assert.deepEqual([board.scrollTop,board.scrollLeft,$('thread').scrollTop],[254,120,7])
+  await $('refresh').onclick()
+  check('BC',2)
+  assert.equal($('reply'),editor)
+  assert.equal(editor.value,'草稿 A')
+  assert.equal($('thread').firstChild,first)
+  assert.equal(marks.length,1)
+  $('close').click()
+})
+
+test('右栏历史切页、遮住或切到任务详情时必须取消计时，回到对话重新等可见时间',async t=>{
+  const {window,$,hooks,marks,check,click}=await historyPanel(t,'history-hidden')
+  await click('A')
+  window.dispatchEvent(new window.Event('pagehide'))
+  await delay(330)
+  assert.equal(marks.length,0,'pagehide')
+  window.dispatchEvent(new window.Event('pageshow'))
+  await delay(145)
+  hooks.intersect(false)
+  await delay(40)
+  hooks.intersect(true)
+  await delay(160)
+  assert.equal(marks.length,0,'intersection lost and restored')
+  $('chatToggle').click()
+  await delay(320)
+  assert.equal(marks.length,0,'task summary')
+  check('ABCD',3)
+  $('chatToggle').click()
+  await delay(330)
+  check('ABCD',2)
+  assert.equal(marks.length,1)
+})
+
+test('未读卡同一时间、轮次换题，延迟标读不得确认旧详情未展示的新版本',async t=>{
+  const {rows,click,update,marks,check,$}=await historyPanel(t,'history-revision')
+  await click('A')
+  rows[1].question={revision:'next'}
+  await update()
+  await delay(330)
+  assert.equal(marks.length,0)
+  check('ABCD',3)
+  $('close').click()
+})
+
+test('旧会话标读在途时切换面板，同时间同轮次的新地址不会套用乐观已读或进入原阅读队列',async t=>{
+  const {rows,click,update,marks,check,hooks,$}=await historyPanel(t,'history-pending')
+  const gate=Promise.withResolvers()
+  hooks.mark=()=>gate.promise
+  await click('A')
+  await delay(340)
+  check('ABCD',2)
+  rows[1].conversation.paneKey='new-A'
+  rows[2].conversation.paneKey='new-B'
+  await update()
+  check('ABCD',3)
+  assert.equal($('thread').childElementCount,0)
+  assert.equal($('position').textContent,'1 / 2')
+  $('nextResult').click()
+  await delay(0)
+  assert.equal($('title').textContent,'C')
+  gate.reject(Error('旧目标失效'))
+  await delay(0)
+  assert.equal(marks.length,1)
+  $('close').click()
+})
+
+test('右栏标读失败回滚且不反复重试，重新打开后才重试',async t=>{
+  const {click,marks,check,hooks,$}=await historyPanel(t,'history-failure')
+  hooks.mark=()=>{throw Error('保存失败')}
+  await click('A')
+  await delay(650)
+  check('ABCD',3)
+  assert.equal(marks.length,1)
+  assert.match($('feedback').textContent,/保存失败/)
+  delete hooks.mark
+  await click('A')
+  await delay(330)
+  assert.equal(marks.length,2)
+  check('ABCD',2)
+})
+
+test('原生就绪前不标读，切页后旧通知作废，延迟标读和主动刷新不更换挂载周期',async t=>{
+  const {window,$,click,marks,events,hooks,check,update}=await historyPanel(t,'history-native',true)
+  const data=hooks.detail
+  hooks.detail=row=>({...data(row),ticket:row.id})
+  hooks.signals=[]
+  $('conversation').getBoundingClientRect=()=>({left:440,top:105,width:480,height:480,right:920,bottom:585})
+  const notify=({ticket,cycle})=>events.get('drawer-state')({ticket,cycle,phase:'ready'})
+  await click('A')
+  await delay(335)
+  const [first]=hooks.signals
+  assert(first?.box)
+  check('ABCD',3)
+  notify(first)
+  assert.equal($('chatState').textContent,'原生会话')
+  window.dispatchEvent(new window.Event('pagehide'))
+  notify(first)
+  await delay(330)
+  assert.equal(marks.length,0)
+  window.dispatchEvent(new window.Event('pageshow'))
+  await delay(125)
+  const last=hooks.signals.at(-1)
+  assert(last.box && last.cycle>first.cycle)
+  notify(first)
+  await delay(325)
+  assert.equal(marks.length,0)
+  notify(last)
+  await delay(112)
+  await update()
+  check('ABCD',3)
+  await delay(224)
+  check('ABCD',2)
+  assert.equal($('compose').hidden,true)
+  await $('refresh').onclick()
+  check('BCDA',2)
+  assert.equal(hooks.signals.at(-1),last)
+  assert.equal($('chatState').textContent,'原生会话')
+  assert.equal(marks.length,1)
+  $('close').click()
 })

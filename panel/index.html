@@ -82,6 +82,10 @@
         <div id="jumpFeedback" role="status"></div>
         <div id="feedback" role="status"></div>
       </div>
+      <div class="bar" id="chatBar" hidden>
+        <span id="chatState" role="status"></span>
+        <button id="chatToggle" aria-controls="conversation" hidden></button>
+      </div>
       <div class="sheet">
         <div class="detail-heading">
           <h2 id="title" aria-live="polite"></h2>
@@ -119,6 +123,9 @@
         <span id="answerCount" role="status"></span>
         <button class="primary" id="submitAll" aria-describedby="answerCount" disabled>一起提交</button>
       </div>
+      <section id="conversation" aria-label="会话记录" hidden>
+        <div id="thread" tabindex="0"></div>
+      </section>
       <section id="compose" hidden>
         <div id="composeHead">
           <label for="reply" id="recipient">自由回复</label>

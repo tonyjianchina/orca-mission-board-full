@@ -29,14 +29,14 @@ async function localFiles(row,text,run) {
   return files.filter(Boolean)
 }
 
-export async function taskDescription(row,run=cli) {
+export async function taskDescription(row,run=cli,turn) {
   // A Bot chat can host many items. Only the linked chat turn owns the
   // transcript. An item description or a shared close note cannot identify it.
   const session = row.archived ? row.jump?.session : row.session
   const ownsTurn = row.archived ? row.id===row.host+'/agent/'+session :
     row.agent || row.followUp || row.chatPreview
   const {answer,prompt,pending} = session && ownsTurn
-    ? await agentTurn(row.host,session,run,row.archived) : {}
+    ? turn ?? await agentTurn(row.host,session,run,row.archived) : {}
   let detail = row.detail || ''
   let original
   if (row.archived) {

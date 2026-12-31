@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {day} from './sources.mjs'
 
 // A request to acknowledge is valid for one observed completion only. Never
@@ -75,7 +75,14 @@ export function readBridge() {
 function completion(row, prior, change, since, seenAt, archived) {
   const {at,closedAt,resultHash} = row
   const start = change?.start
-  const fresh = prior && (!prior.id ||
+  // A Bot can reassign an item without changing its title, timestamp or
+  // summary. Keep only digests. An archived entry may lose its live pane.
+  const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  const address=row.session && digest([row.host,row.session,row.jump?.bot])
+  const pane=row.conversation?.paneKey && digest(row.conversation.paneKey)
+  const moved=(address && prior?.address && address!==prior.address) ||
+    (pane && prior?.pane && pane!==prior.pane)
+  const fresh = prior && (moved || !prior.id ||
     (closedAt && prior.closedAt && closedAt!==prior.closedAt) ||
     (resultHash && prior.hash && resultHash!==prior.hash) ||
     (start && prior.start && start>prior.start))
@@ -84,9 +91,11 @@ function completion(row, prior, change, since, seenAt, archived) {
   // Subsequent rounds always get a new key, even at the same timestamp.
   const legacy = !prior && Number.isSafeInteger(at) && at>0 && (seenAt===at || archived?.at===at)
   const round = !prior || fresh
-    ? {id:legacy ? at : randomUUID(),floor:prior?.start || prior?.floor || 0}
+    ? {id:legacy ? at : randomUUID(),floor:moved ? 0 : prior?.start || prior?.floor || 0}
     : {...prior}
   round.at = at
+  if (address) round.address=address
+  if (pane) round.pane=pane
   if (closedAt) round.closedAt = closedAt
   if (row.completedChat) round.chat = row.completedChat
   if (resultHash) round.hash = resultHash

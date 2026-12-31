@@ -75,7 +75,11 @@ function nativeSlices(source,storeExport) {
     bodies.push('const '+role+'='+code.replace(/external(\d+)/g,(_,index)=>refs[index]))
     return names
   }
-  const [notify,edit,aliases,remove,collect,workspace,latest,stamp,age,turn,lookup]=include('reads',reads)
+  const readRefs=include('reads',reads)
+  // 1.4.328 batches marker cleanup around the same synchronous store edit.
+  // Validate the wrapper as well as the edit before executing either in QA.
+  const batch=readRefs.length===12 ? readRefs.splice(9,1)[0] : null
+  const [notify,edit,aliases,remove,collect,workspace,latest,stamp,age,turn,lookup]=readRefs
   const [clearMarker]=include('marks',marks)
   const actions=defs.get(marks).body.body.find(s=>s.type==='ReturnStatement').argument.properties
   const mark=actions.find(p=>p.key?.name==='markAgentAttentionUnread')
@@ -96,10 +100,18 @@ function nativeSlices(source,storeExport) {
     [collect,'()=>{}'],[workspace,'()=>null'],[markWorkspace,'()=>{}']])
   const helpers={edit,draft,record,aliases,turn,notify,capture,lookup,...functions}
   for(const [role,name] of Object.entries(helpers)) stubs.set(name,role)
+  if (batch) {
+    const [changes,settle,flush]=include('batch',batch)
+    // Replay only the pane edit. No workspace marker writes or UI events.
+    stubs.set(batch,'batch')
+    stubs.set(changes,'()=>null')
+    stubs.set(settle,'()=>{}')
+    stubs.set(flush,'()=>{}')
+  }
   for(const [name,value] of stubs) bodies.push('const '+linked.get(name)+'='+value)
   const code=bodies.join('\n')+'\n;({marks,reads})'
   const digest=createHash('sha256').update(code).digest('hex')
-  assert.equal(digest,'9b0e45ae644eaaef6c5a9f5f0e038aaafc5ea58b75a190766037ea17412be8ae','read reducer contract '+digest)
+  assert.equal(digest,batch?'76d0b6e70b2a22d7404be15ac5d6d2e7e14e217787b534d4a46d09254e15b6f1':'9b0e45ae644eaaef6c5a9f5f0e038aaafc5ea58b75a190766037ea17412be8ae','read reducer contract '+digest)
   return code
 }
 

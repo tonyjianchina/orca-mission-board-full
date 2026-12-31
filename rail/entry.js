@@ -91,5 +91,5 @@ function useLocalMissionBoardRail(React, runtime, RailButton, RailTooltip, repor
   const hideLocalStatus = jsx('style',{
     children:'body:has([data-app-rail-item="mission-board"]) [data-plugin-status-bar-group="left"] button[aria-label*=", [MB] "]{display:none!important}'
   })
-  return jsxs(Fragment,{children:[jsx(RailTooltip,{tooltip:item.tooltip,children:button}),hideLocalStatus,picker]})
+  return jsxs(Fragment,{children:[jsx(RailTooltip,{tooltip:item.tooltip,children:button}),hideLocalStatus,picker/* optional drawer */]})
 }

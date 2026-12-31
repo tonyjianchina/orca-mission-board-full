@@ -13,6 +13,7 @@ import {handleLinks,linkedText,webAddress} from './rich-text.js'
 import {clearImages,displayImages,previewImages} from './images.js'
 import {copy} from './document-tools.mjs'
 import {detailDocuments,linkTaskFiles} from './documents.js'
+import {conversationPanel} from './conversation.js'
 
 translateShell()
 const views = {status:{...initial,mode:'status'},group:{...initial}}
@@ -46,6 +47,24 @@ const pendingReads = new Map()
 let snapshot
 const nav = navigation({changeScope,showGroups})
 const drawerSize = setupSidebars(request,message)
+let readTimer,readOrigin,agentProbe
+const chat = conversationPanel(api,request,syncDetail,phase=>{
+  if (phase==='close') return closeDetail()
+  if (phase==='previous' || phase==='next') {
+    if (!$('reading').hidden) $(phase==='previous'?'prevResult':'nextResult').click()
+    return
+  }
+  if (phase==='search') return nav.search()
+  if (phase==='previousGroup' || phase==='nextGroup') nav.step(phase==='previousGroup'?-1:1)
+},()=>{
+  // The renderer can see an agent change before the next board snapshot.
+  // Ask for fresh CLI data once. Only a verified detail can re-enable input.
+  const origin=selected
+  clearTimeout(agentProbe)
+  agentProbe=setTimeout(()=>{
+    if (selected===origin && chat.rechecking()) void fetchBoard(true,false)
+  },300)
+})
 api.plugin.on('drawer-width',drawerSize.sync)
 let sending = false
 let lastError = ''
@@ -372,12 +391,15 @@ function renderList(reset,unchanged) {
   const grid = el('div',state.lane ? 'grid single' : 'grid')
   grid.append(...groups.map(column=>group(column,unread)))
   completed = new Map(done.map((row,index)=>[completionKey(row),{index,read:row.read}]))
+  const {scrollLeft,scrollTop}=$('board')
   $('board').replaceChildren(grid)
   $('quiet').hidden = !quiet.length || !!state.lane
   const expanded = state.quiet
   $('quiet').textContent = (expanded?t('收起'):t('展开'))+t('静默工作区 ')+quiet.length
   $('quiet').setAttribute('aria-expanded',String(expanded))
   if (expanded && !$('quiet').hidden) $('board').append(group({lane:'quiet',title:lanes.quiet,rows:quiet}))
+  $('board').scrollLeft=scrollLeft
+  $('board').scrollTop=scrollTop
   if (prior) cardFor(prior)?.querySelector('.'+focused.className)?.focus({preventScroll:true})
   if (heading) grid.querySelector('.'+heading+' .lane-title')?.focus({preventScroll:true})
 }
@@ -388,7 +410,7 @@ let renderedList
 function render(reset=false) {
   if (!snapshot) return
   board = pendingReads.size ? {...snapshot,rows:snapshot.rows.map(row=>
-    row.lane==='done' && pendingReads.has(completionKey(row)) ? {...row,read:true} : row)} : snapshot
+    row.lane==='done' && pendingReads.has(readKey(row)) ? {...row,read:true} : row)} : snapshot
   const key = JSON.stringify([board.hosts,board.rows,state,new Date().toDateString()])
   const unchanged = key===renderedList
   if (!unchanged || reset) {
@@ -509,7 +531,19 @@ function syncDetail() {
   const accepted = fullyReplied(detail.choices,detail.receipts)
   const waiting = row?.lane==='waiting' && row.replied
   const stale = !sameVersion || row.canReply!==selected.canReply || (row.lane!==selected.lane && !waiting)
-  if (stale && sameRound && row.lane!=='done' && (waiting || accepted) && !sending && !$('reply').value) {
+  // Status changes and decisions need a new board action grant. Reuse
+  // the native view while the verified address and agent stay the same.
+  const sameChat = row && draftSession(row)===draftSession(selected) &&
+    row.canReply && row.conversationAgent===selected.conversationAgent
+  const unavailable = !!lastError || !taskDataReady(board,selected.host)
+  if (row && row.conversationKey && row.conversationKey===selected.conversationKey &&
+      row.canReply && (!sameChat || !selected.canReply) && !unavailable &&
+      !sending && !$('reply').value && !modelControls.busy()) {
+    void openDetail(row)
+    return
+  }
+  if (stale && sameRound && row.lane!=='done' && (waiting || accepted) && !sending && !$('reply').value &&
+      !(sameChat && detail.ticket)) {
     void openDetail(row)
     return
   }
@@ -530,8 +564,31 @@ function syncDetail() {
     $('phase').className = answered ? 'waiting' : row.lane
     $('phase').textContent = answered ? t('已回复') : lanes[row.lane]
   }
-  const unavailable = !!lastError || !taskDataReady(board,selected.host)
-  const blocked = stale || unavailable
+  if (selected.conversationKey && selected.conversationKey!==row?.conversationKey &&
+      !(selected.archived && !row)) {
+    chat.close()
+    clearCard()
+    $('choices').replaceChildren()
+    $('context').textContent=t('会话标识已变化，请刷新')
+    $('original').textContent=$('description').textContent=''
+    $('reply').value=''
+    $('children').replaceChildren()
+    $('links').replaceChildren()
+    $('combined').hidden=$('compose').hidden=true
+    $('send').disabled=$('reply').readOnly=true
+    $('criteria').textContent=''
+    modelControls.reset()
+    detail=null
+    feedback(t(row?'任务已更新，请重新打开详情':'当前列表中已找不到此任务'),true,true)
+    return
+  }
+  chat.sync(!!sameChat && !unavailable && !Object.values(detail.receipts).includes('unknown'))
+  if (sameChat && detail.ticket && !unavailable && !sending && !chat.readOnly() &&
+      chat.native() && !detail.updating && !detail.updateFailed &&
+      (row.revision!==detail.revision || row.roundId!==selected.roundId ||
+       row.lane!==selected.lane && !waiting)) void refreshConversation(row)
+  queueRead()
+  const blocked = stale || unavailable || chat.readOnly() || !!detail.updating
   if (!blocked && $('feedback').classList.contains('sync')) feedback('')
   const pending = sending || !!detail.receipts.manual
   // Only an explicit review can transfer text to a newer version of this chat.
@@ -552,11 +609,11 @@ function syncDetail() {
     detail.workerKey=key
   }
   for (const b of $('children').querySelectorAll('button')) b.disabled = !row || unavailable
-  $('compose').hidden = !selected.canReply || (row && !row.canReply && !$('reply').value) || ((accepted || waiting) && !$('reply').value)
-  modelControls.update(selected,detail,blocked || pending,board.modelBridge && !$('compose').hidden,board.at)
+  $('compose').hidden = chat.native() || !selected.canReply || (row && !row.canReply && !$('reply').value) || ((accepted || waiting) && !$('reply').value)
+  modelControls.update(selected,detail,blocked || pending,board.modelBridge && !chat.readOnly() && !$('compose').hidden,board.at)
   const locked = blocked || pending || modelControls.busy()
   $('send').disabled = locked || !$('reply').value.trim()
-  $('reply').readOnly = pending || unavailable || (stale && !canKeepDraft)
+  $('reply').readOnly = pending || unavailable || chat.readOnly() || (stale && !canKeepDraft)
   $('notice').hidden = stale
   const status = $('feedback')
   const nearReply = canKeepDraft && !$('compose').hidden
@@ -588,6 +645,12 @@ function syncDetail() {
     }
   }
   if (blocked && !sending && (stale || selected.canReply)) {
+    if (!stale && chat.readOnly() && !unavailable) return
+    if (stale && chat.native() && !detail.updateFailed &&
+        (!detail.choices.length || accepted || waiting || detail.updating) && !unavailable) {
+      if (status.classList.contains('sync')) feedback('')
+      return
+    }
     const received = Object.values(detail.receipts).includes('accepted')
     if (stale && !canKeepDraft && sameRound && row.lane===selected.lane && (received || waiting) && row.lane!=='done') {
       feedback(row?.lane==='needs' ? t('任务有新的待处理内容，请重新打开详情') : t('原会话已接收，任务已更新'),false,true)
@@ -752,7 +815,7 @@ function displayDetail(r,data,native) {
   const section = completed ? $('result') : $('background')
   section.append($('description'))
   documents.show($('description'),description,node=>linkTaskFiles(node,data.files,(file,button)=>{
-    if (detail===data) return action('openTaskFile',{id:r.id,at:data.at,file},button)
+    if (detail===data) return action('openTaskFile',{id:r.id,at:data.at,conversationKey:r.conversationKey??null,file},button)
   }))
   $('result').hidden = !completed || !description
   $('background').hidden = completed || !description
@@ -761,6 +824,7 @@ function displayDetail(r,data,native) {
   $('completion').hidden = !data.criteria || data.criteria===description
   $('completion').open = !data.choices.length && !description
   data.workerKey=null
+  chat.open(data)
   if (data.receipts.manual) feedback(data.receipts.manual==='accepted'?t('已提交到原会话'):t('请在原会话核对送达情况'))
   syncDetail()
   const visibleLinks = new Set([...$('askCard').querySelectorAll('a')].map(a=>a.href))
@@ -774,7 +838,7 @@ function cardFor(id) {
 }
 
 function draftSession(row) {
-  return row.sessionLink || row.replySession
+  return row.conversationKey || row.sessionLink || row.replySession
 }
 
 function draftKey(row) {
@@ -783,6 +847,9 @@ function draftKey(row) {
 
 function closeDetail(restoreFocus=true) {
   if (!selected) return
+  chat.close()
+  cancelRead()
+  clearTimeout(agentProbe)
   clearCard()
   const card = $('board').querySelector('.card[aria-current=true]')
   card?.removeAttribute('aria-current')
@@ -814,11 +881,80 @@ function showDetail(r,trigger) {
   if (trigger?.matches(':focus-visible')) $('close').focus({preventScroll:true})
 }
 
-async function loadDetail(row) {
-  const data = await request('detail',{id:row.id})
-  if (data.at!==row.at || data.revision!==row.revision || (data.roundId ?? null)!==(row.roundId ?? null) ||
+async function loadDetail(row,retain) {
+  const data = await request('detail',{id:row.id,conversationKey:row.conversationKey??null,
+    ...retain && {resume:retain.ticket,access:retain.access}})
+  if ((data.conversationKey??null)!==(row.conversationKey??null) || data.at!==row.at || data.revision!==row.revision || (data.roundId ?? null)!==(row.roundId ?? null) ||
       data.lane!==row.lane) throw new Error(t('任务已变化，请重新打开'))
   return data
+}
+
+async function refreshConversation(row) {
+  const original=detail,origin=selected
+  original.updating=true
+  try {
+    const [data,native]=await Promise.all([loadDetail(row,original),renderer])
+    if (detail!==original || origin!==selected) return
+    const latest=board.rows.find(r=>r.id===row.id)
+    if (!latest || draftSession(latest)!==draftSession(row) ||
+        latest.conversationAgent!==row.conversationAgent || !latest.canReply) return
+    // Status may change yet again during the read. The new access token
+    // supersedes the old one even if we need another refresh immediately.
+    if (latest.revision!==row.revision || latest.lane!==row.lane || latest.roundId!==row.roundId) {
+      original.access=data.access
+      return
+    }
+    selected={...row}
+    modelControls.reset()
+    clearCard()
+    $('choices').replaceChildren()
+    $('links').replaceChildren()
+    $('askCard').classList.remove('ask')
+    $('askAuthor').hidden=true
+    feedback('')
+    displayDetail(row,data,native)
+  } catch {
+    if (detail===original) original.updateFailed=true
+  } finally {
+    original.updating=false
+    if (detail===original && selected===origin) syncDetail()
+  }
+}
+
+// The sort order follows a completion. Pending reads also belong to the
+// exact chat and question that were displayed, never a replacement pane.
+function readKey(row) {
+  return JSON.stringify([completionKey(row),draftSession(row),row.revision])
+}
+
+function cancelRead() {
+  clearTimeout(readTimer)
+  readOrigin=null
+}
+
+function queueRead() {
+  const origin=selected
+  if (origin.readRequested) return
+  const readable=()=>origin===selected && detail && origin.lane==='done' && !origin.read &&
+    visible() && chat.readable() && !lastError && !document.hidden && !$('drawer').hidden &&
+    $('issues').hidden && !$('viewer').open && $('railOffer').hidden &&
+    board.rows.some(r=>r.id===origin.id && !r.read && r.lane==='done' &&
+      r.at===origin.at && readKey(r)===readKey(origin))
+  if (!readable()) return cancelRead()
+  if (readOrigin===origin) return
+  cancelRead()
+  readOrigin=origin
+  function confirm() {
+    if (readOrigin!==origin) return
+    readOrigin=null
+    if (!readable()) return
+    // selected is a copy for this opening only. An optimistic render and
+    // its rollback both call syncDetail. Retry only on an explicit reopen.
+    origin.readRequested=true
+    void markRead([origin],null,origin)
+  }
+  if (!detail.history && !detail.ticket) confirm()
+  else readTimer=setTimeout(confirm,280)
 }
 
 async function reviewDetail(row,review) {
@@ -847,10 +983,13 @@ async function reviewDetail(row,review) {
 }
 
 async function openDetail(r,trigger,loaded) {
+  chat.close()
+  cancelRead()
+  clearTimeout(agentProbe)
   // Only a card click starts a batch. Stepping and reloading keep the anchor.
   if (trigger) {
     reading = r.lane==='done' && (!r.read || state.lane==='unread')
-      ? readingQueue.map(({id,roundId})=>({id,roundId})) : []
+      ? readingQueue.map(row=>({id:row.id,roundId:row.roundId,session:draftSession(row)})) : []
   }
   // The same card may be opened twice while its first request is still in flight.
   const selection = {...r}
@@ -888,28 +1027,27 @@ async function openDetail(r,trigger,loaded) {
   try {
     const [data,native] = await Promise.all([loaded ?? loadDetail(r),renderer])
     if (selected!==selection) return
+    const fresh=board.rows.find(row=>row.id===r.id)
+    if (!fresh || draftSession(fresh)!==draftSession(r)) throw new Error(t('会话标识已变化，请刷新'))
     displayDetail(r,data,native)
-    if (selected===selection && r.lane==='done' && !r.read &&
-        board.rows.some(row=>row.lane==='done' && !row.read && completionKey(row)===completionKey(r) &&
-          row.at===r.at && row.revision===r.revision)) {
-      await markRead([r],null,selection)
-    }
   } catch(error) {
     if (selected===selection) $('context').textContent=error.message
   }
 }
 
 async function submit(answer) {
-  if (!detail || sending || modelControls.busy()) return
+  if (!detail || sending || modelControls.busy() || chat.readOnly() || (answer.text && chat.native())) return
   const current = detail
   const row = selected
   const keys = answer.answers?.map(a=>a.index) ?? [answer.choice?.index ?? 'manual']
+  if (current.receipts.manual || keys.some(key=>current.receipts[key])) return
   const manual = keys[0]==='manual'
   sending = true
   syncDetail()
   feedback(t('正在提交…'))
   try {
-    const result = await request('reply',{id:row.id,at:row.at,roundId:row.roundId,version:current.version,
+    const result = await request('reply',{id:row.id,conversationKey:row.conversationKey??null,access:current.access,
+      at:row.at,roundId:row.roundId,version:current.version,
       revision:current.revision,...answer,confirm:true,locale,modelRevision:modelControls.revision()})
     for (const key of keys) current.receipts[key] = 'accepted'
     if (manual) drafts.delete(draftKey(row))
@@ -955,13 +1093,13 @@ async function markRead(rows,control,origin) {
     control.disabled = true
     closeDetail(false)
   }
-  const key = origin && completionKey(origin)
+  const key = origin && readKey(origin)
   if (key) {
     pendingReads.set(key,false)
     render()
   }
   try {
-    await request('mark',{rows:rows.map(({id,at,roundId})=>({id,at,roundId}))})
+    await request('mark',{rows:rows.map(({id,at,roundId,conversationKey})=>({id,at,roundId,conversationKey:conversationKey??null}))})
     if (key) pendingReads.set(key,true)
     await fetchBoard(false,!!control)
   } catch(error) {
@@ -984,7 +1122,7 @@ function updateReading() {
   // marking it read still anchors the drawer until the reader moves on.
   const current = new Map(board.rows.filter(r=>r.lane==='done').map(r=>[r.id,r]))
   const available = reading.filter(r=>r.id===selected.id ||
-    (current.has(r.id) && current.get(r.id).roundId===r.roundId))
+    (current.has(r.id) && current.get(r.id).roundId===r.roundId && draftSession(current.get(r.id))===r.session))
   const index = available.findIndex(r=>r.id===selected.id)
   $('reading').hidden = index<0
   if (index<0) return
@@ -1005,7 +1143,7 @@ $('reply').oninput = ()=>{
 $('jump').onclick = ()=>action('jump',{id:selected.id},$('jump'))
 $('close').onclick = ()=>closeDetail()
 document.addEventListener('keydown',event=>{
-  if (event.isComposing || event.defaultPrevented) return
+  if (event.isComposing || event.keyCode===229 || event.defaultPrevented) return
   if (event.key==='Escape' && !$('issues').hidden) {
     event.preventDefault()
     showIssues(false)
@@ -1077,6 +1215,7 @@ async function probeBridge() {
   try {
     const result=await request('probeBridge')
     displayReload(result?.reloadEvent)
+    if (result?.ready) chat.resume()
     if(result?.ready!==lastReady) {
       lastReady=!!result?.ready
       if(board) void fetchBoard()
@@ -1086,12 +1225,12 @@ async function probeBridge() {
 void probeBridge()
 setInterval(probeBridge,5000)
 api.plugin.on('rail-progress',displayRail)
-const visible = observeVisibility(request,()=>fetchBoard(false,true))
+const visible = observeVisibility(request,()=>fetchBoard(false,true),cancelRead)
 api.plugin.on('updated',()=>visible() && fetchBoard())
 api.plugin.on('model-changed',data=>modelControls.changed(data.id))
 api.plugin.on('reply-state',data=>{
   if (!detail || selected.id!==data.id || selected.at!==data.at || selected.roundId!==data.roundId ||
-      detail.revision!==data.revision) return
+      (selected.conversationKey??null)!==(data.conversationKey??null) || detail.revision!==data.revision) return
   if (data.receipts) Object.assign(detail.receipts,data.receipts)
   else detail.receipts[data.key] = data.status
   syncDetail()

@@ -5,9 +5,10 @@ import {readBridge,completionState,sameCompletion} from './read-state.mjs'
 import {collector} from './sources.mjs'
 import {createRefreshScheduler} from './refresh-scheduler.mjs'
 import {readBotSidebar} from './bot-sidebar.mjs'
-import {openTaskFile,taskDescription} from './task-files.mjs'
-import {build,summary,badge,syncReplies} from './model.mjs'
-import {copySessionLink,resolveNavigationTarget,navigate,pairedNavigation,replyHandler,showBoard,conversationLock} from './actions.mjs'
+import {openTaskFile} from './task-files.mjs'
+import {drawerBridge,fitDetail} from './drawer.mjs'
+import {build,summary,badge,syncReplies,conversationKey} from './model.mjs'
+import {checkRevision,copySessionLink,resolveNavigationTarget,navigate,pairedNavigation,replyHandler,showBoard,conversationLock} from './actions.mjs'
 import {modelBridge} from './model-bridge.mjs'
 import {sessionModels} from './session-model.mjs'
 import {markdownService} from './native/client.mjs'
@@ -39,6 +40,7 @@ export default function activate(orca) {
   })
   const reload=windowReload(rail.windows.reloadEvent)
   disposeBoard = () => {
+    drawer.dispose()
     reload.dispose()
     rail.dispose()
     schedule.dispose()
@@ -95,6 +97,7 @@ export default function activate(orca) {
       if (!next.problems.some(p=>p.label==='状态栏')) next.problems.push({label:'状态栏',code:'update_failed'})
     }
     board = next
+    drawer.reconcile()
     orca.panels.post('updated',{at:next.at})
     return status
   }
@@ -134,6 +137,7 @@ export default function activate(orca) {
       console.warn('看板同步失败', error.code || error.name)
       if (!board) board = build({data:[],problems:[]})
       board.problems = [{label:'看板同步',code:'sync_failed',at:board.rows.length ? board.at : null}]
+      drawer.reconcile()
       await syncBotBadges([],board)
       await orca.host.call('statusBar.update',await countsFor(board)).catch(()=>{})
       orca.panels.post('updated',{at:board.at})
@@ -153,7 +157,7 @@ export default function activate(orca) {
       if (!targets.length || input.read===false) throw new Error('请选择未读的完成结果')
       const changes = targets.map(target=>{
         const row = find(target)
-        if (!sameCompletion(row,target)) throw new Error('完成记录已变化，请刷新')
+        if (conversationKey(row)!==(target.conversationKey??null) || !sameCompletion(row,target)) throw new Error('完成记录已变化，请刷新')
         return {row,read:true}
       })
       await publish(board,changes,true)
@@ -165,13 +169,25 @@ export default function activate(orca) {
   const bridge=modelBridge(orca,rail,async()=>{
     await orca.host.call('statusBar.update',bridgeStatus(board.counts,await rail.status(),++probe))
   })
+  const drawer=drawerBridge(orca,rail,()=>board,undefined,row=>{
+    const round=state?.rounds?.[row.id]
+    return round?.confirmed && round.id===row.roundId && state.seen[row.id]===row.at
+  })
   const lock=conversationLock()
   const models=sessionModels(bridge,lock)
-  const reply=replyHandler(undefined,orca.storage,lock,models.verify)
+  const reply=replyHandler(undefined,orca.storage,lock,models.verify,(_task,input,panel)=>{
+    const now=find(input)
+    drawer.authorize(now,input,panel)
+    checkRevision(now,input)
+  })
   registerBridgeHello(orca,rail,navigation,()=>board,bridge)
   function modelRequest(name,run) {
     orca.panels.handle(name,async (input,ctx)=>{
-      try { return await run(find(input),input,ctx.panel) }
+      try {
+        const task=find(input)
+        drawer.authorize(task,input,ctx.panel)
+        return await run(task,input,ctx.panel)
+      }
       catch (error) {
         // Waking a dormant session can publish a newer timestamp. Keep the
         // strict destination check and offer that revision for explicit review.
@@ -185,6 +201,7 @@ export default function activate(orca) {
   modelRequest('switchModel',async (task,input,panel)=>{
     const valid=()=>{
       const row=find(input)
+      drawer.authorize(row,input,panel)
       return taskDataReady(board,row.host) && row.canReply &&
         row.session===task.session && row.at===task.at && row.version===task.version &&
         row.question?.revision===task.question?.revision
@@ -247,26 +264,34 @@ export default function activate(orca) {
   })
   orca.panels.handle('detail',async (input,ctx)=>{
     const row = find(input)
-    const description = await taskDescription(row)
+    const description = await drawer.load(row,input,ctx.panel)
     const status=await rail.status()
     const ready=status.active && status.capabilities?.navigationBridge
     const target=child=>resolveNavigationTarget(row,child,ready)
-    return {lane:row.lane,roundId:row.roundId ?? null,...description,criteria:row.criteria || '',
+    return fitDetail({lane:row.lane,roundId:row.roundId ?? null,...description,criteria:row.criteria || '',
       urls:row.urls || [],images:imageInfo(row.question),askedAt:row.question?.askedAt || null,
       event:row.question?.event || null,actor:row.question?.actor?.kind || null,
       hasHistory:row.host==='local' && !!row.uid && !row.question?.event,
       context:row.question?.context || '',available:!!row.question?.available,
       revision:row.question?.revision || null,receipts:row.canReply ? await reply.receipts(row) : {},
       choices:row.choices || [],version:row.version ?? null,at:row.at ?? null,
-      target:target(null)?.kind || null,children:(row.children || []).map((c,i)=>({key:c.key,preview:c.preview,title:c.title,lane:c.lane,workspace:c.workspace || '',jump:!!target(i)}))}
+      target:target(null)?.kind || null,children:(row.children || []).map((c,i)=>({key:c.key,preview:c.preview,title:c.title,lane:c.lane,workspace:c.workspace || '',jump:!!target(i)}))})
   })
-  orca.panels.handle('openTaskFile',input=>openTaskFile(find(input),input))
+  orca.panels.handle('openTaskFile',input=>{
+    const row=find(input)
+    if (conversationKey(row)!==(input.conversationKey??null)) throw Error('会话标识已变化，请刷新')
+    return openTaskFile(row,input)
+  })
   orca.panels.handle('illustration',async input=>{
     const row = find(input)
-    if (row.question?.revision!==input.revision) return null
+    if (conversationKey(row)!==(input.conversationKey??null) || row.question?.revision!==input.revision) return null
     return imageInfo(await illustrationFor(row))
   })
-  orca.panels.handle('image',input=>imageChunk(find(input),input))
+  orca.panels.handle('image',input=>{
+    const row=find(input)
+    if (conversationKey(row)!==(input.conversationKey??null)) throw Error('会话标识已变化，请刷新')
+    return imageChunk(row,input)
+  })
   orca.panels.handle('copySession',input=>copySessionLink(board,input.link))
   orca.panels.handle('jump',async (input,ctx)=>{
     const fromLink = input.link!=null
@@ -292,6 +317,7 @@ export default function activate(orca) {
   orca.panels.handle('mark',mark)
   orca.panels.handle('reply',async (input,ctx)=>{
     const task = find(input)
+    drawer.authorize(task,input,ctx.panel)
     if (!taskDataReady(board,task.host)) throw new Error('数据不完整，请先刷新')
     try {
       return await reply(task,input,ctx.panel)
@@ -300,13 +326,14 @@ export default function activate(orca) {
         const key = String(input.choice?.index ?? 'manual')
         if (!input.answers && !receipts[key]) return
         const state = input.answers ? {receipts} : {key,status:receipts[key]}
-        orca.panels.post('reply-state',{id:task.id,at:task.at,roundId:task.roundId ?? null,revision:task.question?.revision || null,...state})
+        orca.panels.post('reply-state',{id:task.id,at:task.at,roundId:task.roundId ?? null,conversationKey:conversationKey(task),revision:task.question?.revision || null,...state})
       }).catch(()=>console.warn('答复状态同步失败'))
       // A collection begun before submission may still contain the old question.
       void schedule.afterCurrent()
     }
   })
   orca.panels.handle('visibility',(visible,ctx)=>{
+    if (visible===true) drawer.retain(ctx.panel.id)
     schedule.visibility(ctx.panel.id,visible===true)
     return true
   })

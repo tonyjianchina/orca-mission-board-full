@@ -146,24 +146,35 @@ function answerFor(task,input) {
   return {keys,message}
 }
 
-export async function checkDestination(task,handle,run=cli) {
+export async function checkDestination(task,handle,run=cli,{view=false}={}) {
   const current = await run(task.host,['agent','show',handle])
-  if (current.kind!=='chat' || current.orcaSessionId!==task.session) throw new Error('会话标识已变化，请刷新')
+  if (current.kind!=='chat' || current.orcaSessionId!==task.session || !Array.isArray(current.places))
+    throw new Error('会话标识已变化，请刷新')
+  if (task.conversation?.ambiguous || current.places?.length>1)
+    throw Error('会话不唯一，送达待核对，请查看原会话')
+  if (task.conversation && current.places.length===1 && !sameChatPlace(task,current.places[0]))
+    throw Error('会话标识已变化，请刷新')
   if (task.number && !current.places?.length) {
-    const {chats} = await run(task.host,['bot','chats','--bot',task.jump.bot])
-    if (!chats.some(c=>c.id===task.session && !c.closed)) throw new Error('请先打开原会话')
-  } else if (!current.places?.some(a=>a.kind==='chat' && (task.number || a.updatedAt===task.at))) {
+    if (task.conversation?.paneKey) throw Error('会话标识已变化，请刷新')
+    const {chats,truncated} = await run(task.host,['bot','chats','--bot',task.jump.bot])
+    if (truncated || chats.filter(c=>c.id===task.session && !c.closed).length!==1)
+      throw new Error('请先打开原会话')
+  // Native chat can be receiving tokens between the board snapshot and
+  // agent show. This exception belongs only to viewing that same live pane.
+  // Board replies and model writes still require the exact snapshot.
+  } else if (!current.places.some(a=>a.kind==='chat' && (task.number || a.updatedAt===task.at ||
+      view && Number.isSafeInteger(a.updatedAt) && a.updatedAt>task.at && sameChatPlace(task,a)))) {
     throw Object.assign(Error('会话状态已变化，请在原会话中核对'),{code:'stale_chat'})
   }
   const place = current.places?.length===1 ? current.places[0] : null
   if (!task.number) return place
   const {item} = await run(task.host,['bot','item','show',String(task.number)])
   // The displayed completion time may include a later turn in the same chat.
-  const changed = task.lane==='done'
+  const changed = task.lane==='done' || task.followUp
     ? item.status!=='done' || item.closedAt!==task.closedAt
     : ['canceled','done'].includes(item.status) || (item.lastActivityAt || item.updatedAt)!==task.at
   if (item.uid!==task.uid || item.number!==task.number || item.chat?.id!==task.session ||
-      item.owner?.botId!==task.jump.bot || changed || questionDetails(item).revision!==task.question.revision) {
+      item.owner?.botId!==task.jump.bot || changed || !task.followUp && questionDetails(item).revision!==task.question?.revision) {
     throw new Error('事项或问题已变化，请重新打开详情')
   }
   return place
@@ -178,6 +189,18 @@ export function sessionTarget(task,place) {
   const sessionId=/^structured-agent-session-(.+):[^:]+$/.exec(place.paneKey)?.[1]
   if (!sessionId || sessionId.startsWith('bot-group-')) return null
   return {host:task.host,sessionId,paneKey:place.paneKey}
+}
+
+// The CLI is explicitly scoped to the selected host. A remote agent show
+// describes its own execution host as "local". Require the list and show
+// observations to agree on this as well as the complete pane and workspace.
+export function sameChatPlace(task,place) {
+  const a=task.conversation
+  const target=sessionTarget(task,place)
+  return !!(target && a?.kind==='chat' && !a.ambiguous && a.paneKey===target.paneKey &&
+    a.worktreeId && a.worktreeId===place.worktreeId && a.worktreeId===task.jump?.id &&
+    task.jump.session===task.session && a.hostId && a.hostId===place.hostId &&
+    (task.host!=='local' || a.hostId==='local') && a.agent && a.agent===place.agent)
 }
 
 export function conversationLock() {
@@ -202,7 +225,7 @@ export function conversationLock() {
   }
 }
 
-export function replyHandler(run=cli,storage=new Map(),lock=conversationLock(),verify) {
+export function replyHandler(run=cli,storage=new Map(),lock=conversationLock(),verify,authorize) {
   // Follow-ups belong to one completion, independently of prior question receipts.
   function storageKey(task) {
     const turn = task.lane==='done' ? ['done',task.roundId ?? task.at] : task.question?.event || task.at
@@ -210,13 +233,24 @@ export function replyHandler(run=cli,storage=new Map(),lock=conversationLock(),v
       task.host,task.id,turn
     ])).digest('hex')
   }
+  // Do not change this bucket when temporary duplicates appear. If an
+  // item changes chats then moves back, its first delivery still counts.
+  const address=task=>createHash('sha256').update(JSON.stringify([
+    task.host,task.session,task.jump?.bot,task.conversation?.paneKey
+  ])).digest('hex')
+  function forChat(saved,task) {
+    // Older installations stored one map of numeric choices per turn.
+    return saved?.byChat ? saved.byChat[address(task)] || {} : saved || {}
+  }
   async function receipts(task) {
-    return await storage.get(storageKey(task)) || {}
+    return forChat(await storage.get(storageKey(task)),task)
   }
   async function reply(task,input,panel) {
     const {keys,message} = answerFor(task,input)
     return lock(task,async reserve=>{
-      const prior = await receipts(task)
+      const id = storageKey(task)
+      const saved = await storage.get(id)
+      const prior = forChat(saved,task)
       if (prior.manual || keys.some(key=>prior[key])) throw new Error('已有提交记录，请在原会话核对')
       if (input.answers && keys.length!==unansweredChoices(task.question.choices,prior).length) {
         throw new Error('请选完所有待答项后一起提交')
@@ -225,13 +259,18 @@ export function replyHandler(run=cli,storage=new Map(),lock=conversationLock(),v
       const target=reserve(await checkDestination(task,handle,run))
       if (verify) await verify(task,input,panel,target)
       // All answers in one message share a single reservation and receipt.
-      const id = storageKey(task)
-      function save(status) {
+      async function save(status) {
         const record = {...prior}
-        for (const key of keys) record[key] = status
-        return storage.set(id,record)
+        if (status) for (const key of keys) record[key] = status
+        const existing=await storage.get(id)
+        return storage.set(id,{byChat:{...existing?.byChat,[address(task)]:record}})
       }
       await save('unknown')
+      // A new card may have replaced the grant while storage, the CLI or
+      // model verification was pending. No await between this guard and
+      // handing off to the CLI. Remove only our unissued reservation.
+      try { authorize?.(task,input,panel) }
+      catch (error) { await save(); throw error }
       try {
         const result = await run(task.host,['agent','send',handle,message])
         if (result?.status!=='accepted' || result.receipt?.orcaSessionId!==task.session ||

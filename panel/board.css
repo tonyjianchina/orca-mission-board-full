@@ -832,3 +832,37 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
   :lang(en) #stats button {gap:2px;padding-inline:2px;font-size:10px}
   :lang(en) #stats .dot {display:none}
 }
+
+/* The editor webview reserves this rectangle for a native sibling in Orca.
+   Keep the resize grip and the task's original controls outside the slot. */
+#chatBar {flex:none;gap:8px;padding:5px var(--pad);background:var(--canvas);
+  border-bottom:1px solid var(--hair);color:var(--sub);font-size:11.5px;line-height:17px}
+#chatState {flex:1}
+#chatState.error {color:color-mix(in srgb,#d97706 56%,var(--fg))}
+#chatToggle {flex:none;padding:3px 7px;font-size:12px;color:var(--link)}
+#jump.history-jump {color:var(--link);font-weight:600;background:color-mix(in srgb,var(--link) 9%,transparent)}
+#drawer[data-chat] .sheet {flex:none;max-height:32%;padding:11px var(--pad) 10px;
+  border-bottom:1px solid var(--hair)}
+#drawer[data-chat] .detail-heading {align-items:center;margin:0}
+#drawer[data-chat] #title {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#drawer[data-chat] .sheet>:not(.detail-heading,#meta,#askCard),
+#drawer[data-chat]:not([data-approval]) #askCard {display:none}
+#drawer[data-chat] #askCard {margin-top:9px}
+#drawer[data-chat] #progress {display:none}
+#conversation {position:relative;flex:1;min-height:0;margin-left:11px;isolation:isolate}
+#thread {position:absolute;inset:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;
+  padding:14px var(--pad) 16px max(6px,calc(var(--pad) - 11px));user-select:text}
+#thread:focus-visible {outline:1px solid var(--blue);outline-offset:-2px}
+#thread article+article {margin-top:18px}
+#thread .prompt {white-space:pre-wrap;width:fit-content;max-width:90%;margin-left:auto;
+  padding:9px 13px;background:color-mix(in srgb,var(--fg) 7%,var(--bg));border-radius:14px}
+#thread .history-limit {color:var(--sub);font-size:12px;text-align:center;margin:2px 0 17px}
+#thread .markdown>:first-child {margin-top:0}
+#thread .markdown>:last-child {margin-bottom:0}
+#drawer[data-connecting] #conversation:after {content:"";position:absolute;top:0;left:0;
+  width:35%;height:2px;background:var(--blue);opacity:.5}
+@media (max-height:480px) {
+  #drawer[data-chat] .sheet {max-height:24%;padding-block:5px}
+  #drawer[data-chat] #title {-webkit-line-clamp:1}
+  #drawer[data-chat] #meta {display:none}
+}

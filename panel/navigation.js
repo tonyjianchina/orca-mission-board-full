@@ -364,15 +364,18 @@ export function navigation({changeScope,showGroups}) {
       search.blur()
     }
   }
+  function focusSearch() {
+    showGroups()
+    treeOpen = true
+    renderTree()
+    search.focus()
+    search.select()
+  }
   document.addEventListener('keydown',event=>{
-    if (event.isComposing || event.defaultPrevented || event.target.matches('textarea,select,[contenteditable]')) return
+    if (event.isComposing || event.keyCode===229 || event.defaultPrevented || event.target.matches('textarea,select,[contenteditable]')) return
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase()==='k') {
       event.preventDefault()
-      showGroups()
-      treeOpen = true
-      renderTree()
-      search.focus()
-      search.select()
+      focusSearch()
       return
     }
     if (event.metaKey || event.ctrlKey || event.altKey || event.target.matches('input')) return
@@ -382,5 +385,5 @@ export function navigation({changeScope,showGroups}) {
     }
   })
   small.addEventListener('change',renderTree)
-  return {render,updateHostStatus}
+  return {render,updateHostStatus,search:focusSearch,step}
 }

@@ -1,3 +1,17 @@
+# v1.7.16
+
+- 在右栏向上滚动，回看同一会话的多轮问答。已核准的 Orca 1.4.328 宽屏看板可直接使用当前窗口原有的聊天和输入框，保留原标签页及草稿。
+- 窄栏、原标签页已关闭或原生会话不可用时，按需显示最近 100 条事件中可见的用户和助手消息。较早的内容可在「原会话」查看。无法确认唯一目标时暂停回复。
+- 阅读完成结果时，未读数更新，卡片仍停在原位。自动刷新和关闭右栏保留顺序。点「刷新」重新排序，并从「未读」视图移除已读卡片。
+- 已核实的工作者合并到原任务。工作者离开 Agent 列表后，详情仍保留已确认的派单进展。没有可核实的会话时不提供直达按钮。
+- 本次不增加插件权限。首次启用完整版集成会备份并修改兼容的 Orca 渲染器，严格签名校验会失败。已有旧版入口时，可在「左侧入口与精准跳转 → 更多设置」选择「更新并检测原生会话」，保存草稿后重新加载窗口。
+
+- Scroll up in the drawer to read earlier turns. On the verified Orca 1.4.328 build, the wide board can use the original chat and composer in the same window, keeping the tab and draft.
+- A narrow drawer, a closed source tab or an unavailable integration falls back to visible user and assistant messages from the latest 100 events. Open **Original chat** for older messages. Replies pause when the target is uncertain.
+- Unread counts update as you read. Automatic updates and closing the drawer keep cards in place. Select **Refresh** to sort again and remove read results from **Unread**.
+- Verified workers appear under their original task. Details retain confirmed progress after workers leave the Agent list. Shortcuts appear only for verified destinations.
+- No additional plugin permissions are required. Initial full integration backs up and changes the compatible Orca renderer, which invalidates strict signature verification. For an older integration, choose **Activity bar & navigation → More settings → Update and check native chat** if available. Save your drafts and reload the window.
+
 # v1.7.10
 
 - 选中「全部主机」时，各主机标签显示任务总数、待我处理数、进行中数量和未读提示。同步异常时，受影响主机的总数位置显示「同步异常」。

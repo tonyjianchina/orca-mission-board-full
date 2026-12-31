@@ -1,6 +1,6 @@
 // Orca keeps the sidebar frame alive when hidden. Intersection also catches
 // a collapsed iframe while the surrounding window is still visible.
-export function observeVisibility(request,onShow) {
+export function observeVisibility(request,onShow,onHide=()=>{}) {
   let intersecting = true
   let shown
   let heartbeat
@@ -12,6 +12,7 @@ export function observeVisibility(request,onShow) {
     shown = next
     clearInterval(heartbeat)
     if (shown) heartbeat = setInterval(report,5000)
+    else onHide()
     void report()
     if (resumed) onShow()
   }
@@ -25,6 +26,7 @@ export function observeVisibility(request,onShow) {
   document.addEventListener('visibilitychange',update)
   window.addEventListener('pagehide',()=>{
     shown = false
+    onHide()
     clearInterval(heartbeat)
     void report()
   })

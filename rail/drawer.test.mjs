@@ -1,0 +1,188 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {runInNewContext} from 'node:vm'
+
+const source=readFileSync(new URL('./drawer.js',import.meta.url),'utf8')
+const job={host:'local',worktree:'folder:W',sessionId:'session-A',agent:'codex',paneKey:'verified'}
+const tab={worktreeId:job.worktree,entityId:job.sessionId,agentSessionAgent:job.agent,
+  id:'tab-A',groupId:'group',executionHostId:'local',contentType:'agent-session'}
+const guest={url:'fixture://wide',partition:'board'}
+const box=[1200,800,650,110,550,690]
+function setup() {
+  const registration=[],panels=[]
+  const fixture={draft:{text:'',images:[]},others:[],snapshot:{ownerByWorkspace:{'local|folder:W':'main'}}}
+  const api={ownership:{
+    windowKey:'main',get:async()=>fixture.snapshot,listOtherWindowTabs:async()=>fixture.others,
+    onChanged:fn=>{fixture.change=fn;return ()=>{fixture.change=null}}
+  }}
+  const frame={src:guest.url,tagName:'WEBVIEW',isConnected:true,getURL:()=>guest.url,
+    getAttribute:name=>name==='partition'?guest.partition:null,checkVisibility:()=>true,
+    getBoundingClientRect:()=>({width:900,height:600,left:100,top:40}),
+    closest:()=>({dataset:{pluginEditorSurface:'id'}})}
+  const document={hidden:false,querySelectorAll:()=>panels,addEventListener:(name,fn)=>registration.push([name,fn]),
+    removeEventListener:(name,fn)=>registration.splice(registration.findIndex(pair=>pair[1]===fn),1)}
+  const state={activeWorktreeId:'board',activeFileId:'id',activeView:'terminal',activeTabType:'editor',
+    getActiveTab:()=>({contentType:'editor',entityId:'id',worktreeId:'board'}),
+    unifiedTabsByWorktree:{[job.worktree]:[tab]}}
+  panels.push(frame)
+  const impl=runInNewContext(source+'\n;({drawerTab,drawerWindow,drawerRect,drawerKey,EmbeddedChat})',{
+    window:{api},document,__mbDOM:{createPortal(){}},__mbTabHost:(_,item)=>item.executionHostId,
+    __mbPane:key=>key==='verified'?job.sessionId:null,__mbDraft:key=>{
+      assert.equal(key,'agent-session:'+job.sessionId)
+      return fixture.draft
+    }
+  })
+  return Object.assign(fixture,{impl,registration,panels,api,document,state,frame})
+}
+
+test('only the unique, decoded session in this workspace and host may mount, even for equal names',()=>{
+  const x=setup()
+  const match=(j=job)=>x.impl.drawerTab(x.state,j)
+  assert.equal(match(),tab)
+  for (const bad of [{paneKey:'unchecked'},{host:'paired'},{sessionId:'session-B'},
+      {worktree:'other'},{agent:''},{host:''}])
+    assert.throws(()=>match({...job,...bad}),e=>e==='invalid')
+  assert.throws(()=>match({...job,agent:'claude'}),e=>e==='recheck')
+  const list=x.state.unifiedTabsByWorktree[job.worktree]
+  list.push({...tab,id:'duplicate',executionHostId:'runtime:other'})
+  assert.throws(match,e=>e==='ambiguous')
+  list.splice(0,list.length)
+  assert.throws(match,e=>e==='missing')
+  list.push({...tab,executionHostId:'runtime:peer%2Fhome'})
+  assert.equal(match({...job,host:'peer/home'}),list[0])
+  list[0].paneKey='other'
+  assert.throws(()=>match({...job,host:'peer/home'}),e=>e==='invalid')
+})
+
+test('non-empty drafts, images and target selections must be owned by the matching execution host',()=>{
+  const x=setup()
+  const match=()=>x.impl.drawerTab(x.state,job)
+  for(const data of [{text:'A'},{unsavedText:'A'},{pastedTextFiles:{file:'A'}},
+    {images:[{}]},{targetSelection:{agent:'codex'}},{document:{}},{skillOrigin:{}}]){
+    for(const owner of [undefined,{workspaceId:'other',executionHostId:'local'},
+      {workspaceId:job.worktree,executionHostId:'runtime:paired'}]){
+      x.draft={...data,owner}
+      assert.throws(match,e=>e===(owner?'invalid':'unowned'))
+    }
+    x.draft={...data,owner:{workspaceId:job.worktree,executionHostId:'local'}}
+    assert.equal(match(),tab)
+  }
+})
+
+test('window ownership changes revoke and split/foreign duplicates fail closed',async()=>{
+  const x=setup(),owner={cleanup:[]}
+  const key='local|folder:W'
+  let revoked=0
+  const verify=async()=>x.impl.drawerWindow(job,tab,owner,()=>revoked++)
+  await verify()
+  x.change(x.snapshot)
+  assert.equal(revoked,0)
+  const moved={ownerByWorkspace:{[key]:'other'}}
+  x.change(moved)
+  assert.equal(revoked,1)
+  x.snapshot=moved
+  await assert.rejects(verify,e=>e==='invalid')
+  const group={windowKey:'main',agentSessionIds:[job.sessionId],tabIds:[tab.id]}
+  x.snapshot={...moved,splitByWorkspace:{[key]:[group]}}
+  await verify()
+  x.others=[tab]
+  await assert.rejects(verify,e=>e==='ambiguous')
+  x.others=[]
+  x.snapshot.splitByWorkspace[key].push({...group,windowKey:'other'})
+  await assert.rejects(verify,e=>e==='invalid')
+  delete x.api.ownership.get
+  await assert.rejects(verify,e=>e==='unavailable')
+  for(const remove of owner.cleanup)remove()
+  assert.equal(x.change,null)
+})
+
+test('layout must belong to the one visible wide editor in the active document, with exact guest partition and URL',()=>{
+  const x=setup()
+  const rect=(area=box,web=x.frame,entry=guest,state=x.state)=>x.impl.drawerRect(web,entry,area,state,true)
+  assert.deepEqual({...rect()},{left:587.5,top:122.5,width:412.5,height:517.5})
+  const rejected=fn=>assert.throws(fn,e=>e==='suspended')
+  for(const patch of [{isConnected:false},{checkVisibility:()=>false},{src:'other'},{getURL:()=>''},
+    {closest:()=>null},{getBoundingClientRect:()=>({width:0,height:0})}])
+    rejected(()=>rect(box,{...x.frame,...patch}))
+  assert.throws(()=>rect(box,{...x.frame,getBoundingClientRect:()=>({width:500,height:510})}),e=>e==='layout')
+  for(const patch of [{url:'other'},{partition:'different'},{partition:''}])
+    rejected(()=>rect(box,x.frame,{...guest,...patch}))
+  for(const patch of [{activeView:'settings'},{activeTabType:'terminal'},{activeWorktreeId:'other'},
+    {activeFileId:'other'},{getActiveTab:()=>null}])rejected(()=>rect(box,x.frame,guest,{...x.state,...patch}))
+  for (const [index,value] of [[0,500],[1,Infinity],[2,0],[3,-2],[4,350],[5,710],[5,NaN]]) {
+    const changed=box.slice()
+    changed[index]=value
+    rejected(()=>rect(changed))
+  }
+  x.document.hidden=true
+  rejected(()=>rect())
+  x.document.hidden=false
+  x.panels.push(x.frame)
+  rejected(()=>rect())
+})
+
+test('reject unrelated plugin IDs and remove the only IPC listener on unmount',()=>{
+  for(const pluginKey of ['evil.mission-board','local.mission-board','tonyjianchina.mission-board']){
+    const x=setup()
+    let cleanup
+    const React={useLayoutEffect:f=>{cleanup=f()},useState:()=>[null,()=>{}]}
+    x.impl.EmbeddedChat({React,jsx:()=>{},pluginKey})
+    assert.equal(x.registration.length,pluginKey.startsWith('evil.')?0:1)
+    cleanup?.()
+    assert.equal(x.registration.length,0)
+  }
+})
+
+test('board shortcuts are local to the conversation and do not consume IME or editing keys',()=>{
+  const {impl}=setup()
+  function fire(key,editing,attrs={}) {
+    const log=[]
+    impl.drawerKey({key,nativeEvent:{},target:{closest:()=>editing},preventDefault:()=>log.push('prevent'),
+      stopPropagation:()=>log.push('stop'),...attrs},phase=>log.push(phase))
+    return log
+  }
+  for(const [key,phase] of [['[','previousGroup'],[']','nextGroup'],['ArrowLeft','previous'],['ArrowRight','next']]){
+    assert.deepEqual(fire(key,false),['stop','prevent',phase])
+    assert.deepEqual(fire(key,true),[])
+    assert.deepEqual(fire(key,false,{metaKey:true}),[])
+    assert.deepEqual(fire(key,false,{repeat:true}),[])
+  }
+  for(const flags of [{nativeEvent:{isComposing:true}},{keyCode:229},{defaultPrevented:true}])
+    assert.deepEqual(fire('Escape',false,flags),[])
+  assert.deepEqual(fire('K',false,{metaKey:true}),['stop','prevent','search'])
+  assert.deepEqual(fire('k',true,{metaKey:true}),[])
+  assert.deepEqual(fire('Escape',true),['stop','prevent','close'])
+  assert.deepEqual(fire('Enter',true),[])
+})
+
+test('a native read uses only the visible local observation, exact epoch, pane, turn and owner',()=>{
+  const read=runInNewContext(source+'\n;drawerRead')
+  const view={sessionId:job.sessionId,target:{kind:'local'},observationKey:'epoch:done',
+    observedCursor:{epoch:'epoch',sequence:15}}
+  const agent={state:'done',updatedAt:550}
+  const notices=[]
+  const k=job.paneKey
+  const state={agentStatusByPaneKey:new Map([[k,agent]]),unreadAgentCompletionPanes:{},
+    acknowledgedAgentsByPaneKey:{},manuallyUnreadTurnsByPaneKey:{},
+    acknowledgeAgents:(keys,reads)=>notices.push({keys:[...keys],reads:[...reads]})}
+  const snapshot={subjectKey:k,structured:view}
+  const accept=(s=state,target=job,at=550,event=view,current=snapshot)=>read(s,target,at,event,()=>[current])
+  for(const kind of ['waiting','working','unknown'])accept({...state,agentStatusByPaneKey:new Map([[k,{...agent,state:kind}]])})
+  for(const partial of [{restoredUnconfirmed:true},{mainAgent:{state:'running'}},{updatedAt:551}])
+    accept({...state,agentStatusByPaneKey:new Map([[k,{...agent,...partial}]])})
+  for(const field of ['unreadAgentCompletionPanes','manuallyUnreadTurnsByPaneKey','acknowledgedAgentsByPaneKey'])
+    accept({...state,[field]:{[k]:550}})
+  for(const mismatch of [{host:'other'},{paneKey:'other'},{sessionId:'other'}])accept(state,{...job,...mismatch})
+  for(const mismatch of [{sessionId:'other'},{target:{kind:'environment',environmentId:'remote'}},
+      {observationKey:'old'},{observedCursor:{epoch:'other',sequence:15}},{observedCursor:{epoch:'epoch',sequence:14}}]){
+    accept(state,job,550,{...view,...mismatch})
+    accept(state,job,550,view,{...snapshot,structured:{...view,...mismatch}})
+  }
+  accept(state,job,550,view,{subjectKey:'other',structured:view})
+  accept(state,job,549)
+  assert.equal(notices.length,0)
+  accept()
+  assert.equal(notices.length,1)
+  assert.deepEqual(notices[0],{keys:[k],reads:[snapshot]})
+})

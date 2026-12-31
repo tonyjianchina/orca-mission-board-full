@@ -560,16 +560,22 @@ test('未显示为标签页的 Bot 聊天通过归属和关闭状态复核，选
   assert.deepEqual(sent,['关于事项 #5（问题 q1）\n选哪个 → 方案乙'])
 })
 
+// Exercise reply admission with the complete identity returned by list and
+// show. A title and kind alone cannot prove the current chat destination.
+const addressed={...data.agents[1],workspace:item.owner.name,worktreeId:'folder:bot',
+  paneKey:'structured-agent-session-thread:fixture',hostId:'local',agent:'codex'}
+const replyHost={...remote,bots:[{...item.owner,id:item.owner.botId}],agents:[data.agents[0],addressed]}
+
 test('隔离回复仅接受显式确认，防重复和过期版本，禁用自动代答',async()=>{
   const sent = []
   let version = item.version
   const reply = replyHandler(async (host,args)=>{
     if (args[0]==='bot') return {item:{...item,version}}
-    if (args[1]==='show') return {kind:'chat',orcaSessionId:'thread',places:[{kind:'chat'}]}
+    if (args[1]==='show') return {kind:'chat',orcaSessionId:'thread',places:[addressed]}
     sent.push([host,args])
     return accepted
   })
-  const row = board.rows[0]
+  const row = build({data:[{...replyHost,host:data.host,items:[item]}],problems:[]},now).rows[0]
   const input = {version:7,at:now,revision:row.question.revision,text:'测试回复',confirm:true}
   await assert.rejects(reply(row,{...input,confirm:false}))
   version++
@@ -589,7 +595,7 @@ const ask = {eventId:'q2',text:'本轮只检查预览。\n\n1. 要发布吗？\n
   ]}
 const original = {...item,question:ask,waitingAsk:'q2',doneMeans:'检查完成。'}
 function example(i=original) {
-  const row = build({data:[{...remote,items:[i]}],problems:[]},now).rows[0]
+  const row = build({data:[{...replyHost,items:[i]}],problems:[]},now).rows[0]
   const input = {version:i.version,at:row.at,revision:row.question.revision,choice:{index:0,picks:[1]},confirm:true}
   return {row,input}
 }
@@ -601,7 +607,7 @@ function fixture() {
   const run = async (host,args)=>{
     assert.equal(host,'peer')
     if (args[1]==='item') return {item:state.item}
-    if (args[1]==='show') return {kind:'chat',orcaSessionId:'thread',places:[{kind:'chat'}]}
+    if (args[1]==='show') return {kind:'chat',orcaSessionId:'thread',places:[addressed]}
     sent.push(args)
     return state.result
   }
@@ -609,7 +615,7 @@ function fixture() {
 }
 
 test('最近完成的聊天可从原会话继续，每轮独立防重，终端和无会话记录只读',async()=>{
-  const agent = {...data.agents[1],state:'done'}
+  const agent = {...addressed,state:'done'}
   const agents = [agent,{...agent,kind:'terminal',orcaSessionId:'terminal'},
     {...agent,orcaSessionId:null,paneKey:'without-session'}]
   const result = build({data:[{...data,items:[],agents}],problems:[]},now)
@@ -618,7 +624,7 @@ test('最近完成的聊天可从原会话继续，每轮独立防重，终端�
   const sent = []
   let updatedAt = now+1
   const reply = replyHandler(async (host,args)=>{
-    if (args[1]==='show') return {kind:'chat',orcaSessionId:'thread',places:[{kind:'chat',updatedAt}]}
+    if (args[1]==='show') return {kind:'chat',orcaSessionId:'thread',places:[{...addressed,updatedAt}]}
     sent.push([host,...args])
     return accepted
   })
@@ -636,8 +642,8 @@ test('已完成事项按完成轮次续接，保留事项号，不复用旧问�
   const pending = example()
   await reply(pending.row,{...pending.input,choice:undefined,text:'先检查预览'})
   const item = {...original,status:'done',closedAt:now-5}
-  const completed = at=>build({data:[{...remote,items:[item],
-    agents:[{...data.agents[1],state:'done',updatedAt:at}]}],problems:[]},now).rows.find(r=>r.uid===item.uid)
+  const completed = at=>build({data:[{...replyHost,items:[item],
+    agents:[{...addressed,state:'done',updatedAt:at}]}],problems:[]},now).rows.find(r=>r.uid===item.uid)
   const row = completed(now)
   assert.equal(row.canReply,true)
   assert.deepEqual(row.choices,[])
@@ -699,13 +705,13 @@ test('同轮两道单选一起答复，排队也只发送一条消息，重载�
   assert.deepEqual(await reloaded.receipts(row),{0:'accepted',1:'accepted'})
   assert.doesNotMatch(JSON.stringify([...storage]),/桌面|手机|发布/)
   await assert.rejects(reloaded(row,input),/已有提交/)
-  const board = build({data:[{...remote,items:[state.item]}],problems:[]},now)
+  const board = build({data:[{...replyHost,items:[state.item]}],problems:[]},now)
   await syncReplies(board,reloaded.receipts)
   assert.equal(board.counts.needs,0)
   assert.equal(board.rows[0].replied,true)
   assert.equal(board.rows[0].lane,'waiting')
   const next = {...state.item,waitingAsk:'q3',question:{...ask,eventId:'q3',decisions:[second]}}
-  const fresh = build({data:[{...remote,items:[next]}],problems:[]},now)
+  const fresh = build({data:[{...replyHost,items:[next]}],problems:[]},now)
   await syncReplies(fresh,reloaded.receipts)
   assert.equal(fresh.counts.needs,1)
   assert.equal(sent.length,1)
@@ -762,7 +768,7 @@ test('单题已接收后从待我移到等待，重载和事项更新后保留�
   await reply(row,input)
   const reloaded = replyHandler(run,storage)
   const current = {...state.item,version:11,lastActivityAt:now+1}
-  const feed = {data:[{...remote,items:[current]}],problems:[]}
+  const feed = {data:[{...replyHost,items:[current]}],problems:[]}
   const snapshot = build(feed,now)
   await syncReplies(snapshot,reloaded.receipts)
   await syncReplies(snapshot,reloaded.receipts)
@@ -781,7 +787,7 @@ test('单题已接收后从待我移到等待，重载和事项更新后保留�
     {question:{...question,eventId:'q3'},waitingAsk:'q3'},
     {assignee:{kind:'user'}}, {status:'in_progress'}, {status:'done',closedAt:now}
   ]) {
-    const next = build({data:[{...remote,items:[{...current,...change}]}],problems:[]},now)
+    const next = build({data:[{...replyHost,items:[{...current,...change}]}],problems:[]},now)
     await syncReplies(next,reloaded.receipts)
     assert.equal(next.rows.find(r=>r.number===5).lane,({done:'done',in_progress:'running'})[change.status] || 'needs')
   }

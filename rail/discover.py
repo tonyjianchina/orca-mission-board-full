@@ -31,6 +31,58 @@ WORDS = PICKER_WORDS + ((':','host'), (';','session'), ('+','bot'), ('=','struct
 LEGACY_EXPAND = ''.join('.replaceAll("'+token+'","'+word+'")' for token,word in LEGACY_WORDS)
 PICKER_EXPAND = ''.join('.replaceAll("'+token+'","'+word+'")' for token,word in PICKER_WORDS)
 EXPAND = ''.join('.replaceAll("'+token+'","'+word+'")' for token,word in WORDS)
+# Versioned, flat dictionary for the native drawer. Each token stands for
+# ASCII literal text, never another token. Keep old table formats readable
+# and compare all reconstructed paths with the signed table before writing.
+DRAWER_WORDS=(
+    'orkspace|ion-|native-chat-|ent-|er-|ent|runtime-|use-|tion|orktree|terminal-|bot-|ialog-|st-|ed-|'
+    '-co|erminal|te-|al-|alog|age-|ect|file-|status-|ettings|open-|ard-|ess|ce-|-re|NativeChat|structur|'
+    'editor-|idebar|search-|text-|markdown|window|ing-|lugin|label-|ctivity|ccount|ai-vault-|wsl-|view|'
+    'brows|etup|target|link-|es-|anel-|check|launch-|utton-|chat-|Bot|ntrol|hread|pro|tab-|failure-|antigravity-|'
+    'serv|name-|bility-|ource|line|group|con|git-|Update|sta|github-|-cleanup-|ridge-|path-|ompos|le-|'
+    'activ|ow-|urfa|tor|port-|cli|automat|skill-|fold|ight|display-|-switch-|navigat|layout-|fresh-|py-|'
+    'own|item|ttachm|ommand|ermiss|distro|close-|Menu|scroll-|rea|branch-|ry-|remo|-ho|error|chang|ail|'
+    'work|upda|repo|referen|default-|atch-|ack|ve-|round-|out|ver|pane-|ode|menu-|jira-|board|re-|que|'
+    'me-|ele|Noti|Host|or-|ick|gitlab-|ublish|shortcut|load|irtualiz|environm|end|dictat|appearan|Status|'
+    'Cont|res|pair|ows-|new-|loc|dge-|ts-|orca-|left-|ions-|in-|focus|drop-|aunch|ark|toa|mermaid-diagram-expand|'
+    'mbobox-|labels|extens|act|Unified|Folder|AiVault|nt-|Pro|ssh-|snapshot|sign-|rat|pla|noti|nfirm|'
+    'manag|highl|for|circ|cache|Share|Item|Intro|Card|age|web-|visi|vid|sour|sel|script|scope-|run-|mpt|'
+    'mit-|ing|ers-|dashbo|behavi|View|FileExplor|Conn|Chat|up-|rich-|palet|ord|ield-|escape-|ership-|'
+    'earch|drag-|diff-|WslMove|Skill|Feature|link|key-|ext|et-|ask-|RemoteSer|rt-|pre|par|off|gra|use|'
+    'tree-|stop|size-|plus|ort|oom-|ool|mpos|machine-|issue-|gist|fil|en-|ebhook|eams|draft|de-|ar-|apabilit|'
+    'and|add|SignIn|mat|ll-|ind|ead|cla|ash|-ca|typ|time|system-|reve|ope|nput|log-|ion|inte|host|app|'
+    'StructuredAg|Step|Disc|Cleanup|-ag|witch|unsav|summa|sleep|sha|retir|pas|ot-|on-|mutat|ict|feren|'
+    'diagnostics|com|arr|Add|-step|-li|url-|tribut|sync|sett'
+)
+DRAWER_PREFIX='((d,s)=>s.replace(/[Ā-˿]/g,k=>d[k.charCodeAt(0)-256]))("'+DRAWER_WORDS+'".split("|"),'
+DRAWER_SUFFIX=')'+MIXED_END
+DRAWER_TABLE=str.maketrans({chr(i+256):word for i,word in enumerate(DRAWER_WORDS.split('|'))})
+# The original dictionary remains readable for rollback. Assign frequent
+# entries a printable, one-byte delimiter that cannot occur in a file name.
+# Each token expands exactly once. No input from the guest is used here.
+SHORT_TOKENS=" !#%&'()*+,/:;<=>?@[]^{}`~"
+SHORT_WORDS='er-|ion-|ent-|-C|st-|-B|ed-|use-|-D|te-|-co|ect|bot-|orkspace|ess|ce-|ent|es-|age-|orktree|-re|Bot|runtime-|ialog-|al-|pro'.split('|')
+FULL_WORDS=DRAWER_WORDS.split('|')+['-B','-C','-D']
+TOKEN_ORDER=SHORT_WORDS+[w for w in FULL_WORDS if w not in SHORT_WORDS]
+TOKENS=SHORT_TOKENS+''.join(chr(256+i) for i in range(len(TOKEN_ORDER)-len(SHORT_TOKENS)))
+DRAWER_ENCODE=dict(zip(TOKEN_ORDER,TOKENS))
+DRAWER_DECODE=str.maketrans({v:k for k,v in DRAWER_ENCODE.items()})
+# Vite's common B/C/D-prefixed JS hashes are fixed-width. A reserved
+# token plus seven uncompressed characters implies an entry boundary, so
+# most JS entries need no separator. CSS and other names stay explicit.
+HASH_MARKS={ch:DRAWER_ENCODE['-'+ch] for ch in 'BCD'}
+HASH_TAIL="(["+''.join(HASH_MARKS.values())+r"][A-Za-z0-9_-]{7})(?=.)"
+HASH_WORDS=[w[1:] if w in ('-B','-C','-D') else w for w in TOKEN_ORDER]
+HASH_DECODE=str.maketrans(dict(zip(TOKENS,HASH_WORDS)))
+
+
+def compact_prefix(words, expand=''):
+    return ('((d,t,s)=>s'+expand+'.replace(/[^a-zA-Z0-9_.$|-]/g,k=>d[k<"Ā"?t.indexOf(k):k.charCodeAt(0)-'+
+            str(256-len(SHORT_TOKENS))+']))("'+ '|'.join(words)+'".split("|"),'+json.dumps(SHORT_TOKENS)+',')
+
+
+COMPACT_PREFIX=compact_prefix(TOKEN_ORDER)
+HASH_PREFIX=compact_prefix(HASH_WORDS,'.replace(/'+HASH_TAIL+'/g,"$1|")')
 NAME = re.compile(r'[A-Za-z0-9_.$-]+')
 BADGE_MARK = '/*mission-board:badges*/'
 BADGE_END = '.split("|").map(p=>"./"+p+".js")'
@@ -162,7 +214,16 @@ def dependency_table(line):
     """Accept only the exact flat array emitted by Vite. No JS evaluation."""
     require(line.startswith(DEPS) and line.endswith(DEPS_END), '依赖表结构已变化')
     value = line[len(DEPS):-len(DEPS_END)]
-    if value.endswith((PACKED_END,MIXED_END)):
+    if value.startswith((DRAWER_PREFIX,COMPACT_PREFIX,HASH_PREFIX)) and value.endswith(DRAWER_SUFFIX):
+        prefix,table=next((p,d) for p,d in [(HASH_PREFIX,HASH_DECODE),(COMPACT_PREFIX,DRAWER_DECODE),
+                                            (DRAWER_PREFIX,DRAWER_TABLE)] if value.startswith(p))
+        encoded=json.loads(value[len(prefix):-len(DRAWER_SUFFIX)])
+        require(isinstance(encoded,str),'drawer table')
+        if prefix==HASH_PREFIX:
+            encoded=re.sub(HASH_TAIL,r'\1|',encoded)
+        names=encoded.translate(table)
+        paths=['./'+name+('' if name.endswith('.css') else '.js') for name in names.split('|')]
+    elif value.endswith((PACKED_END,MIXED_END)):
         suffix = MIXED_END if value.endswith(MIXED_END) else PACKED_END
         encoded = value[:-len(suffix)]
         expansion,words = next(((tail,words) for tail,words in
@@ -258,6 +319,26 @@ def encode(paths, mixed, compact=False):
             names = names.replace(word,token)
     line = DEPS+json.dumps(names)+(EXPAND if compact else '')+(MIXED_END if mixed else PACKED_END)+DEPS_END
     require(dependency_table(line)==paths, 'dependency roundtrip')
+    return line
+
+
+def encode_drawer(paths):
+    require(all(NAME.fullmatch(p[2:]) and not p.endswith('.css.js') for p in paths),'drawer table')
+    words=sorted(DRAWER_WORDS.split('|'),key=len,reverse=True)
+    def compress(name):
+        for word in words:
+            name=name.replace(word,DRAWER_ENCODE[word])
+        return name
+    parts=[]
+    for path in paths:
+        name=path[2:].removesuffix('.js')
+        if path.endswith('.js') and re.search(r'-[BCD][A-Za-z0-9_-]{7}$',name):
+            parts.append(compress(name[:-8])+HASH_MARKS[name[-8]]+name[-7:])
+        else:
+            parts.append(compress(name)+'|')
+    names=''.join(parts).removesuffix('|')
+    line=DEPS+HASH_PREFIX+json.dumps(names,ensure_ascii=False)+DRAWER_SUFFIX+DEPS_END
+    require(dependency_table(line)==paths,'drawer dependency roundtrip')
     return line
 
 

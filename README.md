@@ -16,12 +16,15 @@ Click the counts at the bottom left or run **Open Mission Board**. The board fol
 
 - **Groups** shows bots with board entries in their Orca folders and pinned order within each host. Press ⌘K to search by folder, bot or project, then use [ and ] to move between groups.
 - **Needs review** brings requests to the top. A single-choice answer can send immediately. Use Submit for multi-select questions and Enter to send text.
-- **Unread** shows completed results until their details load successfully. Renaming a task or updating its timestamp keeps it read. Tasks that resume move to their current column, and new results appear as unread. Use the arrow keys to continue through the original batch and Esc to go back.
+- **Unread** keeps your reading list in place. Once you can see a result, its unread count drops. The card stays where it was through automatic updates and after you close the drawer. Select **Refresh** to remove read results from this filter and sort the list again. Renaming a task or updating its timestamp keeps it read. Tasks that resume move to their current column, and new results appear as unread. Use the arrow keys to continue through the original batch and Esc to go back.
+- **Workers** lists verified assignments under the original task. Completed work stays in the details when a worker leaves the Agent list. A worker without a verified chat has no shortcut.
 - **Open** takes you to the bot chat or project workspace when available. A paired host may open its own window.
 
 ![Sample tasks shown in board, detail and unread views](assets/walkthrough.gif)
 
-Archived bot and project results load the last assistant message from the original host and session. If unavailable, the board shows the saved summary or a retry notice.
+Scroll up in the drawer to read earlier messages. **Task details** keeps the summary, related files and actions. On the verified Orca 1.4.328 build, the wide board can show an existing native chat in the same window while keeping its original tab and draft. If an older integration offers **Update and check native chat** under **Activity bar & navigation → More settings**, choose it, save drafts and reload the window. This update changes the renderer and invalidates strict signature verification.
+
+In a narrow drawer, with a closed tab or when native chat is unavailable, the board reads visible user and assistant messages from up to 100 recent events for the selected task only. Use **Original chat** for older or shortened messages. A failed history read leaves the summary and a notice. Replies are disabled when the destination cannot be verified.
 
 ## What installation changes
 
@@ -96,6 +99,8 @@ orca plugin check . --json
 ```
 
 Run `node rail/test_navigation.cjs`, `python3 -B -m unittest discover -s rail -p 'test_*.py' -v` and `bash rail/check-archive.sh`. Rebuild the vendored analyzer and templates using `node rail/build-analyzer.cjs` and `node rail/build-bridge.cjs` with the pinned native lockfile dependencies on Node's search path. See [third-party notices](rail/vendor/THIRD_PARTY_NOTICES.txt).
+
+To build the installable ZIP, run `python3 -IB rail/package-release.py ..` in a clean checkout. The archive uses committed files and omits tests, fixtures and repository metadata. Run the tests from a source checkout.
 
 On macOS, `BOARD_RUN_ISOLATED_INTEGRATION=1` opts into the matching release clone test. For the release lab, point `BOARD_QA_ROOT` at the React test tools, `BOARD_ELECTRON` at the matching standalone Electron executable and `BOARD_EXPECTED_ELECTRON` at the framework version. Run `python3 -B rail/test_loader.py`. The isolated runner alone accepts `BOARD_ALLOW_UNQUALIFIED_TEST=1` for initial evidence collection. All four base checks must pass before adding the pair to [qualified runtimes](rail/qualified-runtimes.json). Native read sync additionally requires a passing read replay for the runtime and a fresh check of the installed build. Do not distribute local builds of Orca's native components. See [release notes](CHANGELOG.md) for compatibility.
 

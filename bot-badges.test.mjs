@@ -78,8 +78,12 @@ test('多条事项按当前问题扣减，保留另一条、其他主机及后�
 test('按真实回执键匹配，旧题已回复后同一事项的新问题继续显示',async()=>{
   const store=new Map()
   const handler=replyHandler(async (_host,args)=>{
+    if (args[0]==='bot' && args[1]==='chats') {
+      assert.deepEqual(args.slice(2),['--bot',home.owner.botId])
+      return {chats:[home.chat]}
+    }
     if (args[0]==='bot') return {item:home}
-    if (args[1]==='show') return {kind:'chat',orcaSessionId:home.chat.id,places:[{kind:'chat'}]}
+    if (args[1]==='show') return {kind:'chat',orcaSessionId:home.chat.id,places:[]}
     assert.equal(args[1],'send')
     return {status:'accepted',receipt:{requestId:'test',orcaSessionId:home.chat.id,delivery:'admitted_queued'}}
   },store)

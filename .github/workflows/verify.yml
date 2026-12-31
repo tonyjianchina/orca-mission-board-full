@@ -31,7 +31,8 @@ jobs:
           bash rail/check-archive.sh
           version="v$(node -p 'require("./orca-plugin.json").version')"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$version"; fi
-          git archive --format=zip --prefix="mission-board-$version/" -o "../mission-board-$version.zip" HEAD
+          python3 -IB rail/package-release.py ..
+          unzip -tq "../mission-board-$version.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: mission-board

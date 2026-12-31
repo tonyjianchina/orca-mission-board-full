@@ -131,29 +131,54 @@ async function scheduleTimes(query,items) {
   }
 }
 
-// The CLI counts tool events towards its 100-entry limit. Read the transcript
-// only for the open detail, never during polling or when saving unread cards.
-export async function agentTurn(host,session,run=cli,archived=false) {
-  if (!/^[0-9a-f-]{8,}$/i.test(session || '')) return {}
-  try {
-    const reply = await run(host,['agent','read','orca_session_id:'+session,'--limit','100'])
-    if ((archived || reply?.orcaSessionId) && reply?.orcaSessionId!==session) return {}
-    if (!Array.isArray(reply?.entries)) return {}
-    const messages = reply.entries.filter(entry=>entry &&
-      (entry.kind==='message' || (!archived && !entry.kind)) && typeof entry.text==='string')
-    const lastUser = messages.findLastIndex(entry=>entry.role==='user')
-    const lastAnswer = messages.findLastIndex(entry=>entry.role==='assistant' && entry.text.trim())
-    const answer = messages[lastAnswer]?.text
-    if (lastUser<0 || reply.orcaSessionId!==session) return {answer}
-    const prompt = messages[lastUser].text.trim()
-    // Orca also delivers worker mail and scheduled wakes with the user role.
-    // Treat those as turn boundaries, never borrow a question from earlier.
-    const automated = /^(?:─+\s*From:|\[?ORCA:|You are (?:a dispatched worker|working inside Orca)|# AGENTS\.md instructions|<environment_context>)/i
-    if (!prompt || automated.test(prompt)) return {answer}
-    return {answer,prompt,pending:lastUser>lastAnswer}
-  } catch {
-    return {}
+// Only the selected card reads a transcript. Orca returns the newest 100
+// *entries*, oldest first, including tools and possibly shortened messages.
+const automated = /^(?:─+\s*From:|\[?ORCA:|You are (?:a dispatched worker|working inside Orca)|# AGENTS\.md instructions|<environment_context>|<system-reminder>|<developer_instructions>|<turn_aborted>|<permissions instructions>)/i
+
+export function visibleTranscript(reply,session,archived=false) {
+  if (reply?.orcaSessionId!==session || !Array.isArray(reply.entries))
+    return {history:{error:'identity',messages:[]}}
+  const messages=[]
+  let prompt,answer,lastQuestion=-1,lastAnswer=-1
+  for (const [index,entry] of reply.entries.entries()) {
+    if (!entry || !['assistant','user'].includes(entry.role) || typeof entry.text!=='string') continue
+    // Accept only the old, bare {role,text} shape without a kind. Unknown
+    // event types and richer internal payloads are never chat messages.
+    if (entry.kind!=='message' && (archived || Object.keys(entry).some(k=>k!=='role' && k!=='text'))) continue
+    const text=entry.text
+    const user=entry.role==='user'
+    // Preserve boundaries, even when the prompt was dispatch mail or a wake.
+    if (user) {
+      prompt=undefined
+      lastQuestion=index
+    }
+    if (!text.trim() || entry.hidden || entry.internal || entry.reasoning || entry.thinking ||
+        entry.tool || entry.toolCallId || entry.toolResult || entry.analysis || entry.visible===false ||
+        entry.visibility && entry.visibility!=='visible' ||
+        entry.channel && !['final','commentary'].includes(entry.channel) ||
+        automated.test(text.trim()) || /<\/?(?:think|analysis|reasoning)(?:\s|>)/i.test(text)) continue
+    if (user) prompt=text.trim()
+    else {answer=text; lastAnswer=index}
+    messages.push({role:entry.role,text,...entry.shortened===true && {shortened:true}})
   }
+  const limited=reply.limited===true || reply.entries.length>=100 || reply.entries.some(e=>e?.shortened)
+  const turn=prompt ? {answer,prompt,pending:lastQuestion>lastAnswer} : {answer}
+  return {turn,history:{messages,limited}}
+}
+
+export async function agentHistory(host,session,run=cli,archived=false) {
+  if (!host || !/^[0-9a-f-]{8,}$/i.test(session || ''))
+    return {history:{error:'identity',messages:[]}}
+  try {
+    const reply=await run(host,['agent','read','orca_session_id:'+session,'--limit','100'])
+    return visibleTranscript(reply,session,archived)
+  } catch {
+    return {history:{error:'unavailable',messages:[]}}
+  }
+}
+
+export async function agentTurn(host,session,run=cli,archived=false) {
+  return (await agentHistory(host,session,run,archived)).turn || {}
 }
 
 // Replace the flattened preview at the end of a row's detail with the full

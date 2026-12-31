@@ -9,5 +9,8 @@ export function bridgeUpgrade(status) {
   const picker=!!status.version && status.version!=='1.4.324' && caps.nativePicker===undefined
   const reads=!!status.version && status.version!=='1.4.324' &&
     !caps.readSync && !caps.readSyncReason
-  return navigation || picker || reads ? {navigation,picker,reads} : null
+  // Explicit false records a completed capability check. A different build
+  // is left alone, even when it has a compatible rail.
+  const drawer=status.nativeChatQualified===true && caps.nativeChatEmbed===undefined
+  return navigation || picker || reads || drawer ? {navigation,picker,reads,...drawer && {drawer}} : null
 }

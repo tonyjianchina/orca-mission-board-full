@@ -115,9 +115,11 @@ function hostRows(source, now, retained, rounds) {
   const botIds = new Map(bots.map(b=>[b.name,b.id]))
   const chats = new Map((source.chats || []).map(c=>[c.id,c]))
   const uniqueAgents = new Map()
+  const repeated = new Set()
   for (const a of agents) {
     const key = sid(a.orcaSessionId) || a.paneKey
     if (!key) continue
+    if (uniqueAgents.has(key)) repeated.add(key)
     if (!uniqueAgents.has(key) || uniqueAgents.get(key).updatedAt < a.updatedAt) uniqueAgents.set(key,a)
   }
   // Several items can share a Bot tab. Only child activity needs a single parent.
@@ -232,6 +234,19 @@ function hostRows(source, now, retained, rounds) {
       title:space.name, owner:space.project || space.name, source:'project',
       jump:space.jump, detail:[space.name,space.branch].filter(Boolean).join('\n')})
   }
+  // Retain the full address privately. A title, owner name, or latest
+  // timestamp must never resolve a duplicate chat place for the drawer.
+  for (const row of result) {
+    if (!row.session) continue
+    const a=uniqueAgents.get(row.session)
+    const ambiguous=repeated.has(row.session)
+    row.conversation={kind:a?.kind,paneKey:a?.paneKey,hostId:a?.hostId,
+      worktreeId:a?.worktreeId,agent:a?.agent,ambiguous}
+    if (ambiguous) {
+      row.canReply=false
+      delete row.native
+    }
+  }
   // Fresh item links still describe progress when the dispatch directory
   // is unavailable. No stale worker may fold a row or enable navigation.
   const folded=foldWorkers(source.staleRelations ? {...source,workers:[]} : source,result)
@@ -282,6 +297,20 @@ export function build({data,problems}, now = Date.now(), retained = {}, rounds =
   const hosts = data.map(d=>d.host)
   const feeds = data.map(d=>({host:d.host, ...hostRows(d,now,retained,rounds)}))
   const rows = feeds.flatMap(feed=>feed.rows)
+  // Native editor drafts have a session-scoped key. A duplicate across
+  // hosts keeps its host-specific CLI fallback, never a shared text editor.
+  const owners=new Map(),shared=new Set()
+  // Include folded workers. An invisible sibling still owns a native draft.
+  for (const source of data) for (const a of source.agents) {
+    const id=/^structured-agent-session-(.+):[^:]+$/.exec(a.paneKey)?.[1]
+    if (!id) continue
+    if (owners.has(id) && owners.get(id)!==source.host.id) shared.add(id)
+    owners.set(id,source.host.id)
+  }
+  for (const row of rows) {
+    const sid=/^structured-agent-session-(.+):[^:]+$/.exec(row.conversation?.paneKey)?.[1]
+    if (sid && shared.has(sid)) row.conversation.sharedSession=true
+  }
   const ids = new Set(rows.map(r=>r.id))
   const feedFor = host => feeds.find(feed=>feed.host.id===host)
   for (const old of Object.values(retained)) {
@@ -326,6 +355,14 @@ export async function syncReplies(board,readReceipts) {
   if (pending.length) board.rows.sort(compareRows)
 }
 
+// Keep drafts, outstanding reads and image requests scoped even across /clear.
+export function conversationKey(row) {
+  const session=row.session || (row.archived && row.jump?.session)
+  return session ? chatKey(JSON.stringify([row.host,session,row.jump?.id,row.jump?.bot,
+    row.conversation?.paneKey,row.conversation?.worktreeId,row.conversation?.hostId,row.conversation?.kind,
+    !!row.conversation?.ambiguous,!!row.conversation?.sharedSession])) : null
+}
+
 export function summary(board, read) {
   return {...board, rows:board.rows.map(row=>({
     id:row.id,host:row.host,lane:row.lane,source:row.source,owner:row.owner,agent:row.agent || '',
@@ -341,6 +378,7 @@ export function summary(board, read) {
     read:row.lane==='done' && read[row.id]===row.at,roundId:row.roundId ?? null,
     jump:!!row.jump,target:row.jump?.kind || null,sessionLink:sessionLink(row),
     // Some chats can receive a reply but have no copyable session URL.
+    conversationKey:conversationKey(row),conversationAgent:row.conversation?.agent || null,archived:!!row.archived,
     replySession:row.canReply && row.session ? chatKey(row.session) : null,
     canReply:!!row.canReply,revision:row.question?.revision || null
   }))}

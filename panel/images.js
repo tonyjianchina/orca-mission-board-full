@@ -122,7 +122,7 @@ export async function displayImages(row,detail,api,render) {
   controller = new AbortController()
   const {signal} = controller
   const request = (method,params={})=>api.plugin.request(method,
-    {id:row.id,revision:detail.revision,...params},{signal})
+    {id:row.id,revision:detail.revision,conversationKey:detail.conversationKey??null,...params},{signal})
   try {
     const source = detail.images || await request('illustration')
     if (!source || signal.aborted) return

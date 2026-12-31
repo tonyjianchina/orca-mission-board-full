@@ -160,6 +160,7 @@ export function modelSwitcher(request,sync) {
       }
       trigger.hidden=false
       context={data,at,input:{id:row.id,at:row.at,version:data.version,revision:data.revision,
+        ...data.access && {access:data.access,conversationKey:data.conversationKey},
         ...(row.roundId ? {roundId:row.roundId} : {})}}
       void load(context)
     } else if (context?.state && context.at!==at && !context.pending && !context.choosing && !context.writing && !context.reconciling && !blocked) {

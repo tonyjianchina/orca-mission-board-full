@@ -86,6 +86,9 @@ export function railControls(request) {
       !s.busy && (enable || grant) && warning
     ].filter(Boolean).join(' · ')
     note.textContent=[s.version,s.electron && 'Electron '+s.electron,description,
+      s.active && s.capabilities?.nativeChatEmbed && tr('已启用宽屏原生会话','Wide-view native chat enabled'),
+      s.active && s.capabilities?.nativeChatEmbed===false && tr('右栏使用最近消息','The drawer shows recent messages'),
+      upgrade?.drawer && tr('更新时将验证宽屏原生会话','The update will check wide-view native chat'),
       s.active && reads && tr('已安装本机会话已读同步','Local read sync installed'),
       s.active && reason && [tr('仅看板已读','Board-local reads'),tr(...reason)].join(' · '),
       enable && tr('在「自定义」下方加入看板按钮，同时启用精准跳转。','Add the board below Customize and enable exact navigation.'),
@@ -101,7 +104,8 @@ export function railControls(request) {
       : tr('安装左侧入口并在升级后自动恢复','Install button and restore after upgrades')
     control('railConfirm',primary,recovering?'enable':'enable-auto',enable && !s.busy)
     control('railUndo',tr('撤销并还原','Revoke and restore'),'revoke-revert',s.active && restore)
-    const updateLabel=upgrade?.reads && !upgrade.navigation && !upgrade.picker
+    const updateLabel=upgrade?.drawer ? tr('更新并检测原生会话','Update and check native chat')
+      : upgrade?.reads && !upgrade.navigation && !upgrade.picker
       ? tr('更新并检测已读同步','Update and check read sync')
       : upgrade?.navigation && upgrade.picker
       ? tr('更新跨窗口跳转和模型切换','Update cross-window navigation and model switching')

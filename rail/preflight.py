@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 
-from discover import (Build, Incompatible, require, sha, companion, encode, inject, pad, unpack,
+from discover import (Build, Incompatible, require, sha, companion, encode, encode_drawer, inject, pad, unpack,
                       BADGE_FILE_324, WORKTREE_FILE_324)
 
 HERE=Path(__file__).resolve().parent
@@ -34,6 +34,19 @@ def analyzer():
     return ANALYZER
 
 
+def drawer_build(b):
+    # Share a single source of truth with the upgrade UI. A renderer with
+    # only a matching version or Electron release never qualifies.
+    try:
+        runtimes=json.loads((HERE/'qualified-runtimes.json').read_bytes())
+        runtime,=[r for r in runtimes if r['electronVersion']==b.electron and r['generatorVersion']==GENERATOR]
+        row,=[r for r in [runtime,*runtime.get('additionalBuilds',[])] if
+              r['orcaVersion']==b.version and r['appAsarHash']==b.asar and r['userBaseHash']==sha(b.factory)]
+        return row.get('nativeChatEmbed') is True and all(row[k]=='pass' for k in (*RESULTS,'readSyncResult'))
+    except (OSError,TypeError,ValueError,KeyError,AttributeError):
+        return False
+
+
 def generate(b,bindings):
     args=','.join(bindings.get(k,'null') for k in ('store','workspace','host','tab','focus','frames','rpc','feed','pane'))
     module=(HERE/'vendor'/('read.js' if bindings.get('readSync') else 'bridge.js')).read_text()
@@ -49,15 +62,28 @@ def generate(b,bindings):
             binding=bindings['picker'][name]
             require(module.count(slot)==2,'picker placeholder')
             module=module.replace('./'+slot+'.js',binding['file']).replace(slot,binding['symbol'])
+    dom=''
+    if bindings.get('drawer'):
+        drawer=bindings['drawer']
+        require(drawer_build(b) and bindings.get('pane') and bindings.get('feed'),'drawer host')
+        layer=(HERE/'vendor/drawer.js').read_text()
+        for name,binding in drawer['modules'].items():
+            slot='__MB_'+name.upper()+'__'
+            require(layer.count(slot)==2,'drawer placeholder')
+            layer=layer.replace('./'+slot+'.js',binding['file']).replace(slot,binding['symbol'])
+        require('__MB_' not in layer and module.count('const generation=')==1,'drawer bindings')
+        module=layer+module[module.index('const generation='):]
+        args+=','+drawer['dom']+','+drawer['draft']
+        dom=',__mbDOM,__mbDraft'
     source=module.replace('./__MB_OPEN__.js',bindings['open']).replace('__MB_REVEAL__',bindings['reveal']).replace(
         '__MB_INVENTORY__',bindings['inventory'])
     payload=(';const useLocalMissionBoardRail=((__mbStore,__mbActivateWorktree,__mbTabHost,__mbActivateTab,'
-             '__mbFocusInput,__mbFrames,__mbRpc,__mbFeed,__mbPane)=>{'+source+'return useLocalMissionBoardRail})('+args+');')
+             '__mbFocusInput,__mbFrames,__mbRpc,__mbFeed,__mbPane'+dom+')=>{'+source+'return useLocalMissionBoardRail})('+args+');')
     require(payload.count('GENERATION12')==1,'bridge placeholder')
     gen=sha(b.base+GENERATOR.encode()+payload.encode())[:12]
     payload=payload.replace('GENERATION12',gen)
     mixed=not any(n.endswith('.css.js') for n in b.paths)
-    first=encode(b.paths,mixed,compact=bool(bindings.get('picker')))
+    first=encode_drawer(b.paths) if dom else encode(b.paths,mixed,compact=bool(bindings.get('picker')))
     raw=pad(inject(first+'\n'+b.base.decode().split('\n',1)[1],payload),len(b.raw))
     require(unpack(raw)[0]==b.base,'reversibility')
     return raw,gen
@@ -111,7 +137,7 @@ def grouping_for_signature(build,clone):
     return {path:raw}
 
 
-def preflight(build,progress=lambda stage:None,trial=None):
+def preflight(build,progress=lambda stage:None,trial=None,allow_drawer=True):
     with tempfile.TemporaryDirectory(prefix='mb-') as tmp:
         root=Path(tmp).resolve()
         clone=root/'Orca.app'
@@ -172,7 +198,20 @@ def preflight(build,progress=lambda stage:None,trial=None):
                        node=True,limit=8)
 
         approved=trial is not None or qualified(b,('readSyncResult',))
+        # First construct the known-safe feature set. An optional drawer
+        # may never consume the space needed for read sync or the picker.
+        drawer=bindings.pop('drawer',None)
         candidate,gen,reason=read_candidate(b,bindings,probe,approved)
+        if allow_drawer and drawer and drawer_build(b):
+            bindings['drawer']=drawer
+            try:
+                extended,newgen=generate(b,bindings)
+                if bindings['readSync']:
+                    require(probe(extended)=='pass','drawer read regression')
+            except (Incompatible,ValueError,KeyError,OSError,subprocess.TimeoutExpired):
+                bindings.pop('drawer')
+            else:
+                candidate,gen=extended,newgen
         b.target.write_bytes(candidate)
         progress('asar')
         virtual=b.archive/'out/renderer'/b.file
@@ -186,7 +225,13 @@ for(let i=0;i<2;i++) {
 }
 """,virtual,str(len(candidate)),sha(candidate),node=True)
         progress('graph')
-        graph=analyze()
+        try:
+            graph=analyze()
+        except Incompatible:
+            if not bindings.pop('drawer',None):
+                raise
+            # Re-run all installation checks for the fallback bytes.
+            return preflight(build,progress,trial,allow_drawer=False)
         for file in graph['files']:
             path=b.root/file
             original=build.root/file
@@ -204,5 +249,5 @@ for(let i=0;i<2;i++) {
         if trial:
             trial(root,b,graph,bindings)
         return candidate,dict(bridgeGen=gen,capabilities=dict(navigationBridge=True,ownerWindow=True,readSync=bindings['readSync'],
-            readSyncReason=reason,
+            readSyncReason=reason,nativeChatEmbed=bool(bindings.get('drawer')),
             nativePicker=bool(bindings.get('picker') and bindings.get('rpc') and bindings.get('feed') and bindings.get('pane'))))

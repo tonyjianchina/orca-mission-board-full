@@ -16,6 +16,21 @@
     "evidence": "evidence/1.4.326.txt",
     "additionalBuilds": [
       {
+        "orcaVersion": "1.4.328",
+        "nativeChatEmbed": true,
+        "appAsarHash": "41a67c91d61688c041e7c1ecf0ff8f596e8533934e905c718fb56babe6375dc7",
+        "userBaseHash": "7bc57a150f9476b2bf7ff5c1c27b1768d3deb2f505325a5279f1d47077da611b",
+        "protocolFetchResult": "pass",
+        "reactEntryResult": "pass",
+        "navigationResult": "pass",
+        "coldStartResult": "pass",
+        "readSyncResult": "pass",
+        "candidateDigest": "649ebe876f52ac3940569888403400ce51934341912bca39e1a67e1592594a28",
+        "bridgeGen": "ffa12e2d6855",
+        "testedAt": "2026-12-31",
+        "evidence": "evidence/1.4.328.txt"
+      },
+      {
         "orcaVersion": "1.4.327",
         "appAsarHash": "cd04aee6e4cc5606fac3cc4576b18f5afc7d4794f9ad8cf494b13e90882b6e19",
         "userBaseHash": "7b97e8952c467760ecce0ba93aead8f6842d5ccd0cb6adcbe2b9b86cf2f59b73",

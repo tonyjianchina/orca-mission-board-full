@@ -10,7 +10,7 @@ import tempfile
 import time
 from control import Control, Token, STATE, PENDING, sync, valid_generation
 from discover import APP, Build, Incompatible, require, sha
-from preflight import GENERATOR, preflight, qualified
+from preflight import GENERATOR, preflight, qualified, drawer_build
 
 
 def fingerprint(b):
@@ -62,7 +62,7 @@ def audit(control,b=None):
         if failure.get('fingerprint')==fingerprint(b) and (failure.get('permanent') or
                 failure.get('retryAt',0)>time.time()):
             status.update(backoff=True,reason=failure.get('reason'),permanent=bool(failure.get('permanent')))
-        status.update(state=b.classify(control.read('ledger')),version=b.version,electron=b.electron,
+        status.update(state=b.classify(control.read('ledger')),version=b.version,electron=b.electron,nativeChatQualified=drawer_build(b),
                       hash=b.hash,appAsarHash=b.asar,qualified=qualified(b),active=bool(row))
         fresh=status['qualified'] and status['state'] in ('factory','grouped-base') and fresh_install(control)
         status['installDefault']=fresh and not status.get('backoff')
@@ -175,7 +175,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         missing_owner=not caps.get('ownerWindow')
         missing_picker=b.version!='1.4.324' and 'nativePicker' not in caps
         missing_reads=b.version!='1.4.324' and not (caps.get('readSync') or caps.get('readSyncReason'))
-        require(caps.get('navigationBridge') and (missing_owner or missing_picker or missing_reads) and
+        missing_drawer=drawer_build(b) and 'nativeChatEmbed' not in caps
+        require(caps.get('navigationBridge') and (missing_owner or missing_picker or missing_reads or missing_drawer) and
                 type(o.get('generation')) is int and generation==o['generation'] and
                 not o.get('clearDisabled') and not combined,'bridge upgrade unavailable')
     if mode=='enable' and o.get('clearDisabled') is True:
@@ -217,6 +218,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             require(features.get('navigationBridge') and features.get('ownerWindow') and
                     (not (missing_picker or caps.get('nativePicker')) or features.get('nativePicker')) and
                     (not caps.get('readSync') or features.get('readSync')) and
+                    (not caps.get('nativeChatEmbed') or features.get('nativeChatEmbed')) and
+                    (not missing_drawer or type(features.get('nativeChatEmbed')) is bool) and
                     (not missing_reads or features.get('readSync') or features.get('readSyncReason')) and
                     control.active(b) and generation==control.consent()['generation'],
                     'bridge upgrade unavailable')

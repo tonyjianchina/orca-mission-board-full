@@ -165,6 +165,69 @@ class Synthetic327(Fixture):
         with self.assertRaises(Incompatible):
             encode(['./module!.js'],True,compact=True)
 
+    def test_drawer_dependency_table_only_accepts_exact_reversible_dictionary(self):
+        from discover import (encode_drawer, DRAWER_PREFIX, DRAWER_SUFFIX, DRAWER_WORDS,
+                              COMPACT_PREFIX, HASH_PREFIX, DEPS, DEPS_END, SHORT_TOKENS, DRAWER_ENCODE)
+        paths=['./NativeChatView-000.js','./workspace-menu.js','./use-worktree-runtime.js',
+               './native-chat-pane.js','./window.css','./editor-Bot-BCcccc12.js','./native-C12345_-.js',
+               './file-Dctivity.js','./icon-C1111111.css','./file-BBBBBBBB.js','./-Css.js','./end-D1234567.js']
+        packed=encode_drawer(paths)
+        self.assertEqual(dependency_table(packed),paths)
+        self.assertTrue(packed.startswith(DEPS+HASH_PREFIX))
+        plain='|'.join(p[2:].removesuffix('.js') for p in paths)
+        for word,token in DRAWER_ENCODE.items():
+            plain=plain.replace(word,token)
+        compact=DEPS+COMPACT_PREFIX+json.dumps(plain,ensure_ascii=False)+DRAWER_SUFFIX+DEPS_END
+        self.assertEqual(dependency_table(compact),paths)
+        with self.assertRaises((ValueError,Incompatible)):
+            dependency_table(packed.replace('{7}','{6}',1))
+        old='|'.join(p[2:].removesuffix('.js') for p in paths)
+        for i,word in enumerate(DRAWER_WORDS.split('|')):
+            old=old.replace(word,chr(256+i))
+        previous=DEPS+DRAWER_PREFIX+json.dumps(old,ensure_ascii=False)+DRAWER_SUFFIX+DEPS_END
+        self.assertEqual(dependency_table(previous),paths)
+        for text,shift in ((packed,256-len(SHORT_TOKENS)),(compact,256-len(SHORT_TOKENS)),(previous,256)):
+            for bad in (text.replace('orkspace','edited',1),text.replace('charCodeAt','call',1),
+                        text.replace(str(shift),str(shift-1),1)):
+                self.assertNotEqual(bad,text)
+                with self.assertRaises((ValueError,Incompatible)):
+                    dependency_table(bad)
+        for name in ('./problem.css.js','./dir/name.js','./other!.js'):
+            with self.assertRaises(Incompatible):
+                encode_drawer([name])
+
+    def test_drawer_is_optional_and_version_is_not_sufficient(self):
+        from preflight import drawer_build
+        b=fixture(self.app,'1.4.328')
+        self.assertFalse(drawer_build(b))
+        self.assertNotIn('drawer',self.analyze(b))
+        self.assertNotIn(b'claimDrawer',generate(b,BINDINGS)[0])
+        with self.assertRaisesRegex(Incompatible,'drawer host'):
+            generate(b,dict(BINDINGS,drawer={'probe':True}))
+
+    def test_exact_drawer_qualification_is_shared_by_audit_and_generator(self):
+        from preflight import drawer_build
+        b=fixture(self.app,'1.4.328')
+        row=dict(orcaVersion=b.version,appAsarHash=b.asar,userBaseHash=sha(b.factory),
+                 nativeChatEmbed=True,**{k:'pass' for k in (*RESULTS,'readSyncResult')})
+        def check(rows,expect):
+            evidence=[dict(electronVersion=b.electron,generatorVersion=GENERATOR,
+                           orcaVersion='1.4.326',additionalBuilds=rows)]
+            source=Path.read_bytes
+            def read(path):
+                if path==HERE/'qualified-runtimes.json':
+                    return json.dumps(evidence).encode()
+                return source(path)
+            with patch.object(Path,'read_bytes',read):
+                self.assertIs(drawer_build(b),expect)
+                self.assertIs(audit(self.ctrl,b)['nativeChatQualified'],expect)
+        check([row],True)
+        check([],False)
+        check([row,row],False)
+        for k in row:
+            check([{**row,k:'different'}],False)
+            check([{name:value for name,value in row.items() if name!=k}],False)
+
     def test_combined_picker_table_and_previous_format(self):
         from discover import DEPS, DEPS_END, MIXED_END, LEGACY_EXPAND, PICKER_EXPAND, EXPAND
         paths=['./native-chat-formatter.js','./agent-workspace.js','./x.css']
@@ -233,17 +296,18 @@ class Synthetic327(Fixture):
                 action(self.ctrl,'auto',result['hash'],check=check)
 
 
-@unittest.skipUnless(APP.is_dir(),'local Orca not installed')
+@unittest.skipUnless(Path(os.environ.get('BOARD_TEST_APP',APP)).is_dir(),'local Orca not installed')
 class LocalReadOnly(unittest.TestCase):
     def test_installed_build(self):
-        b=Build()
+        b=Build(Path(os.environ.get('BOARD_TEST_APP',APP)))
         if b.version=='1.4.326':
             self.assertEqual(sha(b.factory),'6c4916d684d0318127edd20fc6e5efba75dc2a299445b3090bbdea24f25f982b')
             self.assertTrue(b.status().name.startswith('StatusBar-'))
         self.assertEqual(len(b.base),len(b.raw))
 
     def test_historical_324(self):
-        samples=list((Path.home()/'Documents/备份/Orca/mission-board/1.4.324').glob('*/App-*.js'))
+        root=Path(os.environ.get('BOARD_HISTORICAL_324',Path.home()/'Documents/备份/Orca/mission-board/1.4.324'))
+        samples=list(root.glob('*/App-*.js'))
         if not samples:
             self.skipTest('no historical snapshot')
         for file in samples:
