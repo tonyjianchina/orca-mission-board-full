@@ -511,3 +511,190 @@ test('model writes block every submission path, Escape closes the selector first
   await delay(10)
   assert.equal(stateReads,before+1,'refresh the new task revision once it arrives')
 })
+
+async function completionPanel(t,name) {
+  const window=setupPanel(t)
+  const $=id=>document.getElementById(id)
+  $('board').scrollTo=()=>{}
+  const events=new Map(), marks=[]
+  const hosts=[{id:'local',name:'本机'},{id:'peer',name:'测试主机'}]
+  const now=Date.now()
+  const rows=['D','A','B','C'].map((title,i)=>{
+    const host=i===2?'peer':'local'
+    return {id:host+'/agent/'+(title==='B'?'A':title),host,title,lane:'done',at:now-i,
+      roundId:'same',source:'project',owner:'看板'}
+  })
+  const seen={[rows[0].id]:now}
+  const hooks={}
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') {
+        const snapshot=summary({rows,hosts,at:Date.now(),problems:[]},seen)
+        await hooks.snapshot?.()
+        return snapshot
+      }
+      if (name==='detail') {
+        const row=rows.find(r=>r.id===input.id)
+        return {at:row.at,lane:row.lane,roundId:row.roundId,revision:null,choices:[],receipts:{}}
+      }
+      if (name==='mark') {
+        marks.push(input.rows.map(r=>r.id))
+        await hooks.mark?.()
+        for (const {id,at} of input.rows) seen[id]=at
+      }
+    }
+  }}
+  await import('./board.js?'+name)
+  await delay(0)
+  const titles=()=>[...document.querySelectorAll('.lane.done .card .title')]
+  const check=(order,count)=>{
+    assert.equal(titles().map(n=>n.textContent).join(''),order)
+    assert.equal(document.querySelector('#stats .unread b').textContent,String(count))
+    assert.equal(document.querySelectorAll('.card .bell').length,count)
+    if (document.querySelector('#stats .unread.active')) {
+      assert.equal(document.querySelector('.done .lane-title small').textContent,String(count))
+    }
+  }
+  async function click(title) {
+    titles().find(n=>n.textContent===title).click()
+    for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+    await delay(0)
+  }
+  const key=key=>document.body.dispatchEvent(new window.KeyboardEvent('keydown',{key,bubbles:true}))
+  return {window,$,rows,seen,marks,hooks,check,click,key,update:()=>events.get('updated')()}
+}
+
+test('最近完成原位已读，原生同步、刷新、新轮次与状态迁移分别处理',async t=>{
+  const {window,$,rows,seen,check,click,update,key}=await completionPanel(t,'stable')
+  const [d,a,b,c]=rows
+  check('ABCD',3)
+  await click('A')
+  check('ABCD',2)
+  assert.equal(document.querySelector('.card[aria-current=true] .read-label').textContent,'✓ 已读')
+  assert.equal($('drawer').hidden,false)
+  assert.equal($('title').textContent,'A')
+  key('Escape')
+  window.dispatchEvent(new window.Event('blur'))
+  seen[b.id]=b.at
+  delete seen[d.id]
+  rows.reverse()
+  await update()
+  check('ABCD',2)
+  await click('C')
+  key('ArrowRight')
+  await delay(0)
+  assert.equal($('title').textContent,'D')
+  check('ABCD',0)
+  $('close').click()
+  rows.push({...c,title:'E',id:'local/agent/E',at:c.at-100})
+  await update()
+  check('EABCD',1)
+  b.roundId='new'
+  delete seen[b.id]
+  await update()
+  check('BEACD',2)
+  c.lane='running'
+  await update()
+  check('BEAD',2)
+  assert.equal(document.querySelector('.running .card .title').textContent,'C')
+  await $('refresh').onclick()
+  check('BEDA',2)
+  await click('B')
+  $('close').click()
+  await update()
+  check('BEDA',1)
+  window.dispatchEvent(new window.Event('pagehide'))
+  window.dispatchEvent(new window.Event('pageshow'))
+  await delay(0)
+  check('EDAB',1)
+})
+
+test('仅未读保留本轮卡位和真实未读数，筛选切换与全部已读重排',async t=>{
+  const {$,marks,rows,check,click,key,update}=await completionPanel(t,'only-unread')
+  const toggle=()=>document.querySelector('#stats .unread').click()
+  toggle()
+  check('ABC',3)
+  await click('A')
+  check('ABC',2)
+  key('ArrowRight')
+  await delay(0)
+  check('ABC',1)
+  assert.equal($('title').textContent,'B')
+  key('ArrowLeft')
+  await delay(0)
+  assert.equal($('title').textContent,'A')
+  $('close').click()
+  $('density').click()
+  await update()
+  check('ABC',1)
+  toggle()
+  check('CDAB',1)
+  toggle()
+  check('C',1)
+  await document.querySelector('.mark-all').onclick()
+  check('',0)
+  assert.deepEqual(marks,rows.slice(1).map(r=>[r.id]))
+  toggle()
+  check('DABC',0)
+})
+
+test('确认详情后即刻更新，写入失败回滚，旧快照不会闪回未读',async t=>{
+  const {$,hooks,check,click,update}=await completionPanel(t,'optimistic')
+  const save=Promise.withResolvers()
+  hooks.mark=()=>save.promise
+  await click('A')
+  check('ABCD',2)
+  await update()
+  check('ABCD',2)
+  save.reject(new Error('写入失败'))
+  await delay(0)
+  check('ABCD',3)
+  assert.match($('feedback').textContent,/写入失败/)
+  delete hooks.mark
+  const stale=Promise.withResolvers()
+  hooks.snapshot=()=>stale.promise
+  const request=update()
+  await click('A')
+  check('ABCD',2)
+  delete hooks.snapshot
+  stale.resolve()
+  await request
+  check('ABCD',2)
+  await delay(0)
+  check('ABCD',2)
+})
+
+test('全部已读与后台快照并发，按确认后的快照重排且不重复标记已读项',async t=>{
+  const {hooks,marks,check,click,update,rows,$}=await completionPanel(t,'bulk-reset')
+  await click('A')
+  $('close').click()
+  const stale=Promise.withResolvers()
+  hooks.snapshot=()=>stale.promise
+  const loading=update()
+  await document.querySelector('.mark-all').onclick()
+  delete hooks.snapshot
+  stale.resolve()
+  await loading
+  await delay(0)
+  check('DABC',0)
+  assert.deepEqual(marks,[[rows[1].id],rows.slice(2).map(r=>r.id)])
+})
+
+test('仅未读逐个点开与回读后保留位置，主动刷新清空已读卡',async t=>{
+  const {$,marks,check,click,key,update}=await completionPanel(t,'read-again')
+  document.querySelector('#stats .unread').click()
+  await click('A')
+  await click('B')
+  key('ArrowLeft')
+  await delay(0)
+  assert.equal($('title').textContent,'A')
+  await click('C')
+  await update()
+  check('ABC',0)
+  assert.equal(marks.length,3)
+  assert.equal(document.querySelector('.mark-all'),null)
+  $('close').click()
+  await $('refresh').onclick()
+  check('',0)
+})
