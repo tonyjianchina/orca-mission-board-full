@@ -36,10 +36,18 @@ export async function resolveCreators(query,workers,agents,items,cache,now) {
   for (const w of workers) index(sessions,sessionOf(w),w.dispatch)
   let pending=workers.filter(w=>w.task && w.run && sessionOf(w) && visible.has(sessionOf(w)) &&
     (!linked.has(w.dispatch) || (heads.has(w.dispatch) && [...sessions.get(sessionOf(w))].some(id=>!linked.has(id)))))
-  const result=new Map(), requests=new Map(), visited=new Set()
+  // Check blocked/waiting sessions first. Within each priority, give
+  // each conversation a turn before working through its older dispatches.
+  const attention=new Set(agents.filter(a=>a.kind==='chat' && ['blocked','waiting'].includes(a.state)).map(a=>a.orcaSessionId))
+  const first=new Map()
+  for (const w of pending) if (!first.has(w.endpoint)) first.set(w.endpoint,w)
+  const priority=w=>(attention.has(sessionOf(w))?0:2)+(first.get(w.endpoint)===w?0:1)
+  pending.sort((a,b)=>priority(a)-priority(b))
+  const result=new Map(), requests=new Map()
   // A task lookup returns only the newest dispatch. Share that one lookup
   // across retries, but apply its data only to the exact verified dispatch.
-  let budget=32
+  const initialLimit=32, chainReserve=16
+  let limit=initialLimit
   async function resolve(w) {
     const old=cache.get(w.dispatch)
     if (old && old.until>now && old.endpoint===w.endpoint && old.task===w.task && old.run===w.run) {
@@ -47,13 +55,14 @@ export async function resolveCreators(query,workers,agents,items,cache,now) {
       return
     }
     if (!requests.has(w.task)) {
-      if (budget<=0) return
-      budget--
+      if (requests.size>=limit) return
       requests.set(w.task,Promise.resolve().then(()=>query('orchestration','dispatch-show','--task',w.task)))
     }
     let identity
     try {
-      const {dispatch:d}=await requests.get(w.task)
+      const reply=await requests.get(w.task)
+      if (reply===null) return // Never negative-cache a request that did not start.
+      const d=reply.dispatch
       const scope=typeof d?.host_scope==='string' ? JSON.parse(d.host_scope) : d?.host_scope
       if (scope?.kind==='local' && scope.hostId==='local' && d.id===w.dispatch &&
           d.task_id===w.task && d.run_id===w.run && d.assignee_orca_session_id===sessionOf(w)) {
@@ -64,17 +73,19 @@ export async function resolveCreators(query,workers,agents,items,cache,now) {
     } catch { /* Missing or scoped records leave a standalone card. */ }
     result.set(w.dispatch,{identity,endpoint:w.endpoint,task:w.task,run:w.run,until:now+(identity?300000:15000)})
   }
-  // Follow explicit predecessor IDs through missing resources. Every hop
-  // must prove the same host, run and assignee before we can traverse it.
+  // Reserve up to 16 extra lookups for exact predecessors of verified
+  // dispatches only. A predecessor can have lost its resource or have
+  // been beyond the initial budget. Never follow terminal ownership.
   while (pending.length) {
     await Promise.all(pending.map(resolve))
+    limit=initialLimit+chainReserve
     const candidates=new Map()
     for (const w of pending) {
-      visited.add(w.dispatch)
       const d=result.get(w.dispatch)?.identity
       const prior=records.get(d?.previous)
-      if (prior?.task && !prior.endpoint && prior.run===w.run && !visited.has(prior.dispatch))
-        index(candidates,prior.dispatch,w.endpoint)
+      if (!prior?.task || prior.run!==w.run || result.has(prior.dispatch)) continue
+      if (prior.endpoint && (prior.endpoint!==w.endpoint || linked.has(prior.dispatch))) continue
+      index(candidates,prior.dispatch,w.endpoint)
     }
     pending=[]
     for (const [id,endpoints] of candidates) {

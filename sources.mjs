@@ -1,5 +1,6 @@
 import {localWorkers,resolveCreators} from './worker-groups.mjs'
 import {execFile,execFileSync} from 'node:child_process'
+import {performance} from 'node:perf_hooks'
 import {requestSubject,specificTitle} from './card-text.mjs'
 
 const binary = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -311,8 +312,17 @@ export function collector(orca, run = cli) {
       const items = groups.flat()
       if (!identities.has(id)) identities.set(id,new Map())
       const stale=(!workers.length && !!history.warning) || failed.has(id+'/agents')
+      // Start the shared identity deadline when the first CLI slot opens.
+      // Earlier directory reads must not use up this host's entire budget.
+      let deadline
+      const lookup=(...args)=>enqueue(()=>{
+        const started=performance.now()
+        deadline ??= started+1500
+        const remaining=Math.floor(deadline-started)
+        return remaining>0 ? run(id,args,remaining) : null
+      })
       const [relations,chats,times] = await Promise.all([
-        stale ? [] : resolveCreators(query,workers,agents,items,identities.get(id),Date.now()),
+        stale ? [] : resolveCreators(lookup,workers,agents,items,identities.get(id),Date.now()),
         load('chatSubjects','会话标题',()=>chatSubjects(query,bots,agents,items,workers),taskTTL),
         load('scheduleTimes','排期',()=>scheduleTimes(query,items),taskTTL)
       ])
