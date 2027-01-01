@@ -134,11 +134,11 @@ main {container:board / inline-size;flex:1;min-width:0;min-height:0;overflow:aut
 .running .signal:after {inset:3px;border-radius:50%;background:var(--canvas)}
 .waiting .signal:after {inset:4px 5px;border-inline:1.5px solid}
 .done .signal:after {width:6px;height:3px;top:4px;left:4px;border-bottom:1.7px solid;border-left:1.7px solid;transform:rotate(-45deg)}
-.cards {display:grid;grid-template-columns:minmax(0,1fr);gap:10px;align-items:start}
+.cards {display:grid;grid-template-columns:minmax(0,1fr);gap:6px;align-items:start}
 .quiet .cards,.grid.single .cards {grid-template-columns:repeat(auto-fill,minmax(min(306px,100%),1fr))}
 .lane.quiet {position:sticky;left:0}
 .grid.single {grid-template-columns:minmax(0,1fr)}
-.card {display:flex;flex-direction:column;position:relative;container-type:inline-size;padding:13px 14px 10px;min-width:0;cursor:pointer;
+.card {display:flex;flex-direction:column;position:relative;container-type:inline-size;padding:7px 7px 5px;min-width:0;cursor:pointer;
   background:var(--card);color:var(--orca-card-foreground,var(--fg));border-radius:11px;
   box-shadow:0 1px 3px #1529490a,0 0 0 1px var(--hair);transition:box-shadow .15s}
 .card:hover,.card:focus-within {box-shadow:0 4px 14px #122e530e,0 0 0 1px color-mix(in srgb,var(--blue) 55%,var(--line))}
@@ -146,24 +146,35 @@ main {container:board / inline-size;flex:1;min-width:0;min-height:0;overflow:aut
 .card.read .title,.card.read .note {color:var(--sub)}
 .title,.context,.note {min-width:0;text-align:left;white-space:normal;overflow:hidden;overflow-wrap:anywhere;
   display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
-.title {-webkit-line-clamp:3;text-wrap:pretty;padding:0;border:0;border-radius:0;font-weight:620;font-size:14.5px;line-height:1.45}
+.title {-webkit-line-clamp:3;text-wrap:pretty;padding:0;border:0;border-radius:0;font-weight:620;font-size:12px;line-height:16.5px}
 .title:hover {background:none}
-.start {display:flex;flex-wrap:wrap;align-items:center;gap:1px 6px;margin-top:5px;color:var(--sub);font-size:12px;white-space:nowrap}
+.start {display:flex;flex-wrap:wrap;align-items:center;gap:1px 6px;margin-top:3px;color:var(--sub);font-size:11px;line-height:15.5px;white-space:nowrap}
 time.start {color:color-mix(in srgb,var(--tone) 56%,var(--fg));font-weight:620}
 .start-label {font-weight:500}
-.row .start {margin:0;font-size:11.5px;flex:none;flex-wrap:nowrap}
+.row .start {margin:0;font-size:11.5px;line-height:1.5;flex:none;flex-wrap:nowrap}
 .row time.start::before {content:"";width:10px;height:10px;border:1.3px solid;border-radius:50%;
   background:linear-gradient(currentColor,currentColor) 50% 2px/1px 4px no-repeat,
     linear-gradient(currentColor,currentColor) 5px 5px/3px 1px no-repeat}
-.context {text-wrap:pretty;color:var(--copy);font-size:12.5px;line-height:1.6;margin-top:5px}
-.note {color:var(--copy);margin-top:7px;padding-left:9px;border-left:2px solid color-mix(in srgb,var(--tone) 73%,transparent);font-size:12px;line-height:1.55}
+.context {text-wrap:pretty;color:var(--copy);font-size:11px;line-height:15.5px;margin-top:3px}
+.note {color:var(--copy);margin-top:4px;padding-left:6px;border-left:2px solid color-mix(in srgb,var(--tone) 73%,transparent);font-size:11px;line-height:15.5px}
 .needs .note {color:color-mix(in srgb,var(--tone) 55%,var(--fg));font-weight:520}
 .empty,.bottom,.row,#meta,#notice,label,footer {color:var(--sub);font-size:11.5px}
 time {white-space:nowrap;flex:none}
-.bottom {margin-top:auto;padding-top:11px;min-height:31px;gap:7px}
+.bottom {margin-top:auto;padding-top:3px;gap:1px 7px;font-size:10.5px;line-height:14.5px}
+/* Keep 24px buttons, using the footer padding for the edges of their hit areas. */
+.bottom :is(.go,.handle) {font-size:11px;line-height:15px;padding-inline:7px;margin:-2px -1px}
+.bottom :is(.hint,.read-label) {font-size:inherit}
+.bottom time {margin-right:auto}
 .meta {flex:1;min-width:0;gap:7px}
-.bottom .meta {flex-wrap:wrap;row-gap:2px}
-.bottom .host+.owner {max-width:calc(56% - 8px)}
+/* Only review cards and explicit status hints need a separate metadata line. */
+.needs .bottom,.bottom:has(.hint) {flex-wrap:wrap}
+.needs .bottom .meta,.bottom:has(.hint) .meta {flex-basis:100%}
+.bottom:has(.hint) .meta {flex-wrap:wrap;row-gap:2px}
+.bottom:has(.hint) .host+.owner {max-width:calc(56% - 8px)}
+.bottom .host+.owner {padding-left:4px}
+.bottom .read-label {flex:none}
+.bottom .host:has(~ .read-label) {max-width:28%}
+.bottom .meta:has(.read-label) {column-gap:2px}
 .owner,.host {white-space:nowrap;text-overflow:ellipsis;overflow:hidden;min-width:0}
 .host {max-width:44%;flex-shrink:0}
 .host:only-child {max-width:100%}
@@ -180,26 +191,18 @@ time {white-space:nowrap;flex:none}
 .row .meta:has(.hint,.read-slot) .host {max-width:24%}
 .row .host+.owner {padding-left:4px}
 .row .meta :only-child {max-width:100%}
-.row .title {display:block;flex:1;color:var(--fg);white-space:nowrap;text-overflow:ellipsis;font-size:12.5px}
+.row .title {display:block;flex:1;color:var(--fg);white-space:nowrap;text-overflow:ellipsis;font-size:12.5px;line-height:1.45}
 @container (max-width:310px) {
   .row .meta {display:none}
   .row.done .meta {display:flex}
   .row.done .meta > :not(.read-slot) {display:none}
-  .bottom {gap:3px}
+  .bottom {column-gap:3px}
 }
 @container (max-width:245px) {
   .row time:not(.start) {display:none}
   .bottom .meta {gap:3px}
   .go,.handle {padding-inline:3px}
-}
-@container (max-width:292px) {
-  .needs .bottom,.bottom:has(.hint,.read-slot) {flex-wrap:wrap;row-gap:4px}
-  .needs .bottom .meta,.bottom:has(.hint,.read-slot) .meta {flex-basis:100%}
-  .bottom time {margin-right:auto}
-}
-@container (max-width:215px) {
-  .bottom {flex-wrap:wrap;row-gap:4px}
-  .bottom .meta {flex-basis:100%}
+  .bottom :is(.go,.handle) {padding-inline:5px}
 }
 @container (max-width:185px) {
   .row .go,.row .handle {padding-inline:1px;font-size:11.5px}
@@ -370,7 +373,7 @@ kbd {font-family:inherit;font-size:11px;font-weight:500;color:var(--sub);backgro
 #drawer :is(.bot-native,.chat-document) .native-chat-markdown ol {list-style-type:decimal}
 #drawer :is(.bot-native,.chat-document) .native-chat-markdown :is(ul,ol) {list-style-position:outside}
 #drawer #context details {padding:0}
-.worker-progress {margin-top:7px;font-size:11.5px;line-height:1.55;color:var(--sub);overflow-wrap:anywhere}
+.worker-progress {margin-top:4px;font-size:10.5px;line-height:14.5px;color:var(--sub);overflow-wrap:anywhere}
 .worker-progress.attention,.worker-list.attention summary {color:var(--fg)}
 .worker-question {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .worker-count {display:inline-flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums}
@@ -491,15 +494,12 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
   .grid {--lane-gap:10px}
   .grid:not(.single):has(.row) {min-width:850px}
   .period {display:none}
-  .card:not(.row) {padding:11px 10px 8px}
   .lane-head {padding:8px 0 7px;font-size:13.5px}
   .lane-title {gap:5px}
 }
 @container board (max-width:694px) {
   .grid:not(.single) {min-width:694px}
   .lane-head {padding:7px 0 6px}
-  .cards {gap:8px}
-  .bottom {padding-top:8px}
 }
 @container board (max-width:555px) {
   .grid:not(.single) {grid-template-columns:repeat(4,clamp(205px,45cqw,244px));width:max-content}
@@ -591,6 +591,7 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
   .heading,.filters {gap:4px}
   #source button {padding-inline:5px}
   .meta,.bottom {gap:4px}
+  .card .bottom {row-gap:1px}
   footer,footer button {font-size:10.5px}
 }
 
@@ -624,13 +625,14 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 #stats .unread.zero {background:transparent;color:var(--sub)}
 #stats .zero .bell {background:currentColor}
 .card.done.unread {background:var(--unread-bg)}
-/* Reserve identical space in both states, including compact and narrow cards. */
+/* Keep title height stable. In the single-line footer the owner yields to the read label. */
 .card.done.read {background:var(--card)}
 .card.done:not(.row) .title {position:relative;padding-right:20px}
-.title .bell {position:absolute;right:0;top:3px}
+.title .bell {position:absolute;right:0;top:1px}
+.bottom .read-slot[data-reserve] {position:absolute}
 .read-slot {position:relative}
 .read-slot .bell {position:absolute;left:0;top:1px}
-.read-slot[data-reserve]::after {content:attr(data-reserve);visibility:hidden}
+.row .read-slot[data-reserve]::after {content:attr(data-reserve);visibility:hidden}
 .read-label {color:var(--tone)}
 @media (prefers-reduced-motion:no-preference) {
   .card.done.just-read {animation:mark-read .22s ease-out}

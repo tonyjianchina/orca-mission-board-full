@@ -1,3 +1,13 @@
+# v1.7.18
+
+- 默认卡片改用 12 px 标题和 11 px 正文，缩小段间留白，方便在同一屏浏览更多任务。标题仍可显示三行，任务说明和进展各保留两行。
+- 常规卡片将归属、时间和直达操作排在一行。待处理卡片保留两行底栏，处理和直达按钮仍有 24 px 的可点击高度。单行模式和快捷键保持不变。
+- 本次更新不增加权限。首次启用完整版集成会备份并修改兼容的 Orca 渲染器，严格签名校验会失败。
+
+- Default cards use 12 px titles and 11 px body text with tighter spacing. Titles still span up to three lines, with two lines each for context and progress.
+- Standard cards put ownership, time and Open on one line. Cards that need review keep a two-line footer with 24 px click targets for Review and Open. Compact rows and shortcuts are unchanged.
+- No new permissions are required. Enabling full integration backs up and modifies compatible Orca renderer files, which invalidates strict signature verification.
+
 # v1.7.17
 
 - 原生会话改为按实际组件、依赖和窗口握手自动检测。请在宽屏看板所在窗口打开原会话。检测未通过时显示最近消息，无法确认目标时暂停回复。
