@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {registerBridgeHello} from '../worker.mjs'
 import {windowReload} from './reload.mjs'
-import {bridgeWindows,bridgeStatus,parseRail,railController,targetDigestCache,dependencyStamp} from './lifecycle.mjs'
+import {bridgeWindows,bridgeStatus,parseRail,railController,targetDigestCache,dependencyStamp,buildStamp} from './lifecycle.mjs'
 import {pairedNavigation} from '../navigation-tickets.mjs'
 import {navigate,resolveNavigationTarget} from '../actions.mjs'
 const gen='0123456789ab'
@@ -298,6 +298,29 @@ test('native chat requires a new, complete hello per wide window and installatio
   w.advance(15000)
   await w.update('A')
   assert(!w.drawer('A',gen))
+})
+
+test('Electron reads physical ASAR metadata and refuses a missing or virtual host file',()=>{
+  const files=[]
+  const runtime={versions:{electron:'test'},getBuiltinModule:name=>{
+    assert.equal(name,'original-fs')
+    return {statSync:(file,opts)=>{
+      assert.deepEqual(opts,{bigint:true})
+      files.push(file)
+      return {isFile:()=>true,nlink:1n,ino:BigInt(files.length),size:10n,mtimeNs:20n,ctimeNs:30n}
+    }}
+  }}
+  const folder='/synthetic/Contents'
+  assert.equal(buildStamp(folder,runtime),'1:10:20:30/2:10:20:30/3:10:20:30/4:10:20:30/5:10:20:30/6:10:20:30')
+  assert.deepEqual(files,['Info.plist','Resources/app.asar','MacOS/Orca',
+    'Frameworks/Electron Framework.framework/Resources/Info.plist',
+    'Frameworks/Electron Framework.framework/Electron Framework','_CodeSignature/CodeResources'].map(f=>join(folder,f)))
+  assert.equal(buildStamp(folder,{versions:runtime.versions}),null)
+  for(const patch of [{isFile:()=>false},{nlink:2n}]) {
+    const getBuiltinModule=()=>({statSync:file=>({isFile:()=>true,nlink:1n,ino:1n,size:1n,mtimeNs:2n,ctimeNs:3n,
+      ...file.endsWith('.asar')&&patch})})
+    assert.equal(buildStamp(folder,{...runtime,getBuiltinModule}),null)
+  }
 })
 
 test('a same-version replacement invalidates a checked native grant without running discovery on refresh',async t=>{

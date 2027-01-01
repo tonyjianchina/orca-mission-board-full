@@ -193,11 +193,18 @@ export function targetDigestCache(stat=statSync,read=readFileSync,now=()=>perfor
 
 // The installer replaces these files. Editing the rail itself must not wake
 // recovery. Only the locked Python coordinator decides whether a build is newer.
-function buildStamp() {
+export function buildStamp(contents='/Applications/Orca.app/Contents',runtime=process) {
   try {
+    // Electron's virtual fs reports app.asar as a synthetic directory. Use
+    // the same physical files as Build.runtime_stamp(), without changing
+    // process.noAsar for this worker or any other consumer.
+    const physicalStat=runtime.versions.electron
+      ? runtime.getBuiltinModule('original-fs').statSync : statSync
     return ['Info.plist','Resources/app.asar','MacOS/Orca','Frameworks/Electron Framework.framework/Resources/Info.plist',
       'Frameworks/Electron Framework.framework/Electron Framework','_CodeSignature/CodeResources'].map(file=>{
-      const {ino,size,mtimeNs,ctimeNs}=statSync(join('/Applications/Orca.app/Contents',file),{bigint:true})
+      const stat=physicalStat(join(contents,file),{bigint:true})
+      if(!stat.isFile() || stat.nlink!==1n) throw Error('invalid host file')
+      const {ino,size,mtimeNs,ctimeNs}=stat
       return [ino,size,mtimeNs,ctimeNs].join(':')
     }).join('/')
   } catch {
