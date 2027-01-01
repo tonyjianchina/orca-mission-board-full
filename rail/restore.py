@@ -10,11 +10,20 @@ import tempfile
 import time
 from control import Control, Token, STATE, PENDING, sync, valid_generation
 from discover import APP, Build, Incompatible, require, sha
-from preflight import GENERATOR, preflight, qualified, drawer_build
+from preflight import CHAT_PROBE, GENERATOR, preflight, qualified, drawer_build
 
 
 def fingerprint(b):
-    return sha(json.dumps([b.build(),b.hash,b.electron,GENERATOR],sort_keys=True).encode())
+    try:
+        runtime=b.runtime_stamp()
+    except (OSError,Incompatible):
+        runtime=None
+    return sha(json.dumps([b.build(),b.hash,b.electron,runtime,GENERATOR],sort_keys=True).encode())
+
+
+def checked_chat(caps):
+    probe=caps.get('nativeChatProbe')
+    return type(probe) is int and probe==CHAT_PROBE
 
 
 def navigation_predecessors(records,current,consent):
@@ -64,6 +73,17 @@ def audit(control,b=None):
             status.update(backoff=True,reason=failure.get('reason'),permanent=bool(failure.get('permanent')))
         status.update(state=b.classify(control.read('ledger')),version=b.version,electron=b.electron,nativeChatQualified=drawer_build(b),
                       hash=b.hash,appAsarHash=b.asar,qualified=qualified(b),active=bool(row))
+        if row and checked_chat(row.get('capabilities') or {}):
+            try:
+                require(row.get('runtimeStamp')==b.runtime_stamp(),'host changed')
+                status['runtimeStamp']=row['runtimeStamp']
+                require(row.get('dependencyStamp')==b.dependency_stamp(row.get('dependencyFiles')),
+                        'dependency changed')
+                b.check()
+                status['dependencyStamp']=row['dependencyStamp']
+                status['rendererRoot']=str(b.root)
+            except (Incompatible,OSError,ValueError):
+                return dict(status,active=False,qualified=False,reason='dependency changed')
         fresh=status['qualified'] and status['state'] in ('factory','grouped-base') and fresh_install(control)
         status['installDefault']=fresh and not status.get('backoff')
         if fresh and status.get('backoff') and not status.get('permanent'):
@@ -165,7 +185,7 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             state=control.commit(b,'revert',b.base,token,GENERATOR)
             require(state=='verified',state)
         return audit(control)
-    require(qualified(b),'unqualified runtime')
+    require(qualified(b),'incompatible rail structure')
     if mode=='enable' and not initial:
         require(o.get('confirm') is True,'confirmation required')
     require(b.classify(control.read('ledger'))!='unrecognized-reconstructable','explicit restore required')
@@ -175,8 +195,10 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         missing_owner=not caps.get('ownerWindow')
         missing_picker=b.version!='1.4.324' and 'nativePicker' not in caps
         missing_reads=b.version!='1.4.324' and not (caps.get('readSync') or caps.get('readSyncReason'))
-        missing_drawer=drawer_build(b) and 'nativeChatEmbed' not in caps
-        require(caps.get('navigationBridge') and (missing_owner or missing_picker or missing_reads or missing_drawer) and
+        # A legacy false meant the host was not on a list. Only an explicit
+        # result from this discovery protocol records a completed probe.
+        missing_drawer=drawer_build(b) and 'nativeChatProbe' not in caps
+        require(not audit(control,b).get('backoff') and caps.get('navigationBridge') and (missing_owner or missing_picker or missing_reads or missing_drawer) and
                 type(o.get('generation')) is int and generation==o['generation'] and
                 not o.get('clearDisabled') and not combined,'bridge upgrade unavailable')
     if mode=='enable' and o.get('clearDisabled') is True:
@@ -197,7 +219,7 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         if mode!='verify':
             reason=str(error)[:320]
             permanent=isinstance(error,Incompatible) and any(key in reason for key in
-                ('analyzer_missing','shape','binding','budget','ambiguous','AssertionError','MIXED_END'))
+                ('analyzer_missing','shape','binding','budget','ambiguous','AssertionError','MIXED_END','preflight:'))
             with control.lock():
                 control.save('failure',dict(fingerprint=fingerprint(b),permanent=permanent,
                                             reason=reason,retryAt=time.time()+60))
@@ -215,11 +237,23 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             require(control.coordinate(b),'automatic recovery paused')
         if upgrade:
             features=meta.get('capabilities') or {}
+            if (missing_drawer and not (missing_owner or missing_picker or missing_reads) and
+                    checked_chat(features) and features.get('nativeChatEmbed') is False and
+                    features.get('nativeChatReason') and control.active(b) and
+                    generation==control.consent()['generation']):
+                # A negative recheck is a diagnostic, not permission to swap
+                # an otherwise usable bridge. Preserve the old ledger/backup.
+                control.save('failure',dict(fingerprint=fingerprint(b),permanent=True,
+                                            reason='native_chat_unavailable'))
+                return dict(audit(control,b),error=True)
             require(features.get('navigationBridge') and features.get('ownerWindow') and
-                    (not (missing_picker or caps.get('nativePicker')) or features.get('nativePicker')) and
+                    (not caps.get('nativePicker') or features.get('nativePicker')) and
+                    (not missing_picker or features.get('nativePicker') or
+                     features.get('nativePicker') is False and features.get('nativePickerReason')) and
                     (not caps.get('readSync') or features.get('readSync')) and
                     (not caps.get('nativeChatEmbed') or features.get('nativeChatEmbed')) and
-                    (not missing_drawer or type(features.get('nativeChatEmbed')) is bool) and
+                    (not missing_drawer or type(features.get('nativeChatEmbed')) is bool and
+                     checked_chat(features)) and
                     (not missing_reads or features.get('readSync') or features.get('readSyncReason')) and
                     control.active(b) and generation==control.consent()['generation'],
                     'bridge upgrade unavailable')

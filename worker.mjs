@@ -210,8 +210,8 @@ export default function activate(orca) {
     try { return await models.apply(task,input,panel,valid) }
     finally { orca.panels.post('model-changed',{id:task.id}) }
   })
-  orca.panels.handle('probeBridge',async(_,ctx)=>{
-    const result=await rail.windows.update(ctx.panel.id)
+  orca.panels.handle('probeBridge',async(input,ctx)=>{
+    const result=await rail.windows.update(ctx.panel.id,null,null,input?.fresh===true)
     const status=await rail.status()
     if(board && status.active && !result.ready)
       await orca.host.call('statusBar.update',bridgeStatus(board.counts,status,++probe)).catch(()=>{})
@@ -347,9 +347,13 @@ export default function activate(orca) {
 
 export function registerBridgeHello(orca,rail,navigation,getBoard,bridge) {
   orca.panels.handle('bridgeHello',async(input,ctx)=>{
-    if(!input?.generation) return {}
+    if(!input?.generation) {
+      await rail.windows.update(ctx.panel.id,null,null,true)
+      return {}
+    }
     const wasReady=rail.windows.canNavigate(ctx.panel.id)
-    const {ready}=await rail.windows.update(ctx.panel.id,input.generation)
+    const {ready}=await rail.windows.update(ctx.panel.id,input.generation,
+      ctx.panel.surface==='editor' && ctx.panel.contributionId==='wide' ? input.chat : null)
     const status=await rail.status()
     if(!ready || !rail.windows.canNavigate(ctx.panel.id,input.generation)) return {}
     const board=getBoard()

@@ -103,6 +103,9 @@ function nativeChat(chunk,read,app) {
   const props=c=>c.arguments[1]?.properties??[]
   const propOf=(c,k)=>props(c).find(p=>key(p)===k)?.value
   const all=calls(ast).filter(jsx)
+  const activity=one(all.filter(c=>prop(c.arguments[0])==='Activity' &&
+    propOf(c,'mode') && propOf(c,'children')),'chat activity')
+  assert(refs.has(activity.arguments[0].object),'activity binding')
   const chat=one(all.filter(c=>prop(c.arguments[0])==='WithFallback' &&
     literal(propOf(c,'mode'))==='structured'),'structured pane')
   const fields=['tabId','groupId','sessionId','agent','target','isVisible','isFocusedGroup','fallback','mode']
@@ -135,9 +138,13 @@ function nativeChat(chunk,read,app) {
   const exported=one(exportsOf(session).filter(s=>s.local.name===hook.id.name),'session hook')
   const controllerFile=one(nodes(viewAst,'ImportDeclaration').map(n=>literal(n.source))
     .filter(s=>s?.startsWith('./structured-agent-session-delivery-notices-') && s.endsWith('.js')),'controller')
+  result.controller=controllerFile
+  result.viewExport=prop(loaded.body)
   const controller=parse(read(controllerFile))
   const link=one(nodes(controller,'ImportDeclaration').filter(n=>literal(n.source)===prepare),'session import')
-  assert(link.specifiers.some(s=>s.imported?.name===exported.exported.name))
+  const sessionImport=one(link.specifiers.filter(s=>s.imported?.name===exported.exported.name),'session export')
+  const controllerRefs=links(controller).refs
+  assert(calls(controller).some(c=>controllerRefs.get(c.callee)?.defs[0]?.node===sessionImport),'session consumer')
   result.modules.prepare={file:prepare,symbol:exported.exported.name}
   const component=one(exportsOf(viewAst).filter(s=>s.exported.name===prop(loaded.body)),'native chat').local.name
   assert(viewAst.body.some(n=>n.declarations?.some(d=>d.id.name===component && d.init)))
@@ -177,7 +184,8 @@ function nativeChat(chunk,read,app) {
   const providerAst=parse(read(provider)), viewRefs=links(viewAst).refs
   // Follow the host's own structured-view subscription and per-subject
   // capture helper. The observed cursor never crosses the plugin boundary.
-  const services=parse(read(chunk('AppShellDeferredServices')))
+  result.services=chunk('AppShellDeferredServices')
+  const services=parse(read(result.services))
   const subscribe=one(nodes(services,'Property').filter(p=>key(p)==='subscribeStructuredViews' &&
     p.value?.type==='Identifier'),'view subscription').value
   const linkView=links(services).refs.get(subscribe)?.defs[0]
@@ -226,7 +234,7 @@ function nativeChat(chunk,read,app) {
   return {...result,dom:dom.name,draft:imported(app,provider,symbol)}
 }
 const pickerImports=b=>b.picker?['dropdown','menu','entries'].map(k=>b.picker[k].file):[]
-function discover(base,paths,read,version) {
+function discover(base,paths,read) {
   const app=parse(base), appLinks=links(app)
   const chunk = prefix=>one(paths.filter(p=>p.startsWith('./'+prefix+'-') && p.endsWith('.js') &&
     !p.startsWith('./worktree-activation-visit-')),prefix)
@@ -268,7 +276,7 @@ function discover(base,paths,read,version) {
   for (const k of ['tabs','refresh']) assert(['ArrowFunctionExpression','FunctionExpression'].includes(field(k).type))
   assert.equal(ol.refs.get(field('reveal'))?.defs[0]?.node,reveal)
   const result={open,reveal:direct(o,reveal.id.name),inventory:direct(o,inventory.id.name),workspace}
-  if (version==='1.4.324' && provider==='./I18nProvider-BPrCT72Y.js') {
+  if (provider==='./I18nProvider-BPrCT72Y.js') {
     // Older build predates the unified switcher. Its aliases are pinned to
     // the signed provider and cross-checked against the importing module.
     result.store=imported(app,provider,'ct')
@@ -340,9 +348,7 @@ function discover(base,paths,read,version) {
         result.rpc=rpc[0].callee.name
       } catch {}
     }
-    if (version) {
-      try { result.drawer=nativeChat(chunk,read,app) } catch {}
-    }
+    try { result.drawer=nativeChat(chunk,read,app) } catch { /* optional, never guess an export */ }
     if (result.picker || result.drawer) {
       result.pane=parser[0].callee.name
       result.feed=feeds[0].callee.object.callee.object.callee.name
@@ -380,12 +386,14 @@ async function graph(config,source) {
   const modules=new Map(), edges=[], paired=new Set(), rails=[]
   const resolve=(parent,name)=>{
     const ref=path.normalize(path.join(path.dirname(parent),name))
-    assert(name.startsWith('.') && !ref.startsWith('..'))
+    assert(/^\.{1,2}\/[$\w./-]+\.js$/.test(name) && !ref.startsWith('..') && !path.isAbsolute(ref),'unsafe dependency')
     return ref
   }
   function load(id) {
     if (!modules.has(id)) {
-      const code=id===file?source:fs.readFileSync(path.join(root,id),'utf8')
+      const full=path.join(root,id)
+      assert.equal(fs.realpathSync(full),full,'linked dependency')
+      const code=id===file?source:fs.readFileSync(full,'utf8')
       if (code.includes('appRail.navigationLabel') && code.includes('appRail.more')) rails.push(id)
       if (code.includes('paired-chat-tab-reply-')) {
         for(const m of code.matchAll(/["'`](\.\.?\/paired-chat-tab-reply-[\w-]+\.js)["'`]/g))
@@ -404,20 +412,42 @@ async function graph(config,source) {
     })
   }
   await link(entry)
-  assert.deepEqual(rails,[file])
-  await link(resolve(file,b.open))
-  if (b.picker) await link(resolve(file,b.picker.composer))
-  if (b.drawer) {
-    for (const name of ['parent','overlay','view']) await link(resolve(file,b.drawer[name]))
+  // A lazy import is not followed by SourceTextModule.link. Resolve every
+  // generated call site and its exact export without evaluating the module.
+  async function binding(name,...symbols) {
+    const id=resolve(file,name)
+    await link(id)
+    const exports=Object.getOwnPropertyNames(load(id).namespace)
+    for (const symbol of symbols) assert(exports.includes(symbol),'missing dynamic export '+name)
   }
+  await binding(b.open,b.reveal,b.inventory)
   await link(status)
   for (const id of paired) await link(id)
+  if (b.picker) try {
+    await binding(b.picker.composer)
+    for (const name of ['dropdown','menu','entries']) {
+      const {file,symbol}=b.picker[name]
+      await binding(file,symbol)
+    }
+  } catch (e) { throw Object.assign(Error('optional:picker: '+e.message),{optional:'picker'}) }
+  if (b.drawer) try {
+    for (const name of ['parent','overlay','controller','services']) await binding(b.drawer[name])
+    await binding(b.drawer.view,b.drawer.viewExport)
+    for (const {file,symbol} of Object.values(b.drawer.modules)) await binding(file,symbol)
+  } catch (e) { throw Object.assign(Error('optional:drawer: '+e.message),{optional:'drawer'}) }
+  for (const id of paired) await link(id)
+  assert.deepEqual(rails,[file])
   const exports=[...modules].map(([id,m])=>[id,Object.getOwnPropertyNames(m.namespace).sort()]).sort()
   return {edges:[...new Set(edges.map(e=>JSON.stringify(e)))].sort(),exports}
 }
 async function main(c) {
   const base=fs.readFileSync(c.baseline,'utf8')
-  if (!c.bindings) return discover(base,c.paths,n=>fs.readFileSync(path.join(c.root,path.dirname(c.file),n),'utf8'),c.version)
+  if (!c.bindings) return discover(base,c.paths,n=>{
+    assert(/^\.\/[$\w.-]+\.js$/.test(n),'unsafe component')
+    const full=path.join(c.root,path.dirname(c.file),n)
+    assert.equal(fs.realpathSync(full),full,'linked component')
+    return fs.readFileSync(full,'utf8')
+  })
   const target=path.join(c.root,c.file)
   const candidate=fs.readFileSync(target,'utf8')
   const scope=audit(base,candidate,c.bindings)
@@ -427,4 +457,8 @@ async function main(c) {
 }
 module.exports={discover,audit,graph,nativePicker,nativeChat,nativeSlices}
 if(require.main===module && process.argv[2]) main(JSON.parse(fs.readFileSync(process.argv[2],'utf8')))
-  .then(value=>console.log(JSON.stringify(value))).catch(e=>{console.error(e.message.slice(0,300),e.stack.split('\n').slice(-5));process.exitCode=1})
+  .then(value=>console.log(JSON.stringify(value))).catch(e=>{
+    console.error(e.message.slice(0,300),e.stack.split('\n').slice(-5))
+    if (e.optional) console.error('optional:'+e.optional)
+    process.exitCode=1
+  })

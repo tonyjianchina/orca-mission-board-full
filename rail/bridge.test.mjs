@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {registerBridgeHello} from '../worker.mjs'
 import {windowReload} from './reload.mjs'
-import {bridgeWindows,bridgeStatus,parseRail,railController,targetDigestCache} from './lifecycle.mjs'
+import {bridgeWindows,bridgeStatus,parseRail,railController,targetDigestCache,dependencyStamp} from './lifecycle.mjs'
 import {pairedNavigation} from '../navigation-tickets.mjs'
 import {navigate,resolveNavigationTarget} from '../actions.mjs'
 const gen='0123456789ab'
@@ -257,4 +257,77 @@ test('Native read adapter preserves manual read checks and exact turn evidence',
     return [key]
   }},'publisher.mission-board',()=>true)
   assert.deepEqual(acks,[key])
+})
+
+test('native chat requires a new, complete hello per wide window and installation',async()=>{
+  const w=windows(),chat='98a27d8e-e248-428a-a7fb-9f91c0823963'
+  const cap=w.status.capabilities
+  Object.assign(cap,{nativeChatEmbed:true,nativeChatProbe:1})
+  const handlers={}
+  registerBridgeHello({panels:{handle:(name,fn)=>handlers[name]=fn}},
+    {windows:w,status:async()=>w.status},{pulse:()=>null},()=>null)
+  const hello=(input,panel={})=>handlers.bridgeHello({generation:gen,...input},
+    {panel:{id:'A',surface:'editor',contributionId:'wide',...panel}})
+  for(const patch of [{surface:'panel'},{contributionId:'board'}]) {
+    await hello({chat},patch)
+    assert(!w.drawer('A',gen))
+    assert(w.canNavigate('A',gen))
+  }
+  await hello({chat})
+  assert.equal(w.drawer('A',gen),chat)
+  assert(!w.drawer('B',gen))
+  for(const generation of [null,undefined,false,'',1,'broken']) {
+    await hello({chat,generation})
+    assert(!w.drawer('A',gen))
+    assert(!w.canNavigate('A',gen))
+    await hello({chat})
+    assert.equal(w.drawer('A',gen),chat)
+  }
+  for(const invalid of [null,{},1,true,'untrusted',undefined]) {
+    await hello({chat:invalid})
+    assert(!w.drawer('A',gen))
+    await hello({chat})
+    assert.equal(w.drawer('A',gen),chat)
+  }
+  await w.update('A',null,null,true)
+  assert(!w.drawer('A',gen))
+  await hello({chat})
+  w.status.installEventId='new-install'
+  assert(!w.drawer('A',gen))
+  await hello({chat})
+  w.advance(15000)
+  await w.update('A')
+  assert(!w.drawer('A',gen))
+})
+
+test('a same-version replacement invalidates a checked native grant without running discovery on refresh',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'board-proof-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const file=name=>join(root,name),files=['hook.js']
+  const write=(n,data)=>writeFileSync(file(n),JSON.stringify(data))
+  write('hook.js','aaa')
+  const proof=dependencyStamp(root,files),chat='ca9ec282-9dff-497e-83a1-fb1d516fecbd'
+  assert(proof)
+  for(const names of [[],['..'],['../test.js'],['/other.js'],null]) assert.equal(dependencyStamp(root,names),null)
+  const info={active:true,capabilities:{nativeChatEmbed:true,nativeChatProbe:1,navigationBridge:true},
+    bridgeGen:gen,installEventId:'event',firstLaunchConfirmed:true,dependencyStamp:proof,
+    rendererRoot:root,targetPath:file('App.js'),consentPath:file('consent.json'),
+    lastRevokedGeneration:0,hash:createHash('sha256').update('abc').digest('hex')}
+  const run=async(mode)=>{ assert.equal(mode,'audit');return info }
+  writeFileSync(info.targetPath,'abc')
+  write('consent.json',{lastRevokedGeneration:0})
+  write('transaction.json',{state:'verified'})
+  write('ledger.json',{activeInstall:{verified:true,installEventId:'event',dependencyFiles:files,dependencyStamp:proof}})
+  let stamp='original'
+  for(const mutate of [()=>{stamp='replacement'},()=>{write('new','bbb');renameSync(file('new'),file('hook.js'))}]) {
+    const rail=railController(run,()=>{},()=>stamp)
+    t.after(()=>rail.dispose())
+    assert((await rail.status()).active)
+    await rail.windows.update('A',gen,chat)
+    assert.equal(rail.windows.drawer('A',gen),chat)
+    for(let i=0;i<10;i++) assert((await rail.status()).active)
+    mutate()
+    assert(!rail.windows.drawer('A',gen))
+    assert(!(await rail.status()).active)
+  }
 })

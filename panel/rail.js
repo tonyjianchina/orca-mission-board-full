@@ -80,21 +80,25 @@ export function railControls(request) {
     $('railSummary').textContent=[
       s.busy ? tr('正在检查，请稍候…','Checking…') : summary,
       !s.busy && (s.active || recovering) && recovery,
-      pause,s.reason,
+      pause,s.reason==='native_chat_unavailable'
+        ? tr('未检测到兼容的原生会话，已保留原入口和最近消息。','Native chat is unavailable. Your existing integration and recent messages are unchanged.')
+        : s.reason==='dependency changed'
+          ? tr('宿主文件已变化，请重新检查。','Host files changed. Check again.')
+          : s.reason,
       enable && s.disabled && tr('开启将解除暂停','Enabling resumes recovery'),
-      (enable || grant) && tr('自动恢复限本机兼容的 Orca 1.4.x 升级。','Recovery applies to compatible Orca 1.4.x upgrades on this Mac.'),
+      (enable || grant) && tr('自动恢复只适用于本机通过检测的 Orca 升级。','Recovery applies to compatible Orca upgrades on this Mac.'),
       !s.busy && (enable || grant) && warning
     ].filter(Boolean).join(' · ')
     note.textContent=[s.version,s.electron && 'Electron '+s.electron,description,
-      s.active && s.capabilities?.nativeChatEmbed && tr('已启用宽屏原生会话','Wide-view native chat enabled'),
-      s.active && s.capabilities?.nativeChatEmbed===false && tr('右栏使用最近消息','The drawer shows recent messages'),
+      s.active && s.capabilities?.nativeChatProbe===1 && s.capabilities.nativeChatEmbed && tr('宽屏原生会话需当前窗口握手成功','Wide-view native chat requires a live window handshake'),
+      s.active && (s.capabilities?.nativeChatProbe!==1 || s.capabilities?.nativeChatEmbed===false) && tr('右栏使用最近消息','The drawer shows recent messages'),
       upgrade?.drawer && tr('更新时将验证宽屏原生会话','The update will check wide-view native chat'),
       s.active && reads && tr('已安装本机会话已读同步','Local read sync installed'),
       s.active && reason && [tr('仅看板已读','Board-local reads'),tr(...reason)].join(' · '),
       enable && tr('在「自定义」下方加入看板按钮，同时启用精准跳转。','Add the board below Customize and enable exact navigation.'),
       upgrade?.reads && tr('更新时将验证本机会话已读同步','The update will check local read sync'),
       enable && !unsupported && tr('兼容版本启用后可在回复时切换模型。','Compatible builds also support model switching when replying.'),
-      s.qualified===false && tr('运行时未准入','Runtime not qualified'),
+      s.qualified===false && tr('当前环境未通过兼容性检查','Compatibility checks did not pass'),
       s.disabled && tr('恢复已暂停，显式启用会清除暂停标记','Recovery disabled. Enabling clears both stop flags.'),
       upgrade && tr('更新后请重新加载看板窗口，自动恢复设置保持不变。','Reload the board window after updating. Your recovery setting stays the same.'),
       unsupported && tr('当前构建不支持切换模型','This build does not support model switching.'),

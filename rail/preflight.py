@@ -12,17 +12,25 @@ from discover import (Build, Incompatible, require, sha, companion, encode, enco
 
 HERE=Path(__file__).resolve().parent
 ANALYZER=HERE/'vendor/analyzer.cjs'
-GENERATOR='1.7.1'
+GENERATOR='1.7.17'
+CHAT_PROBE=1
 RESULTS=('protocolFetchResult','reactEntryResult','navigationResult','coldStartResult')
 
 
-def qualified(b,results=RESULTS):
+def qualified(b):
+    """Cheap eligibility only. Never authorizes a write or a native view."""
     try:
-        rows=json.loads((HERE/'qualified-runtimes.json').read_bytes())
-        matches=[r for r in rows if r['electronVersion']==b.electron and r['generatorVersion']==GENERATOR]
-        return bool(b.electron and b.version.startswith('1.4.') and int(b.version.split('.')[2])>=323 and
-                    len(matches)==1 and all(matches[0].get(k)=='pass' for k in results))
-    except (OSError,TypeError,ValueError,KeyError,AttributeError):
+        if not isinstance(b.electron,str) or not b.electron.strip():
+            return False
+        analyzer()
+        b.status()
+        for prefix in ('I18nProvider','open-existing-structured-session','worktree-activation'):
+            name,=[p for p in b.paths if p.startswith('./'+prefix+'-') and p.endswith('.js')
+                   and not p.startswith('./worktree-activation-visit-')]
+            path=b.resolve(b.target,name)
+            companion(b.read(path),b.meta(path),path.name)
+        return True
+    except (OSError,TypeError,ValueError,KeyError,Incompatible):
         return False
 
 
@@ -35,16 +43,23 @@ def analyzer():
 
 
 def drawer_build(b):
-    # Share a single source of truth with the upgrade UI. A renderer with
-    # only a matching version or Electron release never qualifies.
-    try:
-        runtimes=json.loads((HERE/'qualified-runtimes.json').read_bytes())
-        runtime,=[r for r in runtimes if r['electronVersion']==b.electron and r['generatorVersion']==GENERATOR]
-        row,=[r for r in [runtime,*runtime.get('additionalBuilds',[])] if
-              r['orcaVersion']==b.version and r['appAsarHash']==b.asar and r['userBaseHash']==sha(b.factory)]
-        return row.get('nativeChatEmbed') is True and all(row[k]=='pass' for k in (*RESULTS,'readSyncResult'))
-    except (OSError,TypeError,ValueError,KeyError,AttributeError):
-        return False
+    # A quick way to offer an explicit upgrade to a legacy installation.
+    # The view and overlay are lazy imports discovered via their real owners.
+    return all(sum(p.startswith('./'+name+'-') and p.endswith('.js') for p in b.paths)==1
+               for name in ('TerminalPane','use-floating-terminal-create-actions',
+                            'native-chat-composer-editor-owner','native-chat-pane-lifetime',
+                            'native-chat-host-outage-owner','native-chat-view-memory',
+                            'activity-portal-container','PaneCard','ime-overlay-escape',
+                            'use-structured-prompt-response-hold','AppShellDeferredServices'))
+
+
+def chat_bindings(bindings):
+    drawer=bindings.get('drawer') or {}
+    modules=drawer.get('modules') or {}
+    return (bindings.get('pane') and bindings.get('feed') and drawer.get('dom') and drawer.get('draft')
+            and set(modules)=={'lazy','card','memory','lifetime','outage','editor','portal',
+                               'scope','prepare','observe','capture'}
+            and all(x.get('file') and x.get('symbol') for x in modules.values()))
 
 
 def generate(b,bindings):
@@ -65,7 +80,7 @@ def generate(b,bindings):
     dom=''
     if bindings.get('drawer'):
         drawer=bindings['drawer']
-        require(drawer_build(b) and bindings.get('pane') and bindings.get('feed'),'drawer host')
+        require(chat_bindings(bindings),'drawer host')
         layer=(HERE/'vendor/drawer.js').read_text()
         for name,binding in drawer['modules'].items():
             slot='__MB_'+name.upper()+'__'
@@ -80,7 +95,7 @@ def generate(b,bindings):
     payload=(';const useLocalMissionBoardRail=((__mbStore,__mbActivateWorktree,__mbTabHost,__mbActivateTab,'
              '__mbFocusInput,__mbFrames,__mbRpc,__mbFeed,__mbPane'+dom+')=>{'+source+'return useLocalMissionBoardRail})('+args+');')
     require(payload.count('GENERATION12')==1,'bridge placeholder')
-    gen=sha(b.base+GENERATOR.encode()+payload.encode())[:12]
+    gen=sha(b.base+b.asar.encode()+GENERATOR.encode()+payload.encode())[:12]
     payload=payload.replace('GENERATION12',gen)
     mixed=not any(n.endswith('.css.js') for n in b.paths)
     first=encode_drawer(b.paths) if dom else encode(b.paths,mixed,compact=bool(bindings.get('picker')))
@@ -137,7 +152,16 @@ def grouping_for_signature(build,clone):
     return {path:raw}
 
 
-def preflight(build,progress=lambda stage:None,trial=None,allow_drawer=True):
+def node_mode(data):
+    # Read Electron's public fuse wire format only. A host which ignores
+    # ELECTRON_RUN_AS_NODE must never be launched as a diagnostic process.
+    marker=b'dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX'
+    parts=data.split(marker)
+    return len(parts)>1 and all(len(p)>=3 and p[0]==1 and 0<p[1]<=len(p)-2 and
+                                p[2]==ord('1') for p in parts[1:])
+
+
+def preflight(build,progress=lambda stage:None,trial=None):
     with tempfile.TemporaryDirectory(prefix='mb-') as tmp:
         root=Path(tmp).resolve()
         clone=root/'Orca.app'
@@ -154,6 +178,7 @@ def preflight(build,progress=lambda stage:None,trial=None,allow_drawer=True):
         progress('signature')
         analyzer()
         build.status()
+        runtime=build.runtime_stamp()
         try:
             run('/bin/cp','-cR',build.app,clone)
         except Incompatible:
@@ -164,13 +189,15 @@ def preflight(build,progress=lambda stage:None,trial=None,allow_drawer=True):
         require(b.evidence()==build.evidence() and b.electron==build.electron,'clone mismatch')
         b.target.write_bytes(b.factory)
         restore=grouping_for_signature(build,b)
-        if b.version=='1.4.324':
+        if BADGE_FILE_324 in b.meta(b.target.parent)['files']:
             for name in (BADGE_FILE_324,WORKTREE_FILE_324):
                 path=b.target.with_name(name)
                 restore[path]=b.read(path)
                 path.write_bytes(companion(restore[path],b.meta(path),name))
         run('/usr/bin/codesign','--verify','--strict','-R=anchor apple generic and identifier "com.stablyai.orca" '
             'and certificate leaf[subject.OU] = "6CX3WHS9HZ"',clone)
+        framework=(b.contents/'Frameworks/Electron Framework.framework/Electron Framework').resolve()
+        require(node_mode(b.read(framework)),'unsupported Electron node mode')
         require(run(binary,'-p','process.versions.electron',node=True)==b.electron,'Electron mismatch')
         for path,data in restore.items():
             path.write_bytes(data)
@@ -178,7 +205,7 @@ def preflight(build,progress=lambda stage:None,trial=None,allow_drawer=True):
         base=root/'baseline.js'
         base.write_bytes(b.base)
         config=root/'config.json'
-        options=dict(root=str(b.root),file=b.file,version=b.version,paths=b.paths,baseline=str(base),
+        options=dict(root=str(b.root),file=b.file,paths=b.paths,baseline=str(base),
                      status=str(b.status().relative_to(b.root)),entry=str(b.entry.relative_to(b.root)))
         def analyze():
             config.write_text(json.dumps(options))
@@ -197,22 +224,56 @@ def preflight(build,progress=lambda stage:None,trial=None,allow_drawer=True):
             return run(binary,HERE/'verify_reads.cjs',path,provider['storeExport'],candidate_file,
                        node=True,limit=8)
 
-        approved=trial is not None or qualified(b,('readSyncResult',))
-        # First construct the known-safe feature set. An optional drawer
-        # may never consume the space needed for read sync or the picker.
+        # Verify each optional contract independently. Only the exact bytes
+        # that have passed all remaining checks may reach the transaction.
         drawer=bindings.pop('drawer',None)
-        candidate,gen,reason=read_candidate(b,bindings,probe,approved)
-        if allow_drawer and drawer and drawer_build(b):
-            bindings['drawer']=drawer
+        chat_reason='component_mismatch'
+        picker_reason=None if bindings.get('picker') else 'component_mismatch'
+        def assemble():
+            nonlocal chat_reason,picker_reason
+            bindings.pop('drawer',None)
             try:
-                extended,newgen=generate(b,bindings)
-                if bindings['readSync']:
-                    require(probe(extended)=='pass','drawer read regression')
-            except (Incompatible,ValueError,KeyError,OSError,subprocess.TimeoutExpired):
-                bindings.pop('drawer')
-            else:
-                candidate,gen=extended,newgen
-        b.target.write_bytes(candidate)
+                candidate,gen,reason=read_candidate(b,bindings,probe,True)
+            except Incompatible as error:
+                if str(error)!='byte budget' or not bindings.get('picker'):
+                    raise
+                # An optional picker must not crowd out the entire bridge.
+                bindings.pop('picker')
+                bindings.pop('rpc',None)
+                picker_reason='budget_exceeded'
+                candidate,gen,reason=read_candidate(b,bindings,probe,True)
+            if drawer:
+                bindings['drawer']=drawer
+                try:
+                    extended,newgen=generate(b,bindings)
+                    if bindings['readSync']:
+                        require(probe(extended)=='pass','drawer read regression')
+                except (Incompatible,ValueError,KeyError,OSError,subprocess.TimeoutExpired) as exc:
+                    chat_reason='budget_exceeded' if str(exc)=='byte budget' else 'contract_mismatch'
+                    bindings.pop('drawer')
+                else:
+                    candidate,gen,chat_reason=extended,newgen,None
+            return candidate,gen,reason
+
+        # Linking reports the optional root responsible for a failure. Drop
+        # it once, regenerate and check the complete fallback, without ever
+        # downgrading a signature, integrity or core navigation failure.
+        while True:
+            candidate,gen,reason=assemble()
+            b.target.write_bytes(candidate)
+            progress('graph')
+            try:
+                graph=analyze()
+                break
+            except Incompatible as error:
+                if str(error).rstrip().endswith('\noptional:drawer') and bindings.get('drawer'):
+                    drawer,chat_reason=None,'link_failed'
+                elif str(error).rstrip().endswith('\noptional:picker') and bindings.get('picker'):
+                    bindings.pop('picker')
+                    bindings.pop('rpc',None)
+                    picker_reason='link_failed'
+                else:
+                    raise
         progress('asar')
         virtual=b.archive/'out/renderer'/b.file
         run(binary,'-e',"""
@@ -224,14 +285,6 @@ for(let i=0;i<2;i++) {
     crypto.createHash('sha256').update(raw).digest('hex')!==digest) throw Error('virtual ASAR read')
 }
 """,virtual,str(len(candidate)),sha(candidate),node=True)
-        progress('graph')
-        try:
-            graph=analyze()
-        except Incompatible:
-            if not bindings.pop('drawer',None):
-                raise
-            # Re-run all installation checks for the fallback bytes.
-            return preflight(build,progress,trial,allow_drawer=False)
         for file in graph['files']:
             path=b.root/file
             original=build.root/file
@@ -242,12 +295,20 @@ for(let i=0;i<2;i++) {
                 if path not in restore or raw!=restore[path]:
                     companion(raw,b.meta(path),path.name)
                 require(build.read(original)==raw,'live dependency changed')
+        # Capture the identity of the actual verified dependency closure.
+        # Replacing even one import invalidates an installed bridge, including
+        # on an in-place host update with the same display version.
+        files=sorted(f for f in graph['files'] if f!=b.file)
+        proof=build.dependency_stamp(files)
         progress('navigation')
         run(binary,HERE/'verify_navigation.cjs',b.target,config,node=True)
         build.check()
+        require(build.runtime_stamp()==runtime,'host changed')
         require(time.monotonic()<=deadline,'preflight timeout')
         if trial:
             trial(root,b,graph,bindings)
-        return candidate,dict(bridgeGen=gen,capabilities=dict(navigationBridge=True,ownerWindow=True,readSync=bindings['readSync'],
-            readSyncReason=reason,nativeChatEmbed=bool(bindings.get('drawer')),
+        return candidate,dict(bridgeGen=gen,dependencyFiles=files,dependencyStamp=proof,runtimeStamp=runtime,
+            capabilities=dict(navigationBridge=True,ownerWindow=True,readSync=bindings['readSync'],
+            readSyncReason=reason,nativeChatProbe=CHAT_PROBE,nativeChatReason=chat_reason,
+            nativeChatEmbed=bool(bindings.get('drawer')),nativePickerReason=picker_reason,
             nativePicker=bool(bindings.get('picker') and bindings.get('rpc') and bindings.get('feed') and bindings.get('pane'))))

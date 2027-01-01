@@ -11,7 +11,7 @@ async function route(plugins,pluginKey,surface,name,input) {
   const result=r?.ok && r.value?.output
   return name==='bridgeHello' && result?.models?{...result,guest:entry.guest?.url}:result
 }
-function watchBoardReads(store,plugins,pluginKey,openPicker) {
+function watchBoardReads(store,plugins,pluginKey,openPicker,chat) {
   let busy=false, disposed=false, again=false, picking=false
   async function pick(job,current) {
     if (picking) return {error:'offline'}
@@ -26,7 +26,7 @@ function watchBoardReads(store,plugins,pluginKey,openPicker) {
     try {
       const surfaces=['editor','panel']
       const replies=await Promise.all(surfaces.map(s=>
-        route(plugins,pluginKey,s,'bridgeHello',{}).catch(()=>null)))
+        route(plugins,pluginKey,s,'bridgeHello',s==='editor' && chat?{chat:chat()}:{}).catch(()=>null)))
       for (const [i,reply] of replies.entries()) {
         if (disposed) return
         for (const job of reply?.models || [])

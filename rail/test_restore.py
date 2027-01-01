@@ -82,14 +82,45 @@ class PureFixture(Fixture):
         with self.assertRaises(Incompatible):
             Build(self.app)
 
-    def test_runtime_gate(self):
-        row=dict(electronVersion=self.b.electron,generatorVersion=GENERATOR,**{k:'pass' for k in RESULTS})
-        for key in [None,*row]:
-            entry=row if not key else dict(row,**{key:'NOT_TESTED'})
-            with patch.object(Path,'read_bytes',return_value=json.dumps([entry]).encode()):
-                self.assertEqual(qualified(self.b),key is None)
+    def test_runtime_gate_is_structural_and_read_only(self):
+        for version in ('1.4.329','1.5.0','2.3.4'):
+            b=fixture(self.app,version)
+            b.electron='other-release'
+            with patch('subprocess.run',side_effect=AssertionError):
+                self.assertTrue(qualified(b))
+                self.assertFalse(audit(self.ctrl,b)['active'])
+            b.electron=None
+            self.assertFalse(qualified(b))
+        b=fixture(self.app)
+        entry=b.status()
+        entry.write_bytes(b'broken')
         with patch.dict(os.environ,BOARD_ALLOW_UNQUALIFIED_TEST='1'):
-            self.assertFalse(qualified(self.b))
+            self.assertFalse(qualified(b))
+            self.assertFalse(audit(self.ctrl,b)['installDefault'])
+        self.assertEqual(b.target.read_bytes(),b.raw)
+
+    def test_dependency_stamp_closes_on_changed_same_size_module(self):
+        b=self.b
+        file=b.status()
+        name=file.relative_to(b.root).as_posix()
+        proof=b.dependency_stamp([name])
+        modified=file.stat()
+        file.write_bytes(file.read_bytes().replace(b'true',b'null'))
+        os.utime(file,ns=(modified.st_atime_ns,modified.st_mtime_ns))
+        self.assertNotEqual(b.dependency_stamp([name]),proof)
+        for names in ([],['../foreign.js'],['/foreign.js'],[b.file],None):
+            with self.assertRaises(Incompatible):
+                b.dependency_stamp(names)
+
+    def test_unknown_or_disabled_node_mode_never_launches(self):
+        from preflight import node_mode
+        mark=b'dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX'
+        healthy=mark+bytes([1,3])+b'101'
+        self.assertTrue(node_mode(healthy))
+        self.assertTrue(node_mode(healthy+healthy))
+        for bad in (b'',b'foo',mark,mark+bytes([1,1]),mark+bytes([1,2])+b'1',
+                    mark+bytes([1,1])+b'0',mark+bytes([2,1])+b'1',healthy+mark+bytes([1,1])+b'0'):
+            self.assertFalse(node_mode(bad))
 
     def test_analyzer_integrity(self):
         with patch.object(Path,'read_bytes',return_value=b'tampered'):
@@ -205,28 +236,50 @@ class Synthetic327(Fixture):
         with self.assertRaisesRegex(Incompatible,'drawer host'):
             generate(b,dict(BINDINGS,drawer={'probe':True}))
 
-    def test_exact_drawer_qualification_is_shared_by_audit_and_generator(self):
-        from preflight import drawer_build
-        b=fixture(self.app,'1.4.328')
-        row=dict(orcaVersion=b.version,appAsarHash=b.asar,userBaseHash=sha(b.factory),
-                 nativeChatEmbed=True,**{k:'pass' for k in (*RESULTS,'readSyncResult')})
-        def check(rows,expect):
-            evidence=[dict(electronVersion=b.electron,generatorVersion=GENERATOR,
-                           orcaVersion='1.4.326',additionalBuilds=rows)]
-            source=Path.read_bytes
-            def read(path):
-                if path==HERE/'qualified-runtimes.json':
-                    return json.dumps(evidence).encode()
-                return source(path)
-            with patch.object(Path,'read_bytes',read):
-                self.assertIs(drawer_build(b),expect)
-                self.assertIs(audit(self.ctrl,b)['nativeChatQualified'],expect)
-        check([row],True)
-        check([],False)
-        check([row,row],False)
-        for k in row:
-            check([{**row,k:'different'}],False)
-            check([{name:value for name,value in row.items() if name!=k}],False)
+    def test_only_a_complete_unique_component_set_offers_a_probe(self):
+        from preflight import drawer_build, chat_bindings
+        b=fixture(self.app,'1.4.329')
+        names=['TerminalPane','use-floating-terminal-create-actions','native-chat-composer-editor-owner',
+               'native-chat-pane-lifetime','native-chat-host-outage-owner','native-chat-view-memory',
+               'activity-portal-container','PaneCard','ime-overlay-escape','use-structured-prompt-response-hold',
+               'AppShellDeferredServices']
+        components=['./'+n+'-renamed.js' for n in names]
+        paths=b.paths
+        for version in ('1.4.328','1.4.329','2.0.0'):
+            b.version=version
+            b.paths=paths+components
+            self.assertTrue(drawer_build(b))
+            self.assertTrue(audit(self.ctrl,b)['nativeChatQualified'])
+            self.assertFalse(audit(self.ctrl,b)['active'])
+        for part in components:
+            for changed in (components+[part], [c for c in components if c!=part]):
+                b.paths=paths+changed
+                self.assertFalse(drawer_build(b))
+        modules={name:dict(file='./chunk.js',symbol='fn') for name in
+            ('lazy','card','memory','lifetime','outage','editor','portal','scope','prepare','observe','capture')}
+        d=dict(dom='dom',draft='draft',modules=modules)
+        for part in modules:
+            incomplete={**modules}
+            del incomplete[part]
+            self.assertFalse(chat_bindings(dict(pane='p',feed='f',drawer=dict(d,modules=incomplete))))
+
+    def test_old_negative_cache_does_not_follow_a_new_detector(self):
+        b=self.b
+        with patch('restore.GENERATOR','previous'):
+            old=fingerprint(b)
+        with self.ctrl.lock():
+            self.ctrl.save('failure',dict(fingerprint=old,permanent=True))
+        self.assertTrue(audit(self.ctrl,b)['installDefault'])
+        self.assertNotIn('backoff',audit(self.ctrl,b))
+
+    def test_failed_probe_is_bound_to_the_host_not_just_its_version(self):
+        b=self.b
+        with patch.object(b,'runtime_stamp',return_value='one'):
+            with self.ctrl.lock():
+                self.ctrl.save('failure',dict(fingerprint=fingerprint(b),permanent=True))
+            self.assertTrue(audit(self.ctrl,b)['backoff'])
+        with patch.object(b,'runtime_stamp',return_value='two'):
+            self.assertTrue(audit(self.ctrl,b)['installDefault'])
 
     def test_combined_picker_table_and_previous_format(self):
         from discover import DEPS, DEPS_END, MIXED_END, LEGACY_EXPAND, PICKER_EXPAND, EXPAND
@@ -274,6 +327,13 @@ class Synthetic327(Fixture):
             b=fixture(self.app,transform=lambda s:s.replace(before,after))
             with self.assertRaises(ValueError):
                 self.analyze(b)
+
+    def test_missing_dynamic_export_is_rejected_even_when_the_module_exists(self):
+        for name in ('reveal','inventory'):
+            bad=dict(BINDINGS,**{name:'absentSymbol'})
+            self.b.target.write_bytes(generate(self.b,bad)[0])
+            with self.assertRaisesRegex(ValueError,'missing dynamic export'):
+                self.analyze(self.b,bad)
 
     def test_missing_paired(self):
         self.b.target.with_name('paired-chat-tab-reply-N327.js').unlink()

@@ -25,7 +25,7 @@ assert.deepEqual(Array.from(resolve(indices.reverse())),[...paths].reverse())
 console.log('Verified dependency paths:',paths.length)
 
 // Match the accepted 1.4.323 components modulo bundler identifier names.
-const {code,bindings} = require('./rail-shape.cjs')(source,load)
+const {code,bindings} = require('./test_rail_shape.cjs')(source,load)
 
 async function test(slots,menu,pluginKey) {
   const {showBoard} = await import('../actions.mjs')
@@ -94,7 +94,11 @@ async function test(slots,menu,pluginKey) {
     Sp:()=>((_,fallback)=>fallback), K:Object.assign(fn=>fn(),{subscribe,getState:()=>({agentStatusByPaneKey:new Map()})}),
     cU:()=>0, iU:1,aU:2,oU:4,sU:8,G:()=>false,jhe:null,Ahe:null,iB:null,
     OS:()=>false,uB:()=>targets.join(','),dB:nothing,ZH:{subscribe},QH:nothing,
-    eU:{subscribe},tU:nothing,dH:()=>({dialog:null}),phe:()=>slots,
+    eU:{subscribe},tU:nothing,dH:(item,scope)=>{
+      assert.equal(item,null)
+      assert(['grouped','app'].includes(scope),'feedback scope')
+      return {dialog:null}
+    },phe:()=>slots,
     AS:targets,khe:nothing,Js:()=>false,r1:nothing,Ohe:nothing,$me:wrap,
     em:nothing,um:nothing,dU:1.75,Ehe:nothing,bhe:nothing,
     Es:(...args)=>args.filter(Boolean).join(' '), uU:'data-app-rail-item',

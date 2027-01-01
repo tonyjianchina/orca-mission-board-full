@@ -90,7 +90,7 @@ const phases=new Set(['unavailable','missing','ambiguous','invalid','close',
 const editor=p=>p?.surface==='editor' && p.contributionId==='wide' && !!p.id
 const changed=()=>Error('会话标识已变化，请刷新')
 const trusted=s=>s?.active && s.qualified && !s.disabled && !s.busy &&
-  s.capabilities?.navigationBridge && s.capabilities?.nativeChatEmbed &&
+  s.capabilities?.navigationBridge && s.capabilities?.nativeChatProbe===1 && s.capabilities.nativeChatEmbed===true &&
   !!s.installEventId && /^[a-f\d]{12}$/.test(s.bridgeGen)
 
 // One replaceable grant per public panel ID (unique to the window and
@@ -168,14 +168,14 @@ export function drawerBridge(orca,rail,getBoard,run=cli,confirmed=()=>false) {
     Object.assign(grant,{allowed:!!(row.canReply && key && data.history && !data.readOnly),
       revision:row.question?.revision,agent:row.conversation?.agent,at:row.at,roundId:row.roundId,version:row.version})
     const embed=editor(panel) && data.target && !row.conversation?.sharedSession &&
-      trusted(status) && rail.windows.usable(panel.id,status.bridgeGen)
-    if (input.resume && (!embed || grant.install!==status.installEventId || grant.generation!==status.bridgeGen))
+      trusted(status) && rail.windows.drawer(panel.id,status.bridgeGen)
+    if (input.resume && (!embed || grant.chat!==embed || grant.install!==status.installEventId || grant.generation!==status.bridgeGen))
       grant.allowed=false
     if (valid(grant,panel)) {
       grant.access=randomUUID()
       if (embed && !input.resume)
         Object.assign(grant,{target:{...data.target,hasMessages:!!data.history?.messages?.length},
-          ticket:randomUUID(),generation:status.bridgeGen,install:status.installEventId})
+          ticket:randomUUID(),generation:status.bridgeGen,install:status.installEventId,chat:embed})
     } else {
       delete grant.access
       delete grant.ticket
@@ -217,12 +217,12 @@ export function drawerBridge(orca,rail,getBoard,run=cli,confirmed=()=>false) {
   orca.panels.handle('claimDrawer',async(input,{panel})=>{
     const grant=grants.get(panel.id)
     if (!editor(panel) || !grant?.ticket || input?.ticket!==grant.ticket ||
-        input.generation!==grant.generation) return null
+        input.generation!==grant.generation || input.chat!==grant.chat) return null
     const status=await rail.status()
     if (grants.get(panel.id)!==grant || input.cycle!==grant.cycle || !grant.shown) return null
     const notify=phase=>orca.panels.post('drawer-state',{ticket:grant.ticket,cycle:grant.cycle,phase},{panel:panel.id})
     if (!trusted(status) || status.installEventId!==grant.install || !valid(grant,panel) ||
-        !rail.windows.usable(panel.id,grant.generation) || status.bridgeGen!==grant.generation) {
+        rail.windows.drawer(panel.id,grant.generation)!==grant.chat || status.bridgeGen!==grant.generation) {
       const phase=current(grant,panel) && grant.agent!==current(grant,panel).conversation?.agent?'recheck':'invalid'
       grant.shown=grant.allowed=false
       notify(phase)

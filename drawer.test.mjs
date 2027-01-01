@@ -25,9 +25,9 @@ function fixture(t,rows=[sample(a),sample(b)]) {
   const board={rows,at:Date.now(),problems:[]}
   const handlers={},events=[],calls=[]
   const status={active:true,qualified:true,bridgeGen:generation,installEventId:'grant-1',
-    capabilities:{nativeChatEmbed:true,navigationBridge:true}}
-  const check={usable:true}
-  const rail={windows:{usable:(id,gen)=>check.usable && gen===generation && id===panel.id},status:async()=>status}
+    capabilities:{nativeChatProbe:1,nativeChatEmbed:true,navigationBridge:true}}
+  const check={usable:true,chat:'7068917c-d93e-4b49-92b6-8eadefcfda19'}
+  const rail={windows:{drawer:(id,gen)=>check.usable && gen===generation && id===panel.id && check.chat},status:async()=>status}
   const api={panels:{handle:(key,fn)=>handlers[key]=fn,post:(name,data,to)=>events.push({name,data,to})}}
   const harness={board,status,check,handlers,events,calls,rail}
   async function run(host,args) {
@@ -43,7 +43,7 @@ function fixture(t,rows=[sample(a),sample(b)]) {
   const bridge=drawerBridge(api,rail,()=>board,run,()=>check.read)
   t.after(()=>bridge.dispose())
   const load=(row=rows[0],p=panel)=>bridge.load(row,{conversationKey:conversationKey(row)},p)
-  const exec=(name,input,p=panel)=>handlers[name](input,{panel:p})
+  const exec=(name,input,p=panel)=>handlers[name](name==='claimDrawer'?{chat:check.chat,...input}:input,{panel:p})
   return Object.assign(harness,{bridge,load,exec})
 }
 
@@ -558,4 +558,26 @@ test('only a visibly admitted, previously confirmed local completion can reconci
   assert.deepEqual(await claim('renew'),{readAt:row.at})
   assert(h.exec('drawerClosed',{access:data.access}))
   assert.equal(await claim('renew'),null)
+})
+
+test('a live wide document must own every grant, including after reload and loss of its heartbeat',async t=>{
+  const h=fixture(t)
+  h.status.capabilities.nativeChatProbe=undefined
+  assert.equal((await h.load()).ticket,null)
+  h.status.capabilities.nativeChatProbe=1
+  h.check.chat=null
+  const recent=await h.load()
+  assert(!recent.ticket && recent.history.messages.length && recent.access)
+  h.check.chat='7068917c-d93e-4b49-92b6-8eadefcfda19'
+  const data=await h.load(),input={ticket:data.ticket,cycle:1,generation}
+  assert(data.ticket && await h.exec('drawerPrepare',input))
+  for (const chat of [undefined,null,'other']) {
+    assert.equal(await h.exec('claimDrawer',{...input,phase:'mount',chat}),null)
+  }
+  assert((await h.exec('claimDrawer',{...input,phase:'mount'})).sessionId===a)
+  const chat=h.check.chat
+  h.check.chat='145a6748-cec3-451d-b7ac-ecd69cdfc1fb'
+  assert.equal(await h.exec('claimDrawer',{...input,phase:'ready',chat}),null)
+  assert.equal(await h.exec('claimDrawer',{...input,phase:'visible'}),null)
+  assert(!h.events.some(e=>e.data.phase==='ready'))
 })

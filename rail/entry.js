@@ -29,7 +29,7 @@ function useLocalMissionBoardRail(React, runtime, RailButton, RailTooltip, repor
       }
       if (!counts || counts.visible === false) return setItem(null)
       bridge ??= watchBoardReads(__mbStore,plugins,pluginKey,
-        (job,current)=>openModelPicker(React,runtime,mount,job,current))
+        (job,current)=>openModelPicker(React,runtime,mount,job,current)/* optional handshake */)
       void bridge.poll()
       if (gen!==generation) return setItem(null)
       const token = state[pluginKey].navigation?.text

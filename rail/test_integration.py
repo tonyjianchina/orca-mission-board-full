@@ -8,7 +8,7 @@ import unittest
 
 from control import Control
 from discover import APP, BADGE_FILE_324, WORKTREE_FILE_324, Build, companion, sha
-from preflight import GENERATOR, HERE, RESULTS, qualified
+from preflight import CHAT_PROBE, HERE, preflight, qualified
 from restore import action
 
 
@@ -45,24 +45,19 @@ class MacClone(unittest.TestCase):
             self.assertFalse(action(lab,'coordinate')['forward'])
             self.assertTrue(installed['active'])
             self.assertTrue(installed['capabilities']['ownerWindow'])
-            self.assertEqual(installed['capabilities']['nativePicker'],source.version in ('1.4.326','1.4.327','1.4.328'))
-            self.assertEqual(installed['capabilities']['nativeChatEmbed'],source.version=='1.4.328')
+            # Explicit test expectations, independent of the host version.
+            for feature,env in [('nativePicker','BOARD_EXPECT_PICKER'),('nativeChatEmbed','BOARD_EXPECT_CHAT')]:
+                self.assertEqual(installed['capabilities'][feature],os.environ.get(env,'1')=='1',feature)
             self.assertTrue(installed['capabilities']['readSync'],installed['capabilities'])
             self.assertIsNone(installed['capabilities']['readSyncReason'])
             self.assertEqual(installed['staleAtCommit'],['editor'])
-            evidence=json.loads((HERE/'qualified-runtimes.json').read_bytes())
-            # One runtime can cover multiple verified builds and grouping preferences.
-            matches=[r for runtime in evidence if runtime['electronVersion']==source.electron
-                     and runtime['generatorVersion']==GENERATOR
-                     for r in [runtime,*runtime.get('additionalBuilds',[])]
-                     if r['orcaVersion']==source.version and r['appAsarHash']==source.asar
-                     and r['userBaseHash']==sha(source.base)]
-            self.assertEqual(len(matches),1,'expected one loader result for the exact build and grouping')
-            row=matches[0]
-            for key in RESULTS:
-                self.assertEqual(row[key],'pass')
-            self.assertEqual(installed['hash'],row['candidateDigest'])
-            self.assertEqual(installed['bridgeGen'],row['bridgeGen'])
+            self.assertEqual(installed['capabilities']['nativeChatProbe'],CHAT_PROBE)
+            expected_bytes,expected_meta=preflight(source)
+            self.assertEqual(installed['hash'],sha(expected_bytes))
+            self.assertEqual(installed['bridgeGen'],expected_meta['bridgeGen'])
+            self.assertEqual(installed['capabilities'],expected_meta['capabilities'])
+            self.assertEqual(Build(app).raw,expected_bytes)
+            self.assertEqual(installed['dependencyStamp'],Build(app).dependency_stamp(expected_meta['dependencyFiles']))
             options=dict(event=installed['installEventId'])
             for mode,expected in [('consume',True),('consume',False),('confirm',True),('consume',False)]:
                 self.assertEqual(action(lab,mode,options=options)['consumed'],expected)

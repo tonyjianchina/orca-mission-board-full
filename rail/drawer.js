@@ -1,6 +1,23 @@
 // Runs in the same React tree as the rail. Guest IPC is only a wake-up
 // and geometry hint. The installed worker vouches for the destination using
 // this renderer's own wide-editor session. No guest-supplied RPC or import.
+// A generation number proves neither that this document is current nor
+// that its native APIs are available. Never publish a draft or a session ID.
+let drawerInstance
+function drawerHello(React,plugins) {
+  try {
+    const o=window.api.ownership
+    if (React.Activity && o?.windowKey &&
+        [React.Component,React.useLayoutEffect,React.useContext,__mbDOM?.createPortal,
+         __mbTabHost,__mbStore?.getState,__mbStore?.subscribe,__mbFeed,__mbPane,__mbDraft,
+         plugins.readCustomEditorEntry,plugins.panelAction,o.onChanged,o.get,o.listOtherWindowTabs,
+         document.addEventListener,document.elementFromPoint].every(f=>typeof f==='function'))
+      return drawerInstance??=window.crypto.randomUUID()
+  } catch {}
+  drawerInstance=null
+  return null
+}
+
 function drawerTab(state,job) {
   const {host,sessionId,paneKey,worktree,agent}=job
   if (!host || !sessionId || !worktree || !agent || __mbPane(paneKey)!==sessionId ||
@@ -120,6 +137,8 @@ async function drawerView(React,jsx,tab,owner,target) {
       import('./__MB_MEMORY__.js'),import('./__MB_LIFETIME__.js'),import('./__MB_OUTAGE__.js'),
       import('./__MB_EDITOR__.js'),import('./__MB_PORTAL__.js'),import('./__MB_SCOPE__.js'),import('./__MB_PREPARE__.js'),
       import('./__MB_OBSERVE__.js'),import('./__MB_CAPTURE__.js')])
+  if (!Lazy?.WithFallback || !Card || !Memory || !Lifetime || !Outage || !Editor || !Portal || !Scope ||
+      [useSession,observe,capture].some(f=>typeof f!=='function')) throw 'unavailable'
   const {id:tabId,worktreeId,groupId,entityId:sessionId,agentSessionAgent:agent}=tab
   const conversation=__mbTabHost(__mbStore.getState(),tab)+':'+sessionId
   // Do not activate the source group or run the tab's onShown callback.
@@ -180,12 +199,13 @@ function EmbeddedChat({React,jsx,pluginKey}) {
       const active=()=>current===owner
       const leave=()=>stop(owner,'suspended')
       try {
+        if (!drawerHello(React,plugins)) return stop(owner)
         const entry=await plugins.readCustomEditorEntry({pluginKey,editorId:'wide'})
         if (!active() || !entry?.sessionToken || entry.guest?.dev || frame.src!==entry.guest?.url) return stop(owner)
         const send=owner.send=async phase=>{
           try {
             const r=await plugins.panelAction({sessionToken:entry.sessionToken,action:'plugin.request',
-              params:{name:'claimDrawer',input:{generation,ticket,cycle,phase}}})
+              params:{name:'claimDrawer',input:{generation,ticket,cycle,phase,chat:drawerInstance}}})
             return r?.ok && r.value?.output
           } catch {}
         }

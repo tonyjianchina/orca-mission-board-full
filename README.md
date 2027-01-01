@@ -22,7 +22,9 @@ Click the counts at the bottom left or run **Open Mission Board**. The board fol
 
 ![Sample tasks shown in board, detail and unread views](assets/walkthrough.gif)
 
-Scroll up in the drawer to read earlier messages. **Task details** keeps the summary, related files and actions. On the verified Orca 1.4.328 build, the wide board can show an existing native chat in the same window while keeping its original tab and draft. If an older integration offers **Update and check native chat** under **Activity bar & navigation → More settings**, choose it, save drafts and reload the window. This update changes the renderer and invalidates strict signature verification.
+Scroll up in the drawer to read earlier turns. **Task details** keeps the summary, related files and actions. On a wide board, the original tab must be open in the same window. The board checks the actual chat components, their imports and exports, and the current window’s live APIs. The native view appears only after the tab, draft owner, session and visible composer are verified. The original tab stays open.
+
+**Upgrading from v1.7.16** — Updating the plugin alone leaves an installed bridge untouched, including one that previously reported native chat as unavailable. In **Activity bar & navigation → More settings**, choose **Update and check native chat** if offered. Save your drafts and use **View → Reload** in that window. A successful bridge update changes the renderer and invalidates strict signature verification. A negative chat-only recheck keeps the old bridge. Recovery consent stays unchanged. A checked fallback will not prompt you repeatedly.
 
 In a narrow drawer, with a closed tab or when native chat is unavailable, the board reads visible user and assistant messages from up to 100 recent events for the selected task only. Use **Original chat** for older or shortened messages. A failed history read leaves the summary and a notice. Replies are disabled when the destination cannot be verified.
 
@@ -50,7 +52,7 @@ Choose **More settings → Enable for this build only** for a single installatio
 
 In v1.6.3, **Original chat** asks Orca to select the chat in the window that owns its workspace or detached tab. For an older integration, open **Activity bar & navigation → More settings** and choose **Update cross-window navigation** or **Update cross-window navigation and model switching**, then **View → Reload** in the board window.
 
-Recovery requires a strictly newer Orca 1.4.x release, a qualified Electron and generator pair, matching plugin identity and permissions, and all profiles enabled. Reinstalls, downgrades or uncertain continuity pause automatic recovery. Same-version replacements and external removal require explicit action. Orca 1.5.x, 2.x and unqualified runtimes stay in basic mode. This release installs no login item or additional Bot badge patch.
+Automatic recovery requires an authorized, strictly newer Orca installation, matching plugin identity and permissions, and enabled profiles. The detector checks the factory signature, runtime, component structure, dependency integrity, reversible layout and navigation in isolation. It checks chat, read sync and model controls separately. It does not use a list of accepted Orca releases. A replacement or reload cannot reuse an old chat lease. Routine refreshes do not repeat the installation checks. Reinstalls, downgrades and unclear continuity pause automatic recovery. Same-version replacements and external removal require explicit action. No login item or additional Bot badge patch is installed.
 
 **Changing the renderer makes strict application signature verification fail.** Python 3.9+ verifies a temporary factory copy first. Control records and read-only backups live under `~/Library/Application Support/orca/mission-board/rail-state/`. Use **More settings → Revoke and restore** before uninstalling. Revocation survives a failed restore. A recognized grouping preference or independent badge modification is preserved and may still affect signature checks.
 
@@ -70,7 +72,7 @@ Use `revoke` to stop access without changing the application or `revert` for an 
 
 With the optional integration active on a supported build, click the current model beside **Reply**. For an **Other** answer, focus the text box to reveal the control. This opens Orca’s own model picker. Search for a model or agent, then adjust reasoning and Fast mode where available. Closing the picker applies your selection to the original conversation. Your draft stays in place until you send it.
 
-The integration checks the native picker and session controls together. Orca 1.4.326 supports both. On 1.4.324 or when these checks fail, the sidebar keeps ordinary replies available and hides the model control.
+The board checks the native picker and session controls together. If the catalog interface has changed, the separate board model control stays hidden. Verified replies and the original native composer can still work independently.
 
 Changing agents stages a selection for the next message. You can cancel the selection before sending. Orca determines which agent actually runs. Changing the owner's Bot Home chat can also change the Bot's default for new chats, automations and groups. The board asks for a second confirmation there.
 
@@ -102,6 +104,6 @@ Run `node rail/test_navigation.cjs`, `python3 -B -m unittest discover -s rail -p
 
 To build the installable ZIP, run `python3 -IB rail/package-release.py ..` in a clean checkout. The archive uses committed files and omits tests, fixtures and repository metadata. Run the tests from a source checkout.
 
-On macOS, `BOARD_RUN_ISOLATED_INTEGRATION=1` opts into the matching release clone test. For the release lab, point `BOARD_QA_ROOT` at the React test tools, `BOARD_ELECTRON` at the matching standalone Electron executable and `BOARD_EXPECTED_ELECTRON` at the framework version. Run `python3 -B rail/test_loader.py`. The isolated runner alone accepts `BOARD_ALLOW_UNQUALIFIED_TEST=1` for initial evidence collection. All four base checks must pass before adding the pair to [qualified runtimes](rail/qualified-runtimes.json). Native read sync additionally requires a passing read replay for the runtime and a fresh check of the installed build. Do not distribute local builds of Orca's native components. See [release notes](CHANGELOG.md) for compatibility.
+On macOS, use an isolated signed test application for release checks. The optional clone test accepts `BOARD_TEST_APP` and `BOARD_RUN_ISOLATED_INTEGRATION=1`. Set `BOARD_EXPECT_PICKER=0` or `BOARD_EXPECT_CHAT=0` when deliberately testing those fallback cases. For the release lab, point `BOARD_QA_ROOT` at the React test tools, `BOARD_ELECTRON` at the matching standalone Electron executable and `BOARD_EXPECTED_ELECTRON` at the framework version. Run `python3 -B rail/test_loader.py`. Historical evidence is for review only. Native read sync still requires a fresh local replay. Do not distribute local builds of Orca’s native components. See [release notes](CHANGELOG.md).
 
 [MIT](LICENSE) for Mission Board. Bundled [markdown-it](https://github.com/markdown-it/markdown-it) and [DOMPurify](https://github.com/cure53/DOMPurify) retain their respective licenses.

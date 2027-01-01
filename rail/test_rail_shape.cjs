@@ -54,6 +54,9 @@ module.exports = function components(source,load) {
     pos = end
   }
   normalized += code.slice(pos)
+  // The feedback dialog was renamed from grouped to app. Normalize just
+  // that call for comparison. React below still runs the unmodified call.
+  normalized=normalized.replace('EXT36(null,`app`)','EXT36(null,`grouped`)')
   const digest = createHash('sha256').update(normalized).digest('hex')
   // 1.4.327 extracts the ZH subscription and QH snapshot into one hook.
   // The remaining bindings and component logic are identical.

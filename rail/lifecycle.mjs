@@ -3,7 +3,7 @@ import {createInterface} from 'node:readline'
 import {createHash} from 'node:crypto'
 import {performance} from 'node:perf_hooks'
 import {execFile} from 'node:child_process'
-import {constants,existsSync,readFileSync,realpathSync,statSync} from 'node:fs'
+import {constants,existsSync,lstatSync,readFileSync,realpathSync,statSync} from 'node:fs'
 import {access} from 'node:fs/promises'
 import {homedir} from 'node:os'
 import {basename,delimiter,dirname,isAbsolute,join} from 'node:path'
@@ -134,11 +134,25 @@ export function bridgeWindows(status,persist,now=Date.now) {
         now()-w.since<6000) return null
     return s.installEventId
   }
-  function update(id,gen) {
+  function drawer(id,generation) {
+    const s=status(true),w=windows.get(id)
+    return s.capabilities?.nativeChatProbe===1 && s.capabilities.nativeChatEmbed===true &&
+      usable(id,generation) ? w.chat : null
+  }
+  function update(id,gen,chat,fresh=false) {
     if(!id) return Promise.resolve({})
+    if(fresh) windows.delete(id)
     const w=mount(id)
     if(!gen) w.mounted=now()
-    if(gen && /^[a-f\d]{12}$/.test(gen)) Object.assign(w,{gen,pulse:now(),event:status().installEventId})
+    // A normal panel poll never renews a renderer lease. A missing capability
+    // in a real hello invalidates its previous value immediately.
+    if(gen) {
+      w.chat=null
+      if(typeof gen==='string' && /^[a-f\d]{12}$/.test(gen)) {
+        Object.assign(w,{gen,pulse:now(),event:status().installEventId})
+        if(typeof chat==='string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(chat)) w.chat=chat
+      } else delete w.gen
+    }
     for(const [key,old] of windows) if(now()-old.seen>=15000) windows.delete(key)
     const promise=queue.then(async()=>{
       const s=status(),event=s.installEventId
@@ -159,7 +173,7 @@ export function bridgeWindows(status,persist,now=Date.now) {
     queue=promise.catch(()=>{})
     return promise
   }
-  return {usable,canNavigate,update,reloadEvent,panels:()=>[...windows].filter(([,w])=>now()-w.mounted<15000).map(([id])=>id)}
+  return {usable,canNavigate,drawer,update,reloadEvent,panels:()=>[...windows].filter(([,w])=>now()-w.mounted<15000).map(([id])=>id)}
 }
 
 // Cache only the expensive renderer digest. Authorization and transaction
@@ -167,12 +181,12 @@ export function bridgeWindows(status,persist,now=Date.now) {
 export function targetDigestCache(stat=statSync,read=readFileSync,now=()=>performance.now()) {
   let last
   return path=>{
-    const {dev,ino,mtimeNs,size}=stat(path,{bigint:true})
+    const {dev,ino,mtimeNs,ctimeNs,size}=stat(path,{bigint:true})
     const at=now()
     if(last && last.path===path && last.dev===dev && last.ino===ino &&
-       last.mtimeNs===mtimeNs && last.size===size && at-last.at<5000) return last.digest
+       last.mtimeNs===mtimeNs && last.ctimeNs===ctimeNs && last.size===size && at-last.at<5000) return last.digest
     const digest=createHash('sha256').update(read(path)).digest('hex')
-    last={path,dev,ino,mtimeNs,size,at,digest}
+    last={path,dev,ino,mtimeNs,ctimeNs,size,at,digest}
     return digest
   }
 }
@@ -181,9 +195,10 @@ export function targetDigestCache(stat=statSync,read=readFileSync,now=()=>perfor
 // recovery. Only the locked Python coordinator decides whether a build is newer.
 function buildStamp() {
   try {
-    return ['Info.plist','Resources/app.asar'].map(file=>{
-      const {dev,ino,size,mtimeNs}=statSync(join('/Applications/Orca.app/Contents',file),{bigint:true})
-      return [dev,ino,size,mtimeNs].join(':')
+    return ['Info.plist','Resources/app.asar','MacOS/Orca','Frameworks/Electron Framework.framework/Resources/Info.plist',
+      'Frameworks/Electron Framework.framework/Electron Framework','_CodeSignature/CodeResources'].map(file=>{
+      const {ino,size,mtimeNs,ctimeNs}=statSync(join('/Applications/Orca.app/Contents',file),{bigint:true})
+      return [ino,size,mtimeNs,ctimeNs].join(':')
     }).join('/')
   } catch {
     // The bundle can briefly disappear while the updater moves it into place.
@@ -191,15 +206,30 @@ function buildStamp() {
   }
 }
 
+// Same canonical representation as Build.dependency_stamp. Stat only the
+// verified closure on native admission/renewal, never reparse on a snapshot.
+export function dependencyStamp(root,files) {
+  if(!Array.isArray(files) || !files.length || files.length>8192) return null
+  const hash=createHash('sha256')
+  for(const name of files) {
+    if(typeof name!=='string' || !/^[$\w./-]+\.js$/.test(name) || isAbsolute(name) || name.split('/').includes('..')) return null
+    const st=lstatSync(join(root,name),{bigint:true})
+    if(!st.isFile() || st.nlink!==1n) return null
+    hash.update([name,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':')+'\n')
+  }
+  return hash.digest('hex')
+}
+
 export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   const targetDigest=targetDigestCache()
   let current={active:false,state:'checking'},job,revision=0
   let disposed=false,checking=false,timer
-  let observed,retries=0
+  let observed,installedStamp,retries=0
   let startupTimer,startupAttempts=0
   const failures=new Map()
   function set(info) {
     current={...info,active:info.active??info.state==='present'}
+    installedStamp=current.active ? current.runtimeStamp || stamp() : null
     const watch=current.scope==='auto-heal-mac' && !current.pausedReason && !current.disabled &&
       current.state!=='pending-recovery'
     if(watch && !timer && !disposed) {
@@ -213,13 +243,17 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     }
     return current
   }
-  function status() {
+  function status(checkDependencies=false) {
     if(current.active && current.targetPath) {
       try {
         const consent=JSON.parse(readFileSync(current.consentPath))
         const stateDir=dirname(current.consentPath)
         const tx=JSON.parse(readFileSync(join(stateDir,'transaction.json')))
         const {activeInstall}=JSON.parse(readFileSync(join(stateDir,'ledger.json')))
+        if(current.dependencyStamp && (!installedStamp || stamp()!==installedStamp ||
+           activeInstall?.dependencyStamp!==current.dependencyStamp ||
+           checkDependencies && dependencyStamp(current.rendererRoot,activeInstall.dependencyFiles)!==current.dependencyStamp))
+          current={...current,active:false,qualified:false,reason:'dependency changed'}
         if(!activeInstall?.verified || activeInstall.closed || activeInstall.installEventId!==current.installEventId ||
            !['rolled-back','verified'].includes(tx.state) || current.disabledPaths?.some(p=>existsSync(p)) ||
            consent.lastRevokedGeneration!==current.lastRevokedGeneration ||
@@ -243,7 +277,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
       const result=await execute(mode,current.hash,{...input,version:current.version,appAsarHash:current.appAsarHash},task)
       if(id!==revision) return current
       if(result.error) {
-        const permanent=/analyzer_missing|unqualified|shape|budget|ambiguous|binding|explicit restore/.test(result.reason)
+        const permanent=result.permanent || /analyzer_missing|incompatible rail|shape|budget|ambiguous|binding|explicit restore/.test(result.reason)
         failures.set(key,permanent?Infinity:Date.now()+60000)
       } else failures.delete(key)
       if(mode==='install-default' && result.active && !result.error) result.installedAtStartup=true

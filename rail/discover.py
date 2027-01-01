@@ -272,7 +272,7 @@ def verify_entry(entry,data,allow_grouping=False):
 def identity(path):
     st = path.lstat()
     require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, '资源不是独立的常规文件')
-    return (st.st_dev,st.st_ino,st.st_mtime_ns,st.st_size,st.st_mode)
+    return (st.st_dev,st.st_ino,st.st_mtime_ns,st.st_size,st.st_mode,st.st_ctime_ns)
 
 
 LEGACY_RAIL |= {
@@ -393,7 +393,7 @@ class Build:
         try:
             self.base,self.paths=unpack(self.raw)
             self.factory=verify_entry(self.meta(self.target),self.base,True)
-            if self.version=='1.4.324':
+            if WORKTREE_FILE_324 in self.meta(self.target.parent)['files']:
                 path=self.target.with_name(WORKTREE_FILE_324)
                 companion(self.read(path), self.meta(path),path.name)
         except (Incompatible,ValueError,TypeError,KeyError,OSError) as exc:
@@ -462,6 +462,33 @@ class Build:
         raw=self.checked(path)
         require(b'"data-plugin-status-bar-group":' in raw and b'onStatusBarChanged' in raw,'StatusBar shape')
         return path
+
+    def runtime_stamp(self):
+        # Match buildStamp() in the worker. A release string alone never
+        # authenticates an executable, and the same label can be repackaged.
+        values=[]
+        for name in ('Info.plist','Resources/app.asar','MacOS/Orca',
+                     'Frameworks/Electron Framework.framework/Resources/Info.plist',
+                     'Frameworks/Electron Framework.framework/Electron Framework','_CodeSignature/CodeResources'):
+            path=(self.contents/name).resolve()
+            require(path.is_relative_to(self.app),'unsafe host resource')
+            self.context.setdefault(path,identity(path))
+            st=path.lstat()
+            values.append(f'{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}')
+        return '/'.join(values)
+
+    def dependency_stamp(self,files):
+        require(isinstance(files,list) and files and len(files)<=8192,'dependency list')
+        proof=[]
+        for name in files:
+            require(isinstance(name,str) and re.fullmatch(r'[\w$./-]+\.js',name) and
+                    not name.startswith('/') and '..' not in name.split('/'),'dependency path')
+            path=self.root/name
+            require(path.resolve()==path and path!=self.target,'dependency path')
+            st=path.lstat()
+            self.context.setdefault(path,identity(path))
+            proof.append(f'{name}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\n')
+        return sha(''.join(proof).encode())
 
     def build(self):
         return dict(orcaVersion=self.version,appAsarHash=self.asar)

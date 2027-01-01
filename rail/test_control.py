@@ -232,13 +232,22 @@ class CombinedGrant(Fixture):
             upgrade()
 
     def test_drawer_upgrade_never_trades_away_capabilities_or_changes_scope(self):
-        self.b=fixture(self.app,'1.4.328')
+        self.b=fixture(self.app,'1.4.329')
         self.data,self.gen=generate(self.b,self.analyze(self.b))
         caps=dict(navigationBridge=True,ownerWindow=True,nativePicker=True,readSync=True)
+        for file in ['MacOS/Orca','Frameworks/Electron Framework.framework/Electron Framework',
+                     '_CodeSignature/CodeResources']:
+            path=self.b.contents/file
+            path.parent.mkdir(exist_ok=True,parents=True)
+            path.write_bytes(b'fixture')
         def checked(features):
-            return lambda b,_:(self.data,dict(bridgeGen=self.gen,capabilities=features))
+            def check(b,_):
+                files=[b.status().relative_to(b.root).as_posix()]
+                return self.data,dict(bridgeGen=self.gen,capabilities=features,
+                    dependencyStamp=b.dependency_stamp(files),dependencyFiles=files,runtimeStamp=b.runtime_stamp())
+            return check
         old=action(self.ctrl,'enable-auto',self.b.hash,dict(self.options,version=self.b.version,appAsarHash=self.b.asar),
-                   check=checked(caps))
+                   check=checked(dict(caps,nativeChatEmbed=False)))
         prior=self.ctrl.consent()
         opts=dict(confirm=True,generation=old['generation'],upgrade=True)
         def upgrade(**changes):
@@ -246,15 +255,35 @@ class CombinedGrant(Fixture):
         with self.assertRaises(Incompatible):
             upgrade(nativeChatEmbed=True)
         with patch('restore.drawer_build',return_value=True):
-            for change in ({},{'nativeChatEmbed':'yes'},*[dict(nativeChatEmbed=True,**{k:False}) for k in caps]):
+            for change in ({},{'nativeChatEmbed':'yes','nativeChatProbe':1},
+                           *[dict(nativeChatEmbed=True,nativeChatProbe=n) for n in (True,1.0,'1',2)],
+                           *[dict(nativeChatProbe=1,nativeChatEmbed=True,**{k:False}) for k in caps]):
                 with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
                     upgrade(**change)
                 self.assertEqual(prior,self.ctrl.consent())
-            result=upgrade(nativeChatEmbed=False)
-            self.assertFalse(result['capabilities']['nativeChatEmbed'])
+            with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
+                upgrade(nativeChatEmbed=False)
+            before=[p.read_bytes() for p in (self.ctrl.root/'ledger.json',self.b.target)]
+            negative=upgrade(nativeChatEmbed=False,nativeChatProbe=1,nativeChatReason='component_mismatch')
+            self.assertTrue(negative['active'] and negative['backoff'] and negative['permanent'])
+            self.assertEqual(before,[p.read_bytes() for p in (self.ctrl.root/'ledger.json',self.b.target)])
             self.assertEqual(prior,self.ctrl.consent())
             with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
-                upgrade(nativeChatEmbed=True)
+                upgrade(nativeChatEmbed=True,nativeChatProbe=1)
+            action(self.ctrl,'retry')
+            result=upgrade(nativeChatEmbed=True,nativeChatProbe=1)
+            self.assertTrue(result['capabilities']['nativeChatEmbed'])
+            self.assertEqual(prior,self.ctrl.consent())
+            with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
+                upgrade(nativeChatEmbed=True,nativeChatProbe=1)
+            # Even if the version and active renderer match, a replaced
+            # dependency invalidates the old receipt without blocking restore.
+            self.b.status().write_bytes(b'changed')
+            revoked=audit(self.ctrl)
+            self.assertFalse(revoked['active'])
+            self.assertFalse(revoked['qualified'])
+            self.assertEqual(revoked['reason'],'dependency changed')
+            self.assertEqual(action(self.ctrl,'revoke-revert',old['hash'])['state'],'factory')
 
     def test_upgrade_local_reads_once(self):
         def legacy(build,progress):

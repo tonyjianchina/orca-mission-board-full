@@ -1208,12 +1208,13 @@ if (editor) api.document.get().catch(e=>message(e.message))
 const displayReload=reloadControls(request,()=>sending || modelControls.busy() || drafts.size>0 ||
   detail?.picks?.some((picks,index)=>picks.size && !detail.receipts?.[index]))
 let lastReady=false
-let probing=false
+let probing=false,freshDocument=true
 async function probeBridge() {
   if(probing) return
   probing=true
   try {
-    const result=await request('probeBridge')
+    const result=await request('probeBridge',{fresh:freshDocument})
+    freshDocument=false
     displayReload(result?.reloadEvent)
     if (result?.ready) chat.resume()
     if(result?.ready!==lastReady) {

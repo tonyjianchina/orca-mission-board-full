@@ -104,9 +104,16 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
   const checked={...legacy,version:'1.4.328',nativeChatQualified:true,scope:'auto-heal-mac',capabilities:caps}
   const count=calls.length
   for(const patch of [{nativeChatQualified:false},{nativeChatQualified:undefined},{nativeChatQualified:'yes'},{disabled:true},{qualified:false},
-    {capabilities:{...caps,nativeChatEmbed:false}},{capabilities:{...caps,nativeChatEmbed:true}}]){
+    {backoff:true},{capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:false}},
+    {capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true}}]){
     display({...checked,...patch})
     assert($('railOnce').hidden)
+  }
+  for(const version of ['1.4.329','1.5.0','2.0.1']) for(const nativeChatEmbed of [false,true]) {
+    display({...checked,version,capabilities:{...caps,nativeChatEmbed}})
+    assert(!$('railOnce').hidden)
+    assert.match($('railOnce').textContent,/check native chat/)
+    assert.equal(calls.length,count)
   }
   display(checked)
   assert(!$('railOnce').hidden)

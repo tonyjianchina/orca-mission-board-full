@@ -327,3 +327,52 @@ test('continuous resize coalesces geometry, sends the trailing rectangle and lea
   assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
   assert(chat.native() && chat.readable())
 })
+
+test('lost heartbeat removes the editor, preserves fallback history and resists stale readiness',async t=>{
+  const {$,open,chat,calls,notify,resize}=await fixture(t)
+  const real=globalThis.setTimeout
+  let expire
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    if(ms===7000) expire=fn
+    return real(fn,ms,...args)
+  })
+  open({ticket:'lost'})
+  await delay(125)
+  const first=calls.at(-1).input
+  notify('ready')
+  assert(chat.native() && chat.readable())
+  expire()
+  assert(!chat.native() && !chat.readable())
+  assert.equal(calls.at(-1).input.box,null)
+  assert.equal($('thread').querySelectorAll('article').length,6)
+  assert(!$('thread').hidden && !$('compose').hidden)
+  const count=calls.length
+  notify('ready',first)
+  notify('renew',first)
+  chat.resume()
+  resize(486)
+  await delay(150)
+  assert.equal(calls.length,count)
+  assert(!chat.native())
+  open({ticket:'fresh'})
+  await delay(125)
+  notify('ready')
+  assert(chat.native() && chat.readable())
+})
+
+test('persistent suspension is bounded and never confirms a read',async t=>{
+  const {chat,open,calls,notify,$}=await fixture(t)
+  const real=globalThis.setTimeout
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>real(fn,ms===920||ms===320?5:ms,...args))
+  open({ticket:'covered'})
+  for(let i=1;i<=4;i++) {
+    await delay(140)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,i)
+    notify('suspended')
+    assert(!chat.readable())
+  }
+  chat.resume()
+  await delay(155)
+  assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,4)
+  assert(!$('compose').hidden && !$('thread').hidden && !chat.native())
+})

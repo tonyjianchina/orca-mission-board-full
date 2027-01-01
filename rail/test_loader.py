@@ -18,7 +18,7 @@ def exercise():
     qa=Path(os.environ['BOARD_QA_ROOT']).resolve()
     binary=Path(os.environ.get('BOARD_ELECTRON',qa/'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron')).resolve()
     require(source.electron==version and binary.is_file(),'runtime mismatch')
-    require(qualified(source) or os.environ.get('BOARD_ALLOW_UNQUALIFIED_TEST')=='1','test opt-in required')
+    require(qualified(source),'missing required rail components')
     result=dict(electronVersion=version,generatorVersion=GENERATOR,orcaVersion=source.version,
                 appAsarHash=source.asar,userBaseHash=sha(source.base),**{k:'NOT_TESTED' for k in RESULTS})
 

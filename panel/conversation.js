@@ -266,6 +266,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
       item.ready=true
       item.pending=false
       item.suspended=false
+      item.suspensions=0
       drawer.removeAttribute('data-connecting')
       draw()
       changed()
@@ -273,6 +274,8 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
       // Showing the fallback composer itself triggers ResizeObserver. A
       // modal may stay open indefinitely. Do not let resizes, heartbeats
       // or an already queued measure bypass the retry delay.
+      item.suspensions=(item.suspensions||0)+1
+      if (item.suspensions>3) return fail('unavailable')
       const owner=item,wait=item.suspended?920:320
       item.suspended=true
       clearTimeout(layout)

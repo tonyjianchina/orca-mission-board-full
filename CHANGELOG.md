@@ -1,3 +1,13 @@
+# v1.7.17
+
+- 原生会话改为按实际组件、依赖和窗口握手自动检测。请在宽屏看板所在窗口打开原会话。检测未通过时显示最近消息，无法确认目标时暂停回复。
+- 从 v1.7.16 升级后，已安装的旧入口需要在「左侧入口与精准跳转 → 更多设置」中选择「更新并检测原生会话」（如有），保存草稿后重新加载窗口。此前显示不支持的旧入口也可重新检测。模型选择器和已读同步单独检测。
+- 没有增加插件权限。启用或更新集成会备份并修改 Orca 渲染器，严格签名校验会失败。卸载前请选择「撤销并还原」。原有自动恢复选择保持不变。
+
+- Native chat now checks actual components, dependencies and a live window handshake. Keep the original tab open in the same window as the wide board. Failed checks show recent messages. Replies pause if the destination is unclear.
+- After upgrading from v1.7.16, choose **Activity bar & navigation → More settings → Update and check native chat** when offered, including for an older integration that reported no support. Save drafts and reload the window. The model picker and native read sync are checked independently.
+- No new plugin permissions. Enabling or updating the integration backs up and modifies the Orca renderer, which invalidates strict signature verification. Choose **Revoke and restore** before uninstalling. Your automatic recovery preference is preserved.
+
 # v1.7.16
 
 - 在右栏向上滚动，回看同一会话的多轮问答。已核准的 Orca 1.4.328 宽屏看板可直接使用当前窗口原有的聊天和输入框，保留原标签页及草稿。

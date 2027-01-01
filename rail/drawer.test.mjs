@@ -186,3 +186,27 @@ test('a native read uses only the visible local observation, exact epoch, pane, 
   assert.equal(notices.length,1)
   assert.deepEqual(notices[0],{keys:[k],reads:[snapshot]})
 })
+
+test('only the hosting renderer can announce complete live native APIs, without reading a draft',()=>{
+  const callable=()=>{}
+  const ctx={__mbStore:{getState:callable,subscribe:callable},__mbDraft:()=>assert.fail('no draft during handshake'),
+    __mbDOM:{createPortal:callable},__mbFeed:callable,__mbPane:callable,__mbTabHost:callable,
+    document:{addEventListener:callable,elementFromPoint:callable},window:{crypto:{randomUUID:()=>String(++count)},
+      api:{ownership:{windowKey:'main',get:callable,onChanged:callable,listOtherWindowTabs:callable}}}}
+  let count=0
+  const react={Activity:Symbol(),Component:class{},useContext:callable,useLayoutEffect:callable}
+  const plugins={readCustomEditorEntry:callable,panelAction:callable}
+  const required=Object.keys(ctx)
+  const hello=runInNewContext(source+'\n;drawerHello',ctx)
+  const current=hello(react,plugins)
+  assert(current && current===hello(react,plugins))
+  for(const object of [react,plugins,ctx.__mbStore,ctx.__mbDOM,ctx.window.api.ownership,ctx.document,ctx]) {
+    for(const key of object===ctx?required:Object.keys(object)) {
+      const value=object[key],prior=hello(react,plugins)
+      object[key]=null
+      assert.equal(hello(react,plugins),null,key)
+      object[key]=value
+      assert.notEqual(hello(react,plugins),prior,key)
+    }
+  }
+})
