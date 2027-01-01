@@ -1,6 +1,6 @@
 import {progress,workerList} from './workers.js'
 import {t,english,locale,translateShell} from './locale.js'
-import {taskDataReady} from './health.js'
+import {taskDataReady,taskDataIssue} from './health.js'
 import {railControls} from './rail.js'
 import {reloadControls} from './reload.js'
 import {modelSwitcher} from './model-switcher.js'
@@ -13,7 +13,7 @@ import {handleLinks,linkedText,webAddress} from './rich-text.js'
 import {clearImages,displayImages,previewImages} from './images.js'
 import {copy} from './document-tools.mjs'
 import {detailDocuments,linkTaskFiles} from './documents.js'
-import {conversationPanel} from './conversation.js'
+import {conversationPanel,verificationMessage} from './conversation.js'
 
 translateShell()
 const views = {status:{...initial,mode:'status'},group:{...initial}}
@@ -47,7 +47,7 @@ const pendingReads = new Map()
 let snapshot
 const nav = navigation({changeScope,showGroups})
 const drawerSize = setupSidebars(request,message)
-let readTimer,readOrigin,agentProbe
+let readTimer,readOrigin,verificationTimer
 const chat = conversationPanel(api,request,syncDetail,phase=>{
   if (phase==='close') return closeDetail()
   if (phase==='previous' || phase==='next') {
@@ -56,15 +56,53 @@ const chat = conversationPanel(api,request,syncDetail,phase=>{
   }
   if (phase==='search') return nav.search()
   if (phase==='previousGroup' || phase==='nextGroup') nav.step(phase==='previousGroup'?-1:1)
-},()=>{
-  // The renderer can see an agent change before the next board snapshot.
-  // Ask for fresh CLI data once. Only a verified detail can re-enable input.
-  const origin=selected
-  clearTimeout(agentProbe)
-  agentProbe=setTimeout(()=>{
-    if (selected===origin && chat.rechecking()) void fetchBoard(true,false)
+},retryVerification)
+
+// One fresh snapshot and one read-only detail request per opening. A
+// replaced selection (even the same card reopened) owns a different grant.
+function retryVerification() {
+  const origin=selected,original=detail
+  if (!origin?.conversationKey || origin.checked || sending || modelControls.busy()) return false
+  if (!origin.canReply && original?.verification!=='ambiguous') return false
+  origin.checked=true
+  const current=()=>selected===origin && detail===original
+  function failed(code) {
+    if (!current()) return
+    if (original) chat.showIssue(code)
+    else $('context').textContent=verificationMessage(code)
+  }
+  verificationTimer=setTimeout(async()=>{
+    if (!current()) return
+    await fetchBoard(true,false,true)
+    if (!current()) return
+    const issue=lastError?'refresh':taskDataIssue(board,origin.host)
+    if (issue) return failed(issue)
+    const row=board.rows.find(r=>r.id===origin.id && r.host===origin.host)
+    if (!row || !draftSession(row) || draftSession(row)!==draftSession(origin)) return failed('location')
+    if (!origin.canReply) return failed('ambiguous')
+    if (draftKey(row)!==draftKey(origin) || row.lane!==origin.lane || !row.canReply)
+      return failed('question')
+    try {
+      const data=await loadDetail(row)
+      if (!current()) return
+      const latest=board.rows.find(r=>r.id===row.id)
+      if (!latest || draftKey(latest)!==draftKey(row) || latest.lane!==row.lane ||
+          latest.conversationAgent!==row.conversationAgent || !latest.canReply ||
+          original && data.version!==original.version) return failed('question')
+      if (lastError || !taskDataReady(board,row.host)) return failed(lastError?'refresh':taskDataIssue(board,row.host))
+      if (data.readOnly || !data.access) return failed(data.verification || (data.history?.error==='identity'?'identity':'grant'))
+      await openDetail(row,null,{...data,retriedDrawer:true},true)
+    } catch (error) {
+      failed(detailIssue(error))
+    }
   },300)
-})
+  return true
+}
+
+function detailIssue(error) {
+  if (error.message===t('会话标识已变化，请刷新')) return 'location'
+  return [t('任务已变化，请刷新'),t('任务已变化，请重新打开'),t('任务已变化，请重新打开详情')].includes(error.message)?'question':'lookup'
+}
 api.plugin.on('drawer-width',drawerSize.sync)
 let sending = false
 let lastError = ''
@@ -428,9 +466,12 @@ function render(reset=false) {
   syncDetail()
 }
 
-async function fetchBoard(refresh=false,reset=refresh) {
+async function fetchBoard(refresh=false,reset=refresh,wait=false) {
   if (loading) {
-    pendingLoad = {refresh:refresh || pendingLoad?.refresh,reset:reset || pendingLoad?.reset}
+    pendingLoad ??= {}
+    pendingLoad.refresh ||= refresh
+    pendingLoad.reset ||= reset
+    if (wait) return (pendingLoad.done ??= Promise.withResolvers()).promise
     return
   }
   loading = true
@@ -457,7 +498,8 @@ async function fetchBoard(refresh=false,reset=refresh) {
     if (pendingLoad) {
       const next = pendingLoad
       pendingLoad = null
-      void fetchBoard(next.refresh,next.reset)
+      const queued=fetchBoard(next.refresh,next.reset)
+      if (next.done) void queued.then(next.done.resolve,next.done.reject)
     }
   }
 }
@@ -536,13 +578,13 @@ function syncDetail() {
   const sameChat = row && draftSession(row)===draftSession(selected) &&
     row.canReply && row.conversationAgent===selected.conversationAgent
   const unavailable = !!lastError || !taskDataReady(board,selected.host)
-  if (row && row.conversationKey && row.conversationKey===selected.conversationKey &&
+  if (!chat.failed() && row && row.conversationKey && row.conversationKey===selected.conversationKey &&
       row.canReply && (!sameChat || !selected.canReply) && !unavailable &&
       !sending && !$('reply').value && !modelControls.busy()) {
     void openDetail(row)
     return
   }
-  if (stale && sameRound && row.lane!=='done' && (waiting || accepted) && !sending && !$('reply').value &&
+  if (!chat.failed() && stale && sameRound && row.lane!=='done' && (waiting || accepted) && !sending && !$('reply').value &&
       !(sameChat && detail.ticket)) {
     void openDetail(row)
     return
@@ -601,7 +643,7 @@ function syncDetail() {
   if (!blocked && $('feedback').classList.contains('sync')) feedback('')
   const pending = sending || !!detail.receipts.manual
   // Only an explicit review can transfer text to a newer version of this chat.
-  const canKeepDraft = stale && sameRound && draftSession(row) && row.canReply && !waiting && !accepted &&
+  const canKeepDraft = stale && !chat.failed() && sameRound && draftSession(row) && row.canReply && !waiting && !accepted &&
     (draftKey(row)===draftKey(selected) || !drafts.has(draftKey(row)))
   const workers=row?.workers || []
   const ready=!board.rail || !!(board.rail.active && board.rail.capabilities?.navigationBridge)
@@ -858,7 +900,7 @@ function closeDetail(restoreFocus=true) {
   if (!selected) return
   chat.close()
   cancelRead()
-  clearTimeout(agentProbe)
+  clearTimeout(verificationTimer)
   clearCard()
   const card = $('board').querySelector('.card[aria-current=true]')
   card?.removeAttribute('aria-current')
@@ -991,17 +1033,17 @@ async function reviewDetail(row,review) {
   }
 }
 
-async function openDetail(r,trigger,loaded) {
+async function openDetail(r,trigger,loaded,checked=false) {
   chat.close()
   cancelRead()
-  clearTimeout(agentProbe)
+  clearTimeout(verificationTimer)
   // Only a card click starts a batch. Stepping and reloading keep the anchor.
   if (trigger) {
     reading = r.lane==='done' && (!r.read || state.lane==='unread')
       ? readingQueue.map(row=>({id:row.id,roundId:row.roundId,session:draftSession(row)})) : []
   }
   // The same card may be opened twice while its first request is still in flight.
-  const selection = {...r}
+  const selection = {...r,checked}
   modelControls.reset()
   selected = selection
   $('jumpFeedback').textContent=''
@@ -1040,7 +1082,9 @@ async function openDetail(r,trigger,loaded) {
     if (!fresh || draftSession(fresh)!==draftSession(r)) throw new Error(t('会话标识已变化，请刷新'))
     displayDetail(r,data,native)
   } catch(error) {
-    if (selected===selection) $('context').textContent=error.message
+    if (selected!==selection) return
+    if (!detail && error.message!==t('任务详情过长，请打开原会话查看') && retryVerification()) $('context').textContent=t('正在重新核对会话，已暂停回复')
+    else $('context').textContent=error.message
   }
 }
 

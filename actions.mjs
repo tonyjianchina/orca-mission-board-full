@@ -149,16 +149,16 @@ function answerFor(task,input) {
 export async function checkDestination(task,handle,run=cli,{view=false}={}) {
   const current = await run(task.host,['agent','show',handle])
   if (current.kind!=='chat' || current.orcaSessionId!==task.session || !Array.isArray(current.places))
-    throw new Error('会话标识已变化，请刷新')
+    throw Object.assign(Error('会话标识已变化，请刷新'),{verification:'location'})
   if (task.conversation?.ambiguous || current.places?.length>1)
-    throw Error('会话不唯一，送达待核对，请查看原会话')
+    throw Object.assign(Error('会话不唯一，送达待核对，请查看原会话'),{verification:'ambiguous'})
   if (task.conversation && current.places.length===1 && !sameChatPlace(task,current.places[0]))
-    throw Error('会话标识已变化，请刷新')
+    throw Object.assign(Error('会话标识已变化，请刷新'),{verification:'location'})
   if (task.number && !current.places?.length) {
-    if (task.conversation?.paneKey) throw Error('会话标识已变化，请刷新')
+    if (task.conversation?.paneKey) throw Object.assign(Error('会话标识已变化，请刷新'),{verification:'location'})
     const {chats,truncated} = await run(task.host,['bot','chats','--bot',task.jump.bot])
     if (truncated || chats.filter(c=>c.id===task.session && !c.closed).length!==1)
-      throw new Error('请先打开原会话')
+      throw Object.assign(Error('请先打开原会话'),{verification:'missing'})
   // Native chat can be receiving tokens between the board snapshot and
   // agent show. This exception belongs only to viewing that same live pane.
   // Board replies and model writes still require the exact snapshot.
@@ -175,7 +175,7 @@ export async function checkDestination(task,handle,run=cli,{view=false}={}) {
     : ['canceled','done'].includes(item.status) || (item.lastActivityAt || item.updatedAt)!==task.at
   if (item.uid!==task.uid || item.number!==task.number || item.chat?.id!==task.session ||
       item.owner?.botId!==task.jump.bot || changed || !task.followUp && questionDetails(item).revision!==task.question?.revision) {
-    throw new Error('事项或问题已变化，请重新打开详情')
+    throw Object.assign(Error('事项或问题已变化，请重新打开详情'),{verification:'question'})
   }
   return place
 }

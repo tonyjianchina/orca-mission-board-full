@@ -2,17 +2,19 @@ import {randomUUID} from 'node:crypto'
 import {agentHistory,cli} from './sources.mjs'
 import {checkDestination,sameChatPlace,sessionTarget} from './actions.mjs'
 import {conversationKey} from './model.mjs'
-import {taskDataReady} from './panel/health.js'
+import {taskDataReady,taskDataIssue} from './panel/health.js'
 import {taskDescription} from './task-files.mjs'
 
-const refused=()=>({history:{error:'identity',messages:[]},readOnly:true})
+const refused=(verification='location')=>({verification,history:{error:'identity',messages:[]},readOnly:true})
 
 // A session name is never an address. Compare the host-scoped list row
 // with agent show and, for Bot items, the actual item and owner.
 export async function conversation(row,ready,run=cli) {
   const session=row.archived ? row.jump?.session : row.session
   if (!session || row.archived && row.id!==row.host+'/agent/'+session) return {}
-  if (!ready || row.conversation?.ambiguous || !row.host ||
+  if (!ready) return refused('host')
+  if (row.conversation?.ambiguous) return refused('ambiguous')
+  if (!row.host ||
       row.jump?.session && row.jump.session!==session) return refused()
   let target,verified=false,place
   const handle='orca_session_id:'+session
@@ -25,20 +27,21 @@ export async function conversation(row,ready,run=cli) {
       // A verified item can still answer via its own Bot chat. Never invent
       // a native tab when agent show has no place.
       verified=row.canReply && (!!target || !!row.number && !place)
-    } catch {
-      return refused()
+    } catch (error) {
+      return refused(error?.verification || (error?.code==='stale_chat'?'location':'lookup'))
     }
   }
   const {history,turn}=await agentHistory(row.host,session,run,row.archived)
-  if (history.error==='identity') return refused()
+  if (history.error==='identity') return refused('identity')
   // The CLI reports the durable ID even across /clear. Do not publish
   // messages or a ticket if the live destination changed during the read.
   if (place) {
     try {
       const now=await run(row.host,['agent','show',handle])
+      if (now.places?.length>1) return refused('ambiguous')
       if (now.kind!=='chat' || now.orcaSessionId!==session || !Array.isArray(now.places) ||
           now.places.length!==1 || !sameChatPlace(row,now.places[0])) return refused()
-    } catch { return refused() }
+    } catch { return refused('lookup') }
   }
   return {history,turn,target,readOnly:!verified}
 }
@@ -154,7 +157,8 @@ export function drawerBridge(orca,rail,getBoard,run=cli,confirmed=()=>false) {
       grants.set(panel.id,grant)
     }
     retain(panel.id)
-    const data=await conversation(row,taskDataReady(getBoard(),row.host),run)
+    const issue=taskDataIssue(getBoard(),row.host)
+    const data=await conversation(row,!issue,run)
     const description=await taskDescription(row,run,data.turn || {})
     const status=await rail.status()
     const latest=getBoard()?.rows.find(r=>r.id===row.id)
@@ -182,6 +186,8 @@ export function drawerBridge(orca,rail,getBoard,run=cli,confirmed=()=>false) {
       remove(panel.id)
     }
     return {...description,conversationKey:key,history:data.history??null,
+      verification:issue || data.verification || (row.canReply && !grant.access
+        ? taskDataIssue(getBoard(),row.host) || (data.readOnly?'location':'grant') : null),
       readOnly:!!data.readOnly || !!row.canReply && !grant.access,
       ticket:grant.ticket??null,access:grant.access??null}
   }

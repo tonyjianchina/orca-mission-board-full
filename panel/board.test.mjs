@@ -534,8 +534,9 @@ async function completionPanel(t,name,native=false) {
   window.orca={...native&&{document:{get:async()=>{}}},plugin:{
     on:(name,fn)=>events.set(name,fn),
     async request(name,input) {
+      hooks.call?.(name,input)
       if (name==='probeBridge') return hooks.probe?.(input)
-      if (name==='drawerPrepare') return true
+      if (name==='drawerPrepare') return hooks.prepare?.() ?? true
       if (name==='drawerSignal') { hooks.signals.push(input);return true }
       if (name==='snapshot') {
         const snapshot=summary({rows,hosts,at:Date.now(),problems:[]},seen)
@@ -545,7 +546,7 @@ async function completionPanel(t,name,native=false) {
       if (name==='detail') {
         const row=rows.find(r=>r.id===input.id)
         return {at:row.at,lane:row.lane,roundId:row.roundId,revision:row.question?.revision??null,
-          conversationKey:input.conversationKey,choices:[],receipts:{},...hooks.detail?.(row)}
+          conversationKey:input.conversationKey,choices:[],receipts:{},...await hooks.detail?.(row)}
       }
       if (name==='mark') {
         marks.push(input.rows.map(r=>r.id))
@@ -923,5 +924,114 @@ test('待处理会话在握手迟到后重新取票一次，保留草稿，不�
   assert($('thread').hidden && $('compose').hidden)
   await window.probe()
   assert.equal(reads,2)
+  $('close').click()
+})
+
+const refusedChat={history:{error:'identity',messages:[]},readOnly:true,verification:'ambiguous'}
+
+test('校验失败只强刷一次，同版授权恢复后不代发，持续失败保留原因',async t=>{
+  const {hooks,click,$,update}=await historyPanel(t,'verify-retry')
+  let reads=0,refreshes=0,sends=0
+  hooks.call=(name,input)=>{
+    if (name==='snapshot' && input.refresh) refreshes++
+    if (name==='reply') sends++
+  }
+  hooks.detail=()=>++reads===2 ? {history:{messages:[]},access:'fresh'} : refusedChat
+  await click('A')
+  assert($('reply').readOnly)
+  assert.match($('chatState').textContent,/重新核对/)
+  await delay(450)
+  assert(!$('reply').readOnly)
+  assert.equal(refreshes,1)
+  await click('B')
+  await delay(750)
+  await update()
+  assert($('reply').readOnly && $('send').disabled)
+  assert.match($('chatState').textContent,/多个会话位置/)
+  assert.deepEqual([reads,refreshes,sends],[4,2,0])
+  $('close').click()
+})
+
+test('重试期间切卡或关闭，迟到的详情不能恢复旧输入或发送',async t=>{
+  const {hooks,click,$}=await historyPanel(t,'verify-cancel')
+  let sends=0
+  hooks.call=name=>{if(name==='reply') sends++}
+  for (const close of [false,true]) {
+    const gate=Promise.withResolvers(),started=Promise.withResolvers()
+    let reads=0
+    hooks.detail=row=>{
+      if (row.title==='B') return {history:{messages:[]},access:'B'}
+      if (++reads===1) return refusedChat
+      started.resolve()
+      return gate.promise
+    }
+    await click('A')
+    await started.promise
+    if (close) $('close').click()
+    else await click('B')
+    gate.resolve({history:{messages:[]},access:'A'})
+    await delay(20)
+    if (close) assert($('drawer').hidden)
+    else assert.equal($('title').textContent,'B')
+  }
+  assert.equal(sends,0)
+})
+
+test('刷新换题后保持锁定，旧草稿不传给新问题',async t=>{
+  const {hooks,rows,click,$,window}=await historyPanel(t,'verify-question')
+  let reads=0,sends=0
+  hooks.call=name=>{if(name==='reply') sends++}
+  hooks.detail=()=>++reads===2 ? refusedChat : {history:{messages:[]},access:'ok'}
+  await click('A')
+  $('reply').value='旧回复'
+  $('reply').dispatchEvent(new window.Event('input'))
+  await click('A')
+  assert.equal($('reply').value,'旧回复')
+  rows[1].question={revision:'different'}
+  await delay(450)
+  assert.equal(reads,2)
+  assert($('reply').readOnly && $('send').disabled)
+  assert.match($('chatState').textContent,/问题已变化/)
+  await click('A')
+  assert.equal($('reply').value,'')
+  assert.equal(sends,0)
+  $('close').click()
+})
+
+test('原生授权持续拒绝只换一次票，不循环，不重发',async t=>{
+  const {hooks,click,$,update}=await historyPanel(t,'verify-grant',true)
+  let reads=0,prepares=0,sends=0
+  hooks.signals=[]
+  hooks.call=name=>{if(name==='reply') sends++}
+  hooks.prepare=()=>{prepares++;return false}
+  hooks.detail=()=>({history:{messages:[]},ticket:'ticket'+ ++reads,access:'access'+reads})
+  $('conversation').getBoundingClientRect=()=>({left:440,top:105,width:480,height:480,right:920,bottom:585})
+  await click('A')
+  await delay(950)
+  await update()
+  assert.deepEqual([reads,prepares,sends],[2,2,0])
+  assert.match($('chatState').textContent,/未获得回复授权/)
+  assert($('send').disabled && $('reply').readOnly)
+  $('close').click()
+})
+
+test('等待后台快照结束再强刷，强刷失败不读取旧快照授权',async t=>{
+  const {hooks,click,$,update}=await historyPanel(t,'verify-busy')
+  let reads=0,forced=0
+  const gate=Promise.withResolvers()
+  hooks.detail=()=>{reads++;return refusedChat}
+  hooks.call=(name,input)=>{if (name==='snapshot' && input.refresh) forced++}
+  await click('A')
+  hooks.snapshot=()=>gate.promise
+  const pending=update()
+  await delay(400)
+  assert.deepEqual([reads,forced],[1,0])
+  hooks.snapshot=()=>{throw Error('internal details')}
+  gate.resolve()
+  await pending
+  await delay(60)
+  assert.deepEqual([reads,forced],[1,1])
+  assert.match($('chatState').textContent,/看板刷新失败/)
+  assert($('send').disabled && $('reply').readOnly)
   $('close').click()
 })

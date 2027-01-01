@@ -2,6 +2,22 @@ import {$,el} from './dom.js'
 import {renderMarkdown} from './markdown.js'
 import {t} from './locale.js'
 
+const issues={
+  host:'主机数据不完整，请检查连接后刷新',
+  expired:'看板数据已过期，请刷新看板',
+  ambiguous:'匹配到多个会话位置，请在原会话回复',
+  location:'会话位置无法核实，请打开原会话',
+  question:'事项或问题已变化，请重新打开详情',
+  missing:'未找到唯一可用会话，请打开原会话',
+  identity:'会话标识无法核实，请打开原会话',
+  lookup:'会话读取失败，请刷新后重试',
+  grant:'未获得回复授权，请重新打开详情',
+  invalid:'会话校验未通过，请重新打开详情',
+  recheck:'会话已变更，请重新打开详情',
+  refresh:'看板刷新失败，请检查连接后重试',
+}
+export const verificationMessage=code=>t(issues[code] || issues.invalid)
+
 // The guest owns the available space and fallback history. Only the host
 // can resolve a ticket and create a NativeChatView. Never place session IDs,
 // paths, RPC names or snippets of transcript in the geometry message.
@@ -16,9 +32,8 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
   }
   function fallback() {
     const {history,reason}=item
-    if (reason==='invalid' || reason==='ambiguous' || history?.error==='identity')
-      return label('无法核准唯一会话，已暂停回复',true)
-    if (reason==='recheck') return label('正在重新核对会话，已暂停回复')
+    if (item.checking) return label('正在重新核对会话，已暂停回复')
+    if (item.issue) return label(verificationMessage(item.issue),true)
     if (reason==='unowned') return label('原会话有未标归属的草稿 · 已保留草稿')
     if (history?.error) return label('会话记录读取失败，可打开原会话',true)
     if (item.data.lane==='needs' && !item.data.choices?.length && !item.data.event && !item.readOnly)
@@ -81,7 +96,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     void publish().catch(()=>null).then(ok=>{
       // A denied grant is an identity failure. An unreachable bridge alone
       // can still fall back to the separately authorized board controls.
-      if (box && !ok && current()) fail(ok===false?'invalid':'unavailable')
+      if (box && !ok && current()) fail(ok===false?'grant':'unavailable')
     })
   }
   function suspend(close=false) {
@@ -98,10 +113,13 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     if (!item) return
     suspend()
     item.reason=reason
-    if (['invalid','ambiguous','recheck'].includes(reason)) item.readOnly=true
+    if (['invalid','ambiguous','recheck','grant'].includes(reason)) {
+      item.readOnly=true
+      item.issue=reason
+      item.checking=recheck()
+    }
     draw()
     changed()
-    if (reason==='recheck') recheck()
   }
   function draw() {
     if (!item) return
@@ -150,7 +168,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
       const layoutId=++owner.layoutId
       void request('drawerSignal',{ticket,cycle,box,layoutId}).catch(()=>null).then(ok=>{
         if (!ok && item===owner && owner.cycle===cycle && owner.layoutId===layoutId)
-          fail(ok===false?'invalid':'unavailable')
+          fail(ok===false?'grant':'unavailable')
       })
       return
     }
@@ -212,9 +230,14 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
       return
     }
     close()
-    if (!data.history && !data.ticket) return
+    if (!data.history && !data.ticket && !data.verification) return
     item={data,ticket:api.document && data.ticket,history:data.history,chat:true,readOnly:!!data.readOnly,layoutId:0}
     drawer.toggleAttribute('data-approval',!!data.choices?.length || !!data.images)
+    item.issue=data.verification || (data.history?.error==='identity'?'identity':null)
+    if (item.issue) {
+      item.readOnly=true
+      item.checking=recheck()
+    }
     bar.hidden=false
     draw()
   }
@@ -310,7 +333,13 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
   }
   return {open,close,sync,resume:()=>{if (!item?.box) resume()},
     readable:()=>!item || !!(item.chat && !item.paused && (item.ready || !item.pending && !item.suspended &&
-      !item.history?.error && (!item.reason || ['missing','unowned'].includes(item.reason)))),
-    rechecking:()=>item?.reason==='recheck',
+      !item.issue && !item.history?.error && (!item.reason || ['missing','unowned'].includes(item.reason)))),
+    failed:()=>!!item?.issue,
+    showIssue(code) {
+      if (!item?.issue) return
+      item.checking=false
+      item.issue=code
+      draw()
+    },
     native:()=>!!(item?.ready || item?.pending),readOnly:()=>!!item?.readOnly}
 }

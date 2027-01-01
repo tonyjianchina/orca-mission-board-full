@@ -373,7 +373,7 @@ test('a clear or a move during history loading cannot publish the new conversati
       return {kind:'chat',orcaSessionId:a,places}
     })
     assert(didRead)
-    assert.deepEqual(result,{readOnly:true,history:{error:'identity',messages:[]}})
+    assert.deepEqual(result,{verification:'location',readOnly:true,history:{error:'identity',messages:[]}})
   }
 })
 
@@ -580,4 +580,27 @@ test('a live wide document must own every grant, including after reload and loss
   assert.equal(await h.exec('claimDrawer',{...input,phase:'ready',chat}),null)
   assert.equal(await h.exec('claimDrawer',{...input,phase:'visible'}),null)
   assert(!h.events.some(e=>e.data.phase==='ready'))
+})
+
+test('verification distinguishes expired and incomplete snapshots, lookup failures and multiple places',async t=>{
+  const h=fixture(t)
+  h.board.at-=91000
+  assert.equal((await h.load()).verification,'expired')
+  h.board.at=Date.now()
+  h.board.problems=[{host:'local'}]
+  assert.equal((await h.load()).verification,'host')
+  h.board.problems=[]
+  h.hook=()=>{throw Error('private CLI details')}
+  const denied=await h.load()
+  assert.equal(denied.verification,'lookup')
+  assert(!denied.access && !denied.ticket)
+  assert(!JSON.stringify(denied).includes('private CLI details'))
+  const row=sample()
+  const result=await conversation(row,true,async()=>({kind:'chat',orcaSessionId:a,places:[row.conversation,row.conversation]}))
+  assert.equal(result.verification,'ambiguous')
+  row.conversation.ambiguous=true
+  row.canReply=false
+  const blocked=await fixture(t,[row]).load()
+  assert.equal(blocked.verification,'ambiguous')
+  assert(!blocked.access && !blocked.ticket)
 })
