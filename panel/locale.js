@@ -13,6 +13,7 @@ const messages = {
   "最近 100 条事件中没有可见问答，请打开原会话": "No visible messages in the last 100 events. Open the original chat.",
   "正在重新核对会话，已暂停回复": "Verifying the chat again. Replies paused.",
   "原会话有未标归属的草稿 · 已保留草稿": "Unassigned draft kept in the original chat.",
+  "最近消息不含实时确认项，请到原会话处理": "History omits live prompts. Respond in the original chat.",
   "最近消息 · 记录可能不完整": "Recent messages · Partial history",
   "最近消息 · 仅显示用户与助手": "Recent messages · You and the assistant",
   "只读记录 · 完整内容见原会话": "Read-only · Open the chat for full history",

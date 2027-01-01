@@ -27,7 +27,8 @@ test('顶部重载仅响应用户点击，保护草稿和切窗，重连后自�
     return {status:'ready',ticket:'once'}
   },()=>draft)
   assert.ok(banner.hidden)
-  display('install')
+  display('install',true)
+  assert.match(banner.textContent,/原生会话/)
   assert.ok(!banner.hidden)
   button.click()
   draft=true

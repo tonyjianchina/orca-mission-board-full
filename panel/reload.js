@@ -4,6 +4,7 @@ import {english} from './locale.js'
 const tr=(zh,en)=>english?en:zh
 const hints={
   initial:tr('左侧入口尚未连接。请先保存草稿。','Activity bar not connected. Save drafts before reloading.'),
+  chat:tr('当前窗口仍在使用旧入口，重新加载后可连接原生会话。请先保存草稿。','This window still uses the previous integration. Save drafts and reload to connect native chat.'),
   draft:tr('请先处理看板里未发送的回复或选项。','Finish pending replies or selections on the board first.'),
   busy:tr('正在检查当前窗口…','Checking this window…'),
   cancelled:tr('窗口或看板状态已变化，请重试。','The window or board changed. Try again.'),
@@ -58,12 +59,12 @@ export function reloadControls(request,hasDraft) {
       },5000)
     }
   }
-  return event=>{
+  return (event,navigationReady=false)=>{
     if (eventId===event) return
     eventId=event
     banner.hidden=!event
     window.clearTimeout(timer)
     waiting=button.disabled=false
-    hint.textContent=hints.initial
+    hint.textContent=navigationReady?hints.chat:hints.initial
   }
 }

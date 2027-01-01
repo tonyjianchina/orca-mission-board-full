@@ -118,6 +118,9 @@ test('an upgrade preserves the first click through a verified navigation-only he
   assert.equal(await navigation.result(token),'已打开原会话')
   w.advance(6000)
   assert.equal((await w.update('A')).notice,false)
+  assert.equal(w.reloadEvent('A'),null)
+  w.status.capabilities.nativeChatEmbed=true
+  assert.equal(w.reloadEvent('A'),'id')
   assert(!w.usable('A'))
   assert.deepEqual(w.events,[])
   w.advance(9000)

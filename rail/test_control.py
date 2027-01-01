@@ -272,6 +272,12 @@ class CombinedGrant(Fixture):
                 upgrade(nativeChatEmbed=True,nativeChatProbe=1)
             action(self.ctrl,'retry')
             result=upgrade(nativeChatEmbed=True,nativeChatProbe=1)
+            # An existing 1.7.17 embed must be replaceable, but only by
+            # a candidate that also handles the question-only composer.
+            with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
+                upgrade(nativeChatEmbed=True,nativeChatProbe=1)
+            result=upgrade(nativeChatEmbed=True,nativeChatProbe=1,nativeQuestionCard=True)
+            self.assertTrue(result['capabilities']['nativeQuestionCard'])
             self.assertTrue(result['capabilities']['nativeChatEmbed'])
             self.assertEqual(prior,self.ctrl.consent())
             with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):

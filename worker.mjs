@@ -215,7 +215,8 @@ export default function activate(orca) {
     const status=await rail.status()
     if(board && status.active && !result.ready)
       await orca.host.call('statusBar.update',bridgeStatus(board.counts,status,++probe)).catch(()=>{})
-    return {...result,reloadEvent:rail.windows.reloadEvent(ctx.panel.id)}
+    return {...result,drawerReady:!!(input?.waitingDrawer && ctx.panel.surface==='editor' && ctx.panel.contributionId==='wide' &&
+      rail.windows.usable(ctx.panel.id) && rail.windows.drawer(ctx.panel.id,status.bridgeGen)),reloadEvent:rail.windows.reloadEvent(ctx.panel.id)}
   })
   orca.panels.handle('prepareReload',reload.prepare)
   orca.panels.handle('reloadWindow',reload.commit)

@@ -210,3 +210,15 @@ test('only the hosting renderer can announce complete live native APIs, without 
     }
   }
 })
+
+test('a native question replaces the composer, history alone never establishes readiness',()=>{
+  // Check both shipped and source selectors used by the frame loop.
+  for (const file of ['drawer.js','vendor/drawer.js']) {
+    const code=readFileSync(new URL('./'+file,import.meta.url),'utf8')
+    const selector=code.match(/querySelector\(['"](\[data-composer-field\][^'"]*)['"]\)/)?.[1]
+    assert.ok(selector,file)
+    for (const marker of ['data-native-chat-question-card','data-native-chat-approval-card','data-composer-field'])
+      assert(selector.split(',').includes('['+marker+']'),file+' '+marker)
+    assert(!selector.includes('data-native-chat-message-id'))
+  }
+})

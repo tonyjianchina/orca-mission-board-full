@@ -322,7 +322,7 @@ function EmbeddedChat({React,jsx,pluginKey}) {
               void renew('visible')
             }
           }
-          if (!ready && owner.show && owner.root?.querySelector('[data-composer-field],[data-native-chat-approval-card]') &&
+          if (!ready && owner.show && owner.root?.querySelector('[data-composer-field],[data-native-chat-approval-card],[data-native-chat-question-card]') &&
               (!job.hasMessages || owner.root.querySelector('[data-native-chat-message-id],[data-native-chat-turn-key]'))) {
             if (Date.now()-(settled||=Date.now())>=240) {
               ready=true

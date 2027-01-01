@@ -21,6 +21,8 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     if (reason==='recheck') return label('正在重新核对会话，已暂停回复')
     if (reason==='unowned') return label('原会话有未标归属的草稿 · 已保留草稿')
     if (history?.error) return label('会话记录读取失败，可打开原会话',true)
+    if (item.data.lane==='needs' && !item.data.choices?.length && !item.data.event && !item.readOnly)
+      return label('最近消息不含实时确认项，请到原会话处理',true)
     if (history?.limited && !history.messages.length) return label('最近 100 条事件中没有可见问答，请打开原会话')
     if (!history?.messages?.length) return label('未读到可见消息，请查看原会话')
     if (item.readOnly) return label('只读记录 · 完整内容见原会话')

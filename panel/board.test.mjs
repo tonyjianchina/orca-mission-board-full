@@ -11,7 +11,7 @@ function setupPanel(t) {
   const matchMedia = ()=>({matches:false,addEventListener(){}})
   class ResizeObserver { observe() {} }
   Object.assign(globalThis,{window,document,Option,matchMedia,ResizeObserver})
-  t.mock.method(globalThis,'setInterval',()=>{})
+  t.mock.method(globalThis,'setInterval',fn=>{if(fn.name==='probeBridge') window.probe=fn})
   t.after(()=>{
     window.close()
     for (const key of ['window','document','Option','matchMedia','ResizeObserver']) delete globalThis[key]
@@ -534,6 +534,7 @@ async function completionPanel(t,name,native=false) {
   window.orca={...native&&{document:{get:async()=>{}}},plugin:{
     on:(name,fn)=>events.set(name,fn),
     async request(name,input) {
+      if (name==='probeBridge') return hooks.probe?.(input)
       if (name==='drawerPrepare') return true
       if (name==='drawerSignal') { hooks.signals.push(input);return true }
       if (name==='snapshot') {
@@ -890,5 +891,37 @@ test('原生就绪前不标读，切页后旧通知作废，延迟标读和主�
   assert.equal(hooks.signals.at(-1),last)
   assert.equal($('chatState').textContent,'原生会话')
   assert.equal(marks.length,1)
+  $('close').click()
+})
+
+test('待处理会话在握手迟到后重新取票一次，保留草稿，不把旧消息当成确认项',async t=>{
+  const {window,$,rows,hooks,events,update}=await historyPanel(t,'waiting-question',true)
+  const row=rows[1]
+  row.lane='needs'
+  await update()
+  let reads=0
+  hooks.signals=[]
+  hooks.detail=()=>({history:{limited:true,messages:[{role:'assistant',text:'旧问题\n- 旧选项'}]},
+    ticket:++reads===1?null:'fresh'})
+  hooks.probe=input=>({ready:true,drawerReady:input.waitingDrawer})
+  $('conversation').getBoundingClientRect=()=>({left:440,top:105,width:480,height:480,right:920,bottom:585})
+  document.querySelector('.lane.needs .card .title').click()
+  await delay(30)
+  assert.match($('chatState').textContent,/原会话处理/)
+  assert.equal($('thread').querySelectorAll('button').length,0)
+  $('reply').value='未发送'
+  await window.probe()
+  assert.equal(reads,1)
+  assert.equal($('reply').value,'未发送')
+  $('reply').value=''
+  await window.probe()
+  await delay(180)
+  const signal=hooks.signals.find(s=>s.box)
+  assert.equal(signal?.ticket,'fresh')
+  events.get('drawer-state')({...signal,phase:'ready'})
+  assert.equal($('chatState').textContent,'原生会话')
+  assert($('thread').hidden && $('compose').hidden)
+  await window.probe()
+  assert.equal(reads,2)
   $('close').click()
 })

@@ -12,7 +12,7 @@ from discover import (Build, Incompatible, require, sha, companion, encode, enco
 
 HERE=Path(__file__).resolve().parent
 ANALYZER=HERE/'vendor/analyzer.cjs'
-GENERATOR='1.7.17'
+GENERATOR='1.7.17-question'
 CHAT_PROBE=1
 RESULTS=('protocolFetchResult','reactEntryResult','navigationResult','coldStartResult')
 
@@ -310,5 +310,5 @@ for(let i=0;i<2;i++) {
         return candidate,dict(bridgeGen=gen,dependencyFiles=files,dependencyStamp=proof,runtimeStamp=runtime,
             capabilities=dict(navigationBridge=True,ownerWindow=True,readSync=bindings['readSync'],
             readSyncReason=reason,nativeChatProbe=CHAT_PROBE,nativeChatReason=chat_reason,
-            nativeChatEmbed=bool(bindings.get('drawer')),nativePickerReason=picker_reason,
+            nativeChatEmbed=bool(bindings.get('drawer')),nativeQuestionCard=bool(bindings.get('drawer')),nativePickerReason=picker_reason,
             nativePicker=bool(bindings.get('picker') and bindings.get('rpc') and bindings.get('feed') and bindings.get('pane'))))

@@ -130,7 +130,8 @@ export function bridgeWindows(status,persist,now=Date.now) {
   function reloadEvent(id) {
     const w=windows.get(id),s=status()
     if (w?.mounted==null || !s.active || s.busy || s.disabled || !s.capabilities?.navigationBridge ||
-        !s.installEventId || !s.bridgeGen || canNavigate(id) || now()-w.mounted>=15000 ||
+        !s.installEventId || !s.bridgeGen ||
+        (s.capabilities.nativeChatEmbed ? usable(id) : canNavigate(id)) || now()-w.mounted>=15000 ||
         now()-w.since<6000) return null
     return s.installEventId
   }

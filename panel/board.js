@@ -583,6 +583,15 @@ function syncDetail() {
     return
   }
   chat.sync(!!sameChat && !unavailable && !Object.values(detail.receipts).includes('unknown'))
+  // An early detail can predate the window handshake. Revalidate once per
+  // opening, never interrupt a draft, a reader in task details or a Bot form.
+  if (detail.drawerReady && sameChat && !stale && !unavailable && !sending && !modelControls.busy() &&
+      row.lane==='needs' && !row.number && !detail.ticket && !detail.retriedDrawer &&
+      !chat.readOnly() && !$('conversation').hidden && !$('reply').value &&
+      document.activeElement!==$('reply') && !document.hidden) {
+    void openDetail(row,null,loadDetail(row).then(data=>({...data,retriedDrawer:true})))
+    return
+  }
   if (sameChat && detail.ticket && !unavailable && !sending && !chat.readOnly() &&
       chat.native() && !detail.updating && !detail.updateFailed &&
       (row.revision!==detail.revision || row.roundId!==selected.roundId ||
@@ -1213,10 +1222,16 @@ async function probeBridge() {
   if(probing) return
   probing=true
   try {
-    const result=await request('probeBridge',{fresh:freshDocument})
+    const waiting=editor && detail && !detail.ticket && !detail.retriedDrawer && selected?.lane==='needs' &&
+      !selected.number && selected.canReply && !chat.readOnly() ? detail : null
+    const result=await request('probeBridge',{fresh:freshDocument,waitingDrawer:!!waiting})
     freshDocument=false
-    displayReload(result?.reloadEvent)
+    displayReload(result?.reloadEvent,result?.ready)
     if (result?.ready) chat.resume()
+    if (waiting && detail===waiting && result?.drawerReady) {
+      waiting.drawerReady=true
+      syncDetail()
+    }
     if(result?.ready!==lastReady) {
       lastReady=!!result?.ready
       if(board) void fetchBoard()
