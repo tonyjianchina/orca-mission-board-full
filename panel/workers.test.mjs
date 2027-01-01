@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {JSDOM} from 'jsdom'
 import {readFileSync} from 'node:fs'
-import {setTimeout as tick} from 'node:timers/promises'
 
 test('英文看板保留任务原文，按工作者身份跳转，详情随刷新更新，窄栏和紧凑模式可读',async t=>{
   const {window}=new JSDOM(readFileSync(new URL('./index.html',import.meta.url),'utf8'),{pretendToBeVisual:true})
@@ -28,6 +27,7 @@ test('英文看板保留任务原文，按工作者身份跳转，详情随刷�
   Object.assign(globalThis,{window,document,Option,matchMedia,ResizeObserver})
   t.mock.method(globalThis,'setInterval',()=>{})
   t.after(()=>{
+    document.getElementById('close')?.click()
     window.close()
     for (const k of ['window','document','Option','matchMedia','ResizeObserver']) delete globalThis[k]
   })
@@ -35,13 +35,18 @@ test('英文看板保留任务原文，按工作者身份跳转，详情随刷�
   const q=selector=>document.querySelector(selector)
   assert.match(q('.worker-progress').textContent,/2 workers · 1 needs review · 1 completed/)
   q('.card .handle').click()
-  await tick()
+  // The detail request and the renderer import can finish in either order.
+  await t.waitFor(()=>assert.ok(q('#children .worker-list')),{interval:10,timeout:2000})
+    .catch(cause=>{
+      throw new Error(`Worker list did not render for ${row.id} (context: ${q('#context')?.textContent})`,{cause})
+    })
   assert.ok(q('.worker-list').open)
   assert.equal(q('.worker-title').textContent,'任务原文 <b>')
   assert.equal(q('.worker-title b'),null)
   assert.match(q('.worker-preview').textContent,/保留哪个？/)
   assert.match(q('.worker-list').textContent,/could not be verified/)
   assert.ok(q('#compose').hidden)
+  assert.ok(q('.worker-heading button'),'Expected a verified worker shortcut')
   await q('.worker-heading button').onclick()
   assert.deepEqual(jumps,[{id:row.id,workerKey:'alpha',tickets:true}])
   workers.reverse()

@@ -28,15 +28,21 @@ test('P1-1 陈旧回复锁与同源实时跳转隔离，删除和换卡不复用
   Object.assign(globalThis,{window,document,Option,matchMedia,ResizeObserver})
   t.mock.method(globalThis,'setInterval',()=>{})
   t.after(()=>{
+    document.getElementById('close')?.click()
     window.close()
     for (const k of ['window','document','Option','matchMedia','ResizeObserver']) delete globalThis[k]
   })
   await import('./board.js')
   const q=selector=>document.querySelector(selector)
   q('.card .title').click()
-  await tick()
+  // The detail request and the renderer import can finish in either order.
+  await t.waitFor(()=>assert.ok(q('#children .worker-list')),{interval:10,timeout:2000})
+    .catch(cause=>{
+      throw new Error(`Worker list did not render for ${row.id} (context: ${q('#context')?.textContent})`,{cause})
+    })
   const refresh=()=>events.get('updated')()
   assert.match(q('#meta').textContent,/主工作区/)
+  assert.ok(q('.worker-heading button'),'Expected a verified worker shortcut')
   assert.equal(q('.worker-heading button').disabled,false)
   row.at++
   await refresh()
@@ -51,6 +57,7 @@ test('P1-1 陈旧回复锁与同源实时跳转隔离，删除和换卡不复用
   assert.ok(q('#compose').hidden)
   assert.equal(q('.worker-heading button').disabled,false)
   old.click()
+  assert.deepEqual(jumps,[],'A detached worker shortcut must not navigate')
   q('.worker-heading button').click()
   await tick()
   assert.deepEqual(jumps,[{id:row.id,workerKey:'new',tickets:true}])
