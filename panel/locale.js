@@ -287,7 +287,7 @@ const messages = {
   "已打开原会话": "Original chat opened",
   "正在安装左侧入口和精准跳转，请稍后再试": "Installing the activity bar button and exact navigation. Try again shortly.",
   "请按 ⌘R 重新加载当前 Orca 窗口后再打开原会话": "Press ⌘R to reload this Orca window, then open the original chat.",
-  "精准跳转未就绪，请查看看板底部的「左侧入口与精准跳转」": "Exact navigation is unavailable. Check Activity bar & navigation at the bottom of the board.",
+  "精准跳转未就绪，请查看看板顶部的左侧入口设置": "Exact navigation is unavailable. Check the sidebar button at the top of the board.",
   "已打开工作区": "Workspace opened",
   "已向配对主机请求打开工作区": "Requested workspace on paired host",
   "工作区未打开": "Could not open workspace",

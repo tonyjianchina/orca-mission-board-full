@@ -45,7 +45,7 @@ export function workerList(box,workers,ready,open) {
       line.append(el('div','worker-guide',t('请在工作者原会话核对并处理')))
     }
     if (!c.jump || !ready) line.append(el('div','worker-guide',
-      !c.jump ? t('缺少可核实的原会话，无法直达') : t('精准跳转未就绪，请查看看板底部的「左侧入口与精准跳转」')))
+      !c.jump ? t('缺少可核实的原会话，无法直达') : t('精准跳转未就绪，请查看看板顶部的左侧入口设置')))
     list.append(line)
   }
   box.replaceChildren(...(workers.length?[list]:[]))

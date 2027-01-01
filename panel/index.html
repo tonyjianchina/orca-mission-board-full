@@ -10,6 +10,7 @@
   <header>
     <div class="bar heading">
       <strong id="brand"><i aria-hidden="true"></i>任务看板</strong>
+      <button id="railToggle" hidden aria-controls="railOffer">左侧入口</button>
       <nav id="stats" aria-label="筛选任务状态"></nav>
       <button id="wide" title="在主编辑区打开" hidden>宽屏 ↗</button>
       <div class="seg" id="mode" role="group" aria-label="看板视图">
@@ -53,6 +54,28 @@
       <button id="reloadWindow" aria-describedby="reloadHint"></button>
     </div>
   </header>
+  <div class="bar" id="railOffer" hidden>
+    <span role="status" id="railSummary"></span>
+    <div class="bar" id="railMain">
+      <button id="railConfirm" class="primary" aria-describedby="railSummary"></button>
+      <button id="railRecover"></button>
+      <button id="railCancel"></button>
+    </div>
+    <details id="railMore">
+      <summary>更多设置</summary>
+      <div id="railRecovery"></div>
+      <button id="railAuto" class="primary" aria-describedby="railRecovery railSummary"></button>
+      <div id="railNote"></div>
+      <div class="bar" id="railAdvanced">
+        <button id="railOnce" aria-describedby="railNote"></button>
+        <button id="railRestore"></button>
+        <button id="railRetry"></button>
+        <button id="railRevoke"></button>
+        <button id="railUndo"></button>
+      </div>
+    </details>
+    <button id="railClose"  aria-label="关闭提示">×</button>
+  </div>
   <div class="content">
     <aside id="sidebar" aria-label="主机、Bot 和项目" hidden>
       <div class="aside-top">
@@ -146,29 +169,7 @@
       </section>
     </aside>
   </div>
-  <div class="bar" id="railOffer" hidden>
-    <span role="status" id="railSummary"></span>
-    <div class="bar" id="railMain">
-      <button id="railConfirm" class="primary" aria-describedby="railSummary"></button>
-      <button id="railAuto" class="primary" aria-describedby="railSummary"></button>
-      <button id="railRecover"></button>
-      <button id="railCancel"></button>
-    </div>
-    <details id="railMore">
-      <summary>更多设置</summary>
-      <div id="railNote"></div>
-      <div class="bar" id="railAdvanced">
-        <button id="railOnce" aria-describedby="railNote"></button>
-        <button id="railRestore"></button>
-        <button id="railRetry"></button>
-        <button id="railRevoke"></button>
-        <button id="railUndo"></button>
-      </div>
-    </details>
-    <button id="railClose"  aria-label="关闭提示">×</button>
-  </div>
   <footer>
-    <button id="railToggle" hidden aria-controls="railOffer">左侧入口</button>
     <button id="quiet" hidden></button>
     <span id="keys"><kbd>⌘ K</kbd> 查找分组　<kbd>[</kbd><kbd>]</kbd> <span id="stepLabel">切换主机</span></span>
     <time id="updated"></time>

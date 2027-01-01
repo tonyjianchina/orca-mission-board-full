@@ -47,7 +47,6 @@ export function railControls(request) {
     toggle.hidden=false
     const warn=status.error || status.state==='needs-diagnostic' || status.state==='pending-recovery' || status.transaction==='conflict-manual-recovery'
     const progress=status.retrying ? tr(' · 正在重试',' · Retrying') : status.busy ? tr(' · 正在检查',' · Checking') : ''
-    toggle.textContent=tr('左侧入口与精准跳转','Activity bar & navigation')+(progress || (warn?tr(' · 需处理',' · Check setup'):''))
     toggle.toggleAttribute('data-problem',!!warn)
     box.hidden=!shown
     if (!shown) $('railMore').open=false
@@ -70,24 +69,25 @@ export function railControls(request) {
     const recovery=recovering ? tr('升级后自动恢复已开启','Automatic recovery is on')
       : auto || s.disabled ? tr('升级后自动恢复已暂停','Automatic recovery is paused')
       : tr('升级后自动恢复未开启','Automatic recovery is off')
-    const warning=tr('安装或恢复时会备份并修改 Orca.app，严格签名校验将失败。卸载前请还原。','Installation and recovery back up and modify Orca.app. Strict signature verification will fail. Restore before uninstalling.')
+    const warning=tr('会备份并修改 Orca.app，严格签名校验将失败。卸载前请还原。','Installation and recovery back up and modify Orca.app. Strict signature verification will fail. Restore before uninstalling.')
     const pause=s.pausedReason==='policy changed'
       ? tr('插件来源或权限已变更。核对后可重新授权自动恢复。','Plugin source or permissions changed. Review them before authorizing recovery again.')
       : s.pausedReason
-    const summary=s.active ? tr('左侧入口与精准跳转已开启','Activity bar and exact navigation are on')
-      : enable ? tr('开启后可从左侧打开看板，直接跳转到原会话。','Open the board from the activity bar and jump directly to the original chat.')
-      : description
+    const label=s.active ? tr('左侧入口已开启','Sidebar button enabled')
+      : enable ? tr('开启左侧入口','Enable sidebar button') : tr('左侧入口','Sidebar button')
+    toggle.textContent=label+(progress || (warn?tr(' · 需处理',' · Check setup'):''))
+    toggle.toggleAttribute('data-enable',!!enable && !s.busy)
+    $('railRecovery').textContent=recovery+
+      tr('。开启后，本机 Orca 升级时会自动恢复兼容的左侧入口。','. When enabled, this restores the sidebar button after compatible Orca upgrades on this Mac.')
     $('railSummary').textContent=[
-      s.busy ? tr('正在检查，请稍候…','Checking…') : summary,
-      !s.busy && (s.active || recovering) && recovery,
+      s.busy ? tr('正在检查，请稍候…','Checking…') : !s.active && !enable && description,
       pause,s.reason==='native_chat_unavailable'
         ? tr('未检测到兼容的原生会话，已保留原入口和最近消息。','Native chat is unavailable. Your existing integration and recent messages are unchanged.')
         : s.reason==='dependency changed'
           ? tr('宿主文件已变化，请重新检查。','Host files changed. Check again.')
           : s.reason,
-      enable && s.disabled && tr('开启将解除暂停','Enabling resumes recovery'),
-      (enable || grant) && tr('自动恢复只适用于本机通过检测的 Orca 升级。','Recovery applies to compatible Orca upgrades on this Mac.'),
-      !s.busy && (enable || grant) && warning
+      enable && s.disabled && tr('开启会解除暂停。','Enabling clears the stop flags.'),
+      !s.busy && enable && warning
     ].filter(Boolean).join(' · ')
     note.textContent=[s.version,s.electron && 'Electron '+s.electron,description,
       s.active && s.capabilities?.nativeChatProbe===1 && s.capabilities.nativeChatEmbed && tr('宽屏原生会话需当前窗口握手成功','Wide-view native chat requires a live window handshake'),
@@ -102,11 +102,9 @@ export function railControls(request) {
       s.disabled && tr('恢复已暂停，显式启用会清除暂停标记','Recovery disabled. Enabling clears both stop flags.'),
       upgrade && tr('更新后请重新加载看板窗口，自动恢复设置保持不变。','Reload the board window after updating. Your recovery setting stays the same.'),
       unsupported && tr('当前构建不支持切换模型','This build does not support model switching.'),
-      s.stage,!enable && !grant && warning
+      s.stage,!enable && warning
     ].filter(Boolean).join(' · ')
-    const primary=recovering ? tr('安装左侧入口','Install button')
-      : tr('安装左侧入口并在升级后自动恢复','Install button and restore after upgrades')
-    control('railConfirm',primary,recovering?'enable':'enable-auto',enable && !s.busy)
+    control('railConfirm',tr('确认开启','Confirm and enable'),'enable',enable && !s.busy)
     control('railUndo',tr('撤销并还原','Revoke and restore'),'revoke-revert',s.active && restore)
     const updateLabel=upgrade?.drawer ? tr('更新并检测原生会话','Update and check native chat')
       : upgrade?.reads && !upgrade.navigation && !upgrade.picker
@@ -115,10 +113,11 @@ export function railControls(request) {
       ? tr('更新跨窗口跳转和模型切换','Update cross-window navigation and model switching')
       : upgrade?.navigation ? tr('更新跨窗口跳转','Update cross-window navigation')
       : tr('更新以启用模型切换','Update to enable model switching')
-    control('railOnce',upgrade?updateLabel:tr('仅启用本构建','Enable for this build only'),
-      upgrade?'upgrade':'enable',upgrade || (enable && !auto))
+    control('railOnce',updateLabel,'upgrade',upgrade)
     control('railRestore',tr('确认还原','Restore original'),'revert',restore&&!s.active)
-    control('railAuto',tr('开启自动恢复','Turn on automatic recovery'),'grant',grant && !s.busy)
+    control('railAuto',grant ? tr('开启自动恢复','Turn on automatic recovery')
+      : tr('开启入口并授权自动恢复','Enable button and allow automatic recovery'),
+      grant?'grant':'enable-auto',(grant || enable && !recovering) && !s.busy)
     control('railRevoke',tr('仅撤销授权','Revoke only'),'revoke',auto||s.active||pending||s.busy)
     control('railRecover',tr('恢复原事务','Resume transaction'),'recover',pending&&!conflict)
     control('railRetry',tr('重新检查','Check again'),'retry',!s.busy)

@@ -376,3 +376,31 @@ test('persistent suspension is bounded and never confirms a read',async t=>{
   assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,4)
   assert(!$('compose').hidden && !$('thread').hidden && !chat.native())
 })
+
+test('persistent sidebar status leaves the native chat connected; closing settings resumes it',async t=>{
+  const {$,open,chat,calls,notify}=await fixture(t)
+  const {railControls}=await import('./rail.js')
+  const display=railControls(()=>assert.fail('unexpected authorization'))
+  open({ticket:'sidebar'})
+  await delay(130)
+  notify('ready')
+  const count=calls.length
+  for (const active of [false,true]) {
+    display({active,state:active?'recorded-installed':'factory',hash:'A',qualified:true})
+    assert(!$('railToggle').hidden && $('railOffer').hidden)
+    await delay(100)
+    assert(chat.native() && $('thread').hidden)
+    assert.equal(calls.length,count)
+  }
+  $('railToggle').click()
+  await delay(100)
+  assert(!chat.native() && !$('railOffer').hidden)
+  assert.equal(calls.at(-1).input.box,null)
+  $('railMore').open=true
+  $('railClose').click()
+  await delay(150)
+  assert($('railOffer').hidden && !$('railMore').open)
+  assert(calls.at(-1).input.box)
+  notify('ready')
+  assert(chat.native() && $('thread').hidden)
+})

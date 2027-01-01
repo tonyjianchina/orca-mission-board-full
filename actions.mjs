@@ -70,7 +70,7 @@ export async function navigate(orca, task, child, run = cli, openPaired, status=
     if (status.busy || status.retrying) throw Error('正在安装左侧入口和精准跳转，请稍后再试')
     if (status.active && status.capabilities?.navigationBridge)
       throw Error('请按 ⌘R 重新加载当前 Orca 窗口后再打开原会话')
-    throw Error('精准跳转未就绪，请查看看板底部的「左侧入口与精准跳转」')
+    throw Error('精准跳转未就绪，请查看看板顶部的左侧入口设置')
   }
   if (dest.kind==='session' || (dest.kind==='chat' && (dest.id || task.host!=='local')))
     return openPaired(task.host,dest)
