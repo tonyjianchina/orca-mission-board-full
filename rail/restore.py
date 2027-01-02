@@ -8,9 +8,20 @@ import json
 import os
 import tempfile
 import time
-from control import Control, Token, STATE, PENDING, sync, valid_generation
+from control import Control, Token, STATE, PENDING, _is_int, sync, valid_generation
 from discover import APP, Build, Incompatible, require, sha
 from preflight import CHAT_PROBE, GENERATOR, preflight, qualified, drawer_build
+
+TARGET_KEYS=('version','appAsarHash','hash','generation','lastRevokedGeneration',
+             'activeInstallEventId','activeInstallClosed','lastTxId')
+
+
+class ActionFailure(Incompatible):
+    def __init__(self,message,phase=None,revocation=None,retry_of=None):
+        super().__init__(message)
+        self.phase=phase
+        self.revocation=revocation
+        self.retry_of=retry_of
 
 
 def fingerprint(b):
@@ -26,6 +37,20 @@ def checked_chat(caps):
     return type(probe) is int and probe==CHAT_PROBE
 
 
+def verify_dependencies(b,row):
+    if not (row and checked_chat(row.get('capabilities') or {})):
+        return True,None
+    try:
+        runtime=b.runtime_stamp()
+        require(row.get('runtimeStamp')==runtime,'host changed')
+        dep=b.dependency_stamp(row.get('dependencyFiles'))
+        require(row.get('dependencyStamp')==dep,'dependency changed')
+        b.check()
+        return True,dict(runtimeStamp=runtime,dependencyStamp=dep,rendererRoot=str(b.root))
+    except (Incompatible,OSError,ValueError):
+        return False,None
+
+
 def navigation_predecessors(records,current,consent):
     """Follow verified in-place upgrades on this exact Orca build only."""
     if not (current.get('capabilities') or {}).get('ownerWindow'):
@@ -33,6 +58,8 @@ def navigation_predecessors(records,current,consent):
     identity=('orcaVersion','appAsarHash','targetFile','userBaseHash')
     previous={}
     for row in records:
+        if not isinstance(row,dict):
+            continue
         caps=row.get('capabilities') or {}
         if (row.get('verified') is True and not row.get('closed') and
                 caps.get('navigationBridge') and caps.get('ownerWindow') and
@@ -48,7 +75,10 @@ def navigation_predecessors(records,current,consent):
     return generations
 
 
-def fresh_install(control):
+def fresh_install(control,integrity=None):
+    st=integrity if integrity is not None else control.consent_integrity()
+    if not st['ok']:
+        return False
     # An absent preference and a deliberate revocation have the same default
     # scope. Existing transaction history also protects build-only installs.
     return not control.disabled() and not any(
@@ -56,44 +86,184 @@ def fresh_install(control):
         for name in ('consent.json','ledger.json','transaction.json','backups'))
 
 
+def validate_expect_schema(obj,label='invalid target binding'):
+    require(isinstance(obj,dict) and set(obj.keys())==set(TARGET_KEYS),label)
+    require(isinstance(obj['version'],str) and obj['version'] and
+            isinstance(obj['appAsarHash'],str) and obj['appAsarHash'] and
+            isinstance(obj['hash'],str) and obj['hash'],label)
+    require(_is_int(obj['generation']) and obj['generation']>=0 and
+            _is_int(obj['lastRevokedGeneration']) and obj['lastRevokedGeneration']>=0,label)
+    require(obj['activeInstallEventId'] is None or (isinstance(obj['activeInstallEventId'],str) and bool(obj['activeInstallEventId'])),label)
+    require(obj['activeInstallClosed'] is None or type(obj['activeInstallClosed']) is bool,label)
+    require(obj['lastTxId'] is None or (isinstance(obj['lastTxId'],str) and bool(obj['lastTxId'])),label)
+    return obj
+
+
+def assert_target_matches(control,b,exp,require_no_active=False,label='target changed'):
+    st=control.consent_integrity()
+    require(st['ok'],'consent integrity error')
+    c=control.consent()
+    ledger=st['ledger_doc']['data'] if st['ledger_doc']['status']=='ok' else {}
+    tx=st['tx_doc']['data'] if st['tx_doc']['status']=='ok' else {}
+    row=ledger.get('activeInstall')
+    require(b.version==exp['version'] and b.asar==exp['appAsarHash'] and b.hash==exp['hash'],label)
+    require(c['generation']==exp['generation'] and c['lastRevokedGeneration']==exp['lastRevokedGeneration'],
+            'authorization changed')
+    require((row.get('installEventId') if isinstance(row,dict) else None)==exp['activeInstallEventId'],label)
+    require((bool(row.get('closed')) if isinstance(row,dict) else None)==exp['activeInstallClosed'],label)
+    require(tx.get('txId')==exp['lastTxId'],label)
+    if require_no_active:
+        require(control.matched_install(b) is None,'target became active')
+
+
+def _revocation_receipt(progress,post_audit=None):
+    if not progress:
+        return dict(status='not_done',revokedGeneration=None,ledgerClosed=False)
+    gen=progress.get('generation')
+    if not progress.get('consent_replaced'):
+        return dict(status='not_done',revokedGeneration=None,ledgerClosed=False)
+    if not (progress.get('consent_synced') and progress.get('ledger_closed')):
+        return dict(status='unknown',revokedGeneration=gen,ledgerClosed=bool(progress.get('ledger_closed')))
+    if post_audit is not None:
+        if (post_audit.get('consentIoError') or post_audit.get('consentCorrupt') or
+                post_audit.get('lastRevokedGeneration') is None):
+            return dict(status='unknown',revokedGeneration=gen,ledgerClosed=True)
+        if post_audit.get('lastRevokedGeneration')!=gen:
+            # Either superseded by another revocation or unexpected state.
+            return dict(status='unknown',revokedGeneration=gen,ledgerClosed=True)
+    return dict(status='confirmed',revokedGeneration=gen,ledgerClosed=True)
+
+
+def _issue_retry_of(control,orig_exp,revoked_gen,attempt_tx_id):
+    """Issue a retryOf binding only under lock when original target, revocation and residual match."""
+    try:
+        with control.lock():
+            control.idle()
+            st=control.consent_integrity()
+            if not st['ok'] or st['file_missing']:
+                return None
+            c=st['consent_doc']['data']
+            if (c.get('scope')!='revoked' or c.get('generation')!=revoked_gen or
+                    c.get('lastRevokedGeneration')!=revoked_gen):
+                return None
+            b=Build(control.app)
+            b.check()
+            if (b.version!=orig_exp['version'] or b.asar!=orig_exp['appAsarHash'] or
+                    b.hash!=orig_exp['hash'] or b.raw==b.base):
+                return None
+            if control.matched_install(b) is not None:
+                return None
+            ledger=st['ledger_doc']['data'] if st['ledger_doc']['status']=='ok' else {}
+            tx=st['tx_doc']['data'] if st['tx_doc']['status']=='ok' else {}
+            row=ledger.get('activeInstall')
+            expected_event=orig_exp['activeInstallEventId']
+            if (row.get('installEventId') if isinstance(row,dict) else None)!=expected_event:
+                return None
+            expected_closed=True if expected_event is not None else None
+            if (bool(row.get('closed')) if isinstance(row,dict) else None)!=expected_closed:
+                return None
+            tx_id=tx.get('txId')
+            if tx_id!=orig_exp['lastTxId']:
+                if not (attempt_tx_id and tx_id==attempt_tx_id and tx.get('state')=='rolled-back'):
+                    return None
+            return dict(
+                version=b.version,
+                appAsarHash=b.asar,
+                hash=b.hash,
+                generation=revoked_gen,
+                lastRevokedGeneration=revoked_gen,
+                activeInstallEventId=expected_event,
+                activeInstallClosed=expected_closed,
+                lastTxId=tx_id,
+            )
+    except Exception:
+        return None
+
+
 def audit(control,b=None):
-    tx=control.read('transaction')
-    consent=control.consent()
-    status=dict(active=False,transaction=tx.get('state'),scope=consent.get('scope'),
-                generation=consent.get('generation',0),pausedReason=consent.get('pausedReason'),
-                disabled=control.disabled(),qualified=False)
+    st=control.consent_integrity()
+    t_doc=st['tx_doc']
+    l_doc=st['ledger_doc']
+    c_doc=st['consent_doc']
+    tx=t_doc['data'] if t_doc['status']=='ok' else {}
+    ledger=l_doc['data'] if l_doc['status']=='ok' else {}
+    active_row=ledger.get('activeInstall') if isinstance(ledger.get('activeInstall'),dict) else None
+    active_event=active_row.get('installEventId') if isinstance(active_row,dict) else None
+    active_closed=bool(active_row.get('closed')) if isinstance(active_row,dict) else None
+    tx_id=tx.get('txId') if isinstance(tx,dict) else None
+    consent_persisted=bool(c_doc['status']=='ok' and st['ok'])
+    if st['ok']:
+        consent=control.consent()
+        scope=consent.get('scope')
+        gen=consent.get('generation')
+        rev=consent.get('lastRevokedGeneration')
+        paused=consent.get('pausedReason')
+    elif c_doc['status']=='ok':
+        consent=c_doc['data']
+        scope=consent.get('scope') if consent.get('scope') in ('revoked','auto-heal-mac') else None
+        gen=consent.get('generation') if _is_int(consent.get('generation')) and consent['generation']>=0 else None
+        rev=consent.get('lastRevokedGeneration') if _is_int(consent.get('lastRevokedGeneration')) and consent['lastRevokedGeneration']>=0 else None
+        paused=consent.get('pausedReason') if isinstance(consent.get('pausedReason'),str) else None
+    else:
+        consent={}
+        scope=None
+        gen=None
+        rev=None
+        paused=None
+    status=dict(
+        active=False,
+        transaction=tx.get('state') if isinstance(tx,dict) else None,
+        scope=scope,
+        generation=gen,
+        lastRevokedGeneration=rev,
+        pausedReason=paused,
+        disabled=control.disabled(),
+        qualified=False,
+        consentPersisted=consent_persisted,
+        consentCorrupt=bool(st['corrupt']),
+        consentIoError=bool(st['io_error']),
+        recoverableByRevoke=bool(st['recoverable_by_revoke']),
+        manualOnly=bool(st['manual_only']),
+        activeInstallEventId=active_event,
+        activeInstallClosed=active_closed,
+        lastTxId=tx_id,
+    )
+    if st['io_error']:
+        return dict(status,state='needs-diagnostic',reason=st['reason'] or 'state io error')
     if tx.get('state') in PENDING:
-        return dict(status,state='pending-recovery')
+        extra=dict(state='pending-recovery')
+        if st['corrupt']:
+            extra['reason']=st['reason'] or 'consent integrity error'
+        return dict(status,**extra)
     try:
         b=b or Build(control.app)
-        row=control.active(b)
-        failure=control.read('failure')
+        row=control.matched_install(b)
+        failure_doc=control.read_raw('failure')
+        failure=failure_doc['data'] if failure_doc['status']=='ok' else {}
         if failure.get('fingerprint')==fingerprint(b) and (failure.get('permanent') or
                 failure.get('retryAt',0)>time.time()):
             status.update(backoff=True,reason=failure.get('reason'),permanent=bool(failure.get('permanent')))
-        status.update(state=b.classify(control.read('ledger')),version=b.version,electron=b.electron,nativeChatQualified=drawer_build(b),
-                      hash=b.hash,appAsarHash=b.asar,qualified=qualified(b),active=bool(row))
-        if row and checked_chat(row.get('capabilities') or {}):
-            try:
-                require(row.get('runtimeStamp')==b.runtime_stamp(),'host changed')
-                status['runtimeStamp']=row['runtimeStamp']
-                require(row.get('dependencyStamp')==b.dependency_stamp(row.get('dependencyFiles')),
-                        'dependency changed')
-                b.check()
-                status['dependencyStamp']=row['dependencyStamp']
-                status['rendererRoot']=str(b.root)
-            except (Incompatible,OSError,ValueError):
-                return dict(status,active=False,qualified=False,reason='dependency changed')
-        fresh=status['qualified'] and status['state'] in ('factory','grouped-base') and fresh_install(control)
+        status.update(state=b.classify(ledger),version=b.version,electron=b.electron,nativeChatQualified=drawer_build(b),
+                      hash=b.hash,appAsarHash=b.asar,qualified=qualified(b) and st['ok'],active=bool(row))
+        if st['corrupt']:
+            status['active']=False
+            status['qualified']=False
+            status.setdefault('reason',st['reason'] or 'consent integrity error')
+        if row:
+            dep_ok,dep_info=verify_dependencies(b,row)
+            if not dep_ok:
+                return dict(status,active=False,qualified=False,reason='dependency changed',dependencyInvalidated=True)
+            if dep_info:
+                status.update(dep_info)
+        fresh=status['qualified'] and status['state'] in ('factory','grouped-base') and fresh_install(control,st)
         status['installDefault']=fresh and not status.get('backoff')
         if fresh and status.get('backoff') and not status.get('permanent'):
             status['retryDefault']=True
-        if row:
-            status['navigationPredecessors']=navigation_predecessors(
-                control.read('ledger').get('records',{}).values(),row,consent)
+        if row and status['active']:
+            records=ledger.get('records',{}) if isinstance(ledger.get('records'),dict) else {}
+            status['navigationPredecessors']=navigation_predecessors(records.values(),row,consent)
             status.update({k:row.get(k) for k in ('bridgeGen','installEventId','staleAtCommit',
                                                   'capabilities','firstLaunchConfirmed','noticeConsumed')})
-            status['lastRevokedGeneration']=consent['lastRevokedGeneration']
             status['targetPath']=str(b.target)
             status['consentPath']=str(control.root/'consent.json')
             status['disabledPaths']=[str(p/'disabled-v2') for p in (control.root,control.legacy)]
@@ -117,29 +287,110 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
     if mode in ('audit','check'):
         return audit(control)
     if mode=='retry':
+        # Note 4: never mutate state (even failure.json) on manualOnly or I/O error.
+        st=control.consent_integrity()
+        if st['io_error'] or st['manual_only']:
+            return audit(control)
         # A diagnostic retry is valid even while a transaction awaits recovery.
         with control.lock():
+            st=control.consent_integrity()
+            if st['io_error'] or st['manual_only']:
+                return audit(control)
             (control.root/'failure.json').unlink(missing_ok=True)
             sync(control.root)
             return audit(control)
-    if mode in ('revoke','revoke-revert','remove'):
+    if mode=='disable-auto':
+        require(o.get('confirm') is True and _is_int(o.get('generation')),'confirmation required')
         with control.lock():
-            generation=control.revoke()
-            if mode=='revoke':
-                return audit(control)
-            control.idle()
+            control.disable_auto(o['generation'])
+        return audit(control)
+    if mode in ('revoke','revoke-revert','remove'):
+        interactive_combo=mode=='revoke-revert' and o.get('interactive') is True
+        if interactive_combo:
+            require(o.get('confirm') is True,'confirmation required')
+            exp=validate_expect_schema(o.get('targetExpect'))
+            rev_progress={}
+            try:
+                with control.lock():
+                    control.idle()
+                    b=Build(control.app)
+                    b.check()
+                    assert_target_matches(control,b,exp)
+                    revoked_gen=control.revoke_detailed(rev_progress)
+            except Exception as exc:
+                post=audit(control)
+                raise ActionFailure(str(exc) if isinstance(exc,Incompatible) else type(exc).__name__,
+                                    revocation=_revocation_receipt(rev_progress,post)) from exc
+            # Lock #2: re-verify revoked state and exact original target before atomic revert.
+            attempt_tx_id=None
+            def record_tx(tx):
+                nonlocal attempt_tx_id
+                attempt_tx_id=tx
+            after_exp=dict(exp,generation=revoked_gen,lastRevokedGeneration=revoked_gen,
+                           activeInstallClosed=True if exp['activeInstallEventId'] is not None else None)
+            lock2_timed_out=False
+            try:
+                with control.lock():
+                    control.idle()
+                    b2=Build(control.app)
+                    b2.check()
+                    require(control.consent().get('scope')=='revoked','authorization changed')
+                    assert_target_matches(control,b2,after_exp,require_no_active=True)
+                    if b2.raw!=b2.base:
+                        token=Token(b2,'revert',b2.base,revoked_gen,GENERATOR)
+                        begin()
+                        state=control.commit(b2,'revert',b2.base,token,GENERATOR,on_tx=record_tx)
+                        require(state=='verified',state)
+            except Exception as exc:
+                msg=str(exc) if isinstance(exc,Incompatible) else type(exc).__name__
+                lock2_timed_out=(msg=='lock-timeout')
+                post=audit(control)
+                receipt=_revocation_receipt(rev_progress,post)
+                retry_of=None
+                if (not lock2_timed_out and receipt['status']=='confirmed' and receipt['ledgerClosed'] is True):
+                    retry_of=_issue_retry_of(control,exp,revoked_gen,attempt_tx_id)
+                raise ActionFailure(msg,revocation=receipt,retry_of=retry_of) from exc
+            post=audit(control)
+            return dict(post,revocationReceipt=_revocation_receipt(rev_progress,post))
+        # Independent revoke or non-interactive CLI revoke-revert/remove.
+        rev_progress={}
+        try:
+            with control.lock():
+                generation=control.revoke_detailed(rev_progress)
+                if mode=='revoke':
+                    post=audit(control)
+                    return dict(post,revocationReceipt=_revocation_receipt(rev_progress,post))
+                control.idle()
+        except Exception as exc:
+            post=audit(control)
+            raise ActionFailure(str(exc) if isinstance(exc,Incompatible) else type(exc).__name__,
+                                revocation=_revocation_receipt(rev_progress,post)) from exc
         mode='revert'
+        cli_rev_progress=rev_progress
     else:
-        generation=control.consent()['generation']
+        cli_rev_progress=None
+        st=control.consent_integrity()
+        if mode=='recover':
+            require(not st['io_error'] and not st['manual_only'],'manual recovery required')
+        elif mode!='revert':
+            require(st['ok'],'consent integrity error: revoke required')
+        generation=control.consent()['generation'] if st['consent_doc']['status'] in ('ok','missing') else None
     if mode=='recover':
         with control.lock():
+            st=control.consent_integrity()
+            require(not st['io_error'] and not st['manual_only'],'manual recovery required')
             begin()
             result=control.recover()
-            return dict(audit(control),recovery=result)
+            info=audit(control)
+            if (result=='conflict-manual-recovery' or info.get('state')=='pending-recovery' or
+                    info.get('transaction')=='conflict-manual-recovery'):
+                return dict(info,recovery=result,error=True,reason='conflict-manual-recovery')
+            return dict(info,recovery=result)
     control.idle()
     initial=mode=='install-default'
+    enable_once=mode=='enable-once'
     combined=mode=='enable-auto' or initial
-    if combined:
+    if combined or enable_once:
         mode='enable'
     require(mode in ('enable','revert','verify','coordinate','auto','grant','confirm','consume'),
             'legacy writer disabled')
@@ -152,23 +403,37 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                 b=None
             forward=control.coordinate(b)
             return dict(audit(control,b),forward=forward)
+    # B2: Strict retryOf validation BEFORE any early no-op return (rail/restore.py:180-181).
+    retry_revert=mode=='revert' and (o.get('retryRevert') is True or 'retryOf' in o)
+    interactive_revert=mode=='revert' and o.get('interactive') is True and not retry_revert and cli_rev_progress is None
+    if retry_revert:
+        require(o.get('confirm') is True,'confirmation required')
+        retry_expect=validate_expect_schema(o.get('retryOf'),'invalid retryOf')
+    elif interactive_revert:
+        require(o.get('confirm') is True,'confirmation required')
+        revert_expect=validate_expect_schema(o.get('targetExpect'))
     b=Build(control.app)
     if initial:
         require(not o.get('clearDisabled') and not o.get('upgrade') and
                 expected==b.hash and o.get('appAsarHash')==b.asar and o.get('version')==b.version and
                 audit(control,b).get('installDefault'),'default installation unavailable')
         original_instance=control.checked_instance()
-    elif combined or mode=='grant':
+    elif combined or mode=='grant' or enable_once:
         require(expected==b.hash and o.get('confirm') is True and
                 o.get('appAsarHash')==b.asar and o.get('version')==b.version and qualified(b),
                 'confirmation required')
-        if combined or 'generation' in o:
-            require(type(o.get('generation')) is int and o['generation']==generation,'authorization changed')
+        if enable_once:
+            require(not o.get('upgrade'),'confirmation required')
+            if o.get('clearDisabled') is True:
+                require(o.get('interactive') is True,'confirmation required')
+        if combined or enable_once or 'generation' in o:
+            require(_is_int(o.get('generation')) and o['generation']==generation,'authorization changed')
     if mode in ('consume','confirm','grant'):
         with control.lock():
             control.idle()
             b.check()
             if mode=='grant':
+                require(control.consent_integrity()['ok'],'consent integrity error: revoke required')
                 require(generation==control.consent()['generation'],'authorization changed')
                 control.grant(b)
                 return audit(control,b)
@@ -177,14 +442,32 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
     if o.get('appAsarHash'):
         require(o['appAsarHash']==b.asar and o.get('version')==b.version,'build changed')
     if mode=='revert':
-        if b.raw==b.base:
-            return audit(control,b)
-        token=Token(b,'revert',b.base,generation,GENERATOR)
-        with control.lock():
-            begin()
-            state=control.commit(b,'revert',b.base,token,GENERATOR)
-            require(state=='verified',state)
-        return audit(control)
+        try:
+            with control.lock():
+                control.idle()
+                b.check()
+                if retry_revert:
+                    require(control.consent().get('scope')=='revoked','authorization changed')
+                    assert_target_matches(control,b,retry_expect,require_no_active=True,label='retry target changed')
+                    generation=control.consent()['generation']
+                elif interactive_revert:
+                    assert_target_matches(control,b,revert_expect,require_no_active=True)
+                    generation=control.consent()['generation']
+                if b.raw==b.base:
+                    post=audit(control,b)
+                    return dict(post,revocationReceipt=_revocation_receipt(cli_rev_progress,post)) if cli_rev_progress else post
+                token=Token(b,'revert',b.base,generation,GENERATOR)
+                begin()
+                state=control.commit(b,'revert',b.base,token,GENERATOR)
+                require(state=='verified',state)
+        except Exception as exc:
+            if cli_rev_progress:
+                post=audit(control)
+                raise ActionFailure(str(exc) if isinstance(exc,Incompatible) else type(exc).__name__,
+                                    revocation=_revocation_receipt(cli_rev_progress,post)) from exc
+            raise
+        post=audit(control)
+        return dict(post,revocationReceipt=_revocation_receipt(cli_rev_progress,post)) if cli_rev_progress else post
     require(qualified(b),'incompatible rail structure')
     if mode=='enable' and not initial:
         require(o.get('confirm') is True,'confirmation required')
@@ -200,11 +483,21 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         missing_question=checked_chat(caps) and caps.get('nativeChatEmbed') is True and 'nativeQuestionCard' not in caps
         missing_drawer=drawer_build(b) and ('nativeChatProbe' not in caps or missing_question)
         require(not audit(control,b).get('backoff') and caps.get('navigationBridge') and (missing_owner or missing_picker or missing_reads or missing_drawer) and
-                type(o.get('generation')) is int and generation==o['generation'] and
-                not o.get('clearDisabled') and not combined,'bridge upgrade unavailable')
-    if mode=='enable' and o.get('clearDisabled') is True:
+                _is_int(o.get('generation')) and generation==o['generation'] and
+                not o.get('clearDisabled') and not combined and not enable_once,'bridge upgrade unavailable')
+    if enable_once:
+        # B1: Lock #1 verifies build/generation, persists explicit single-build revoked choice
+        # BEFORE clearing either disabled-v2 flag (never clears flags if save fails).
+        with control.lock():
+            control.idle()
+            b.check()
+            generation=control.persist_once_choice(o['generation'])
+            if o.get('clearDisabled') is True:
+                require(not control.disabled(True),'disabled-v2')
+    elif mode=='enable' and o.get('clearDisabled') is True:
         with control.lock():
             require(o.get('interactive') is True and o.get('confirm') is True and
+                    control.consent_integrity()['ok'] and
                     generation==control.consent()['generation'],'confirmation required')
             b.check()
             require(not control.disabled(True),'disabled-v2')
@@ -224,16 +517,21 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             with control.lock():
                 control.save('failure',dict(fingerprint=fingerprint(b),permanent=permanent,
                                             reason=reason,retryAt=time.time()+60))
-        raise
+        raise ActionFailure(str(error)[:512] if isinstance(error,Incompatible) else type(error).__name__,
+                            phase='preflight') from error
     if mode=='verify':
         return dict(audit(control,b),state=b.classify(control.read('ledger'),candidate),candidate=sha(candidate))
     require(len(candidate)==len(b.raw),'candidate changed')
     token=Token(b,'install',candidate,generation,GENERATOR)
+    commit_tx_id=None
+    def record_commit_tx(tx):
+        nonlocal commit_tx_id
+        commit_tx_id=tx
     with control.lock():
         begin()
         control.idle()
         b.check()
-        require(qualified(b) and not control.disabled(),'runtime or policy changed')
+        require(qualified(b) and not control.disabled() and control.consent_integrity()['ok'],'runtime or policy changed')
         if mode=='auto':
             require(control.coordinate(b),'automatic recovery paused')
         if upgrade:
@@ -259,6 +557,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                     (not missing_reads or features.get('readSync') or features.get('readSyncReason')) and
                     control.active(b) and generation==control.consent()['generation'],
                     'bridge upgrade unavailable')
+        if enable_once:
+            require(generation==control.consent()['generation'],'authorization changed')
         i=control.checked_instance() if combined else control.probe()
         # Validate consent before swapping. Publish it only after verification,
         # under the same lock, so failures and concurrent revocation win.
@@ -269,11 +569,11 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             grant=control.prepare_grant(b,i,activation='default' if initial else 'manual')
         meta.update(staleAtCommit=o.get('panels',[]),pluginInstance=dict(pluginKey=i['pluginKey'],
                     version=i['pluginVersion'],contentHash=i['pluginContentHash'],installedAt=i['installedAt']))
-        state=control.commit(b,'install',candidate,token,GENERATOR,meta)
+        state=control.commit(b,'install',candidate,token,GENERATOR,meta,on_tx=record_commit_tx)
         require(state=='verified',state)
         if combined:
             control.save('consent',grant)
-        if control.read('failure'):
+        if control.read_raw('failure')['status']=='ok':
             control.save('failure',{})
         # This optional companion has its own ledger and explicit revoke.
         # Only maintain a previously verified installation after an upgrade.
@@ -284,7 +584,7 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             except Exception as error:
                 if control.app.resolve()==APP.resolve():
                     bots_group.log(f'grouping recovery skipped: {type(error).__name__}: {error}')
-    return audit(control)
+    return dict(audit(control),commitTxId=commit_tx_id)
 
 
 def main():
@@ -308,6 +608,13 @@ def main():
         except Exception:
             info={'state':'needs-diagnostic','active':False}
         info.update(error=True,reason=str(error)[:512] if isinstance(error,Incompatible) else type(error).__name__)
+        if isinstance(error,ActionFailure):
+            if error.phase:
+                info['failurePhase']=error.phase
+            if error.revocation is not None:
+                info['revocationReceipt']=error.revocation
+            if error.retry_of is not None:
+                info['retryOf']=error.retry_of
         print(json.dumps(info,ensure_ascii=False))
         return 1
     return 0

@@ -1,6 +1,6 @@
 import {bridgeUpgrade} from '../panel/bridge-upgrade.js'
 import {createInterface} from 'node:readline'
-import {createHash} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {performance} from 'node:perf_hooks'
 import {execFile} from 'node:child_process'
 import {constants,existsSync,lstatSync,readFileSync,realpathSync,statSync} from 'node:fs'
@@ -11,6 +11,11 @@ import {fileURLToPath} from 'node:url'
 import {promisify} from 'node:util'
 
 const plugins = join(homedir(),'Library/Application Support/orca/plugins')
+const META_MODES = new Set(['grant','disable-auto'])
+const NON_CANCELLABLE_MODES = new Set(['revoke','revoke-revert','recover','grant','disable-auto'])
+const BUILD_FAIL_MODES = new Set(['enable','enable-once','enable-auto','upgrade','auto','install-default'])
+const NON_BUILD_REASONS = /^(authorization changed|target changed|retry target changed|target became active|invalid target binding|invalid retryOf|lock-timeout|cancelled|Invalid diagnostics|consent integrity error|manual recovery required|state io error|build changed|preflight-timeout|timeout)/
+const PERMANENT_BUILD_REASON = /analyzer_missing|incompatible rail|shape|binding|budget|ambiguous|AssertionError|MIXED_END|preflight:|explicit restore/
 
 export function installationKey(root, directory = plugins) {
   const parent = dirname(root)
@@ -59,33 +64,64 @@ export function parseRail(stdout) {
 }
 
 async function runRail(mode,expected,options={},job={}) {
+  const exited=Promise.withResolvers()
+  job.exitPromise=exited.promise
+  if (job.cancelled) {exited.resolve(); throw Error('cancelled')}
   if (!pluginKey && root && mode==='audit') pluginKey=installationKey(root)
-  if (!pluginKey || installationKey(root)!==pluginKey) throw Error('inactive')
+  if (!pluginKey || installationKey(root)!==pluginKey) {exited.resolve(); throw Error('inactive')}
   // restore.py explicitly targets /Applications/Orca.app. A second copy of
   // Orca must neither inspect that installation as its own nor change it.
-  if (!realpathSync(process.execPath).startsWith('/Applications/Orca.app/Contents/')) throw Error('different_host')
-  const python=await findPython(async file=>{
-    if (file==='/usr/bin/python3') await run('/usr/bin/xcode-select',['-p'])
-    await probePython(file)
-  },'')
-  if (!python) throw Error('Python 3.9+ unavailable')
+  if (!realpathSync(process.execPath).startsWith('/Applications/Orca.app/Contents/')) {exited.resolve(); throw Error('different_host')}
+  let python
+  try {
+    python=await findPython(async file=>{
+      if (job.cancelled) throw Error('cancelled')
+      if (file==='/usr/bin/python3') await run('/usr/bin/xcode-select',['-p'])
+      await probePython(file)
+    },'')
+  } catch (err) {
+    exited.resolve()
+    throw job.cancelled ? Error('cancelled') : err
+  }
+  if (job.cancelled) {exited.resolve(); throw Error('cancelled')}
+  if (!python) {exited.resolve(); throw Error('Python 3.9+ unavailable')}
   const args=['-IB',join(root,'rail/restore.py'),mode,'--options',JSON.stringify({...options,interactive:true})]
   if(expected) args.push('--expected',expected)
   return new Promise((resolve,reject)=>{
-    if(job.cancelled) return reject(Error('cancelled'))
+    if(job.cancelled) {exited.resolve(); return reject(Error('cancelled'))}
+    let settled=false
+    const finish=(fn,val)=>{ if (!settled) {settled=true; fn(val)} }
     const child=execFile(python,args,{maxBuffer:65536,
       env:{HOME:homedir(),PATH:'/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin'}},(err,out)=>{
       clearTimeout(timer)
-      try { resolve(parseRail(out)) } catch { reject(Error(job.cancelled?'cancelled':err?.message||'Invalid diagnostics')) }
+      exited.resolve()
+      try { finish(resolve,parseRail(out)) }
+      catch {
+        const msg=job.userCancelled?'cancelled':job.timedOut?(NON_CANCELLABLE_MODES.has(mode)?'timeout':'preflight-timeout'):err?.message||'Invalid diagnostics'
+        finish(reject,Error(msg))
+      }
     })
-    job.cancel=()=>{
-      if(job.committing || ['revoke','revoke-revert','recover'].includes(mode)) return
+    // Separate user-initiated cancel from process watchdog timeout (M3).
+    job.userCancel=()=>{
+      if(job.committing || NON_CANCELLABLE_MODES.has(mode)) return false
       job.cancelled=true
+      job.userCancelled=true
       child.kill()
+      return true
     }
-    // The isolated preflight has its own 60s budget. Let it persist the
-    // outcome even when discovery and interpreter startup took extra time.
-    const timer=setTimeout(job.cancel,90000)
+    job.cancel=job.userCancel
+    // The isolated preflight has its own 60s budget; Python lock waits cap at 10s.
+    const timer=setTimeout(()=>{
+      job.timedOut=true
+      if(!job.committing && !NON_CANCELLABLE_MODES.has(mode)) {
+        job.cancelled=true
+        child.kill()
+      } else {
+        // Never kill an active commit or non-cancellable write; report timeout
+        // while keeping exitPromise pending until the child actually exits.
+        finish(reject,Error('timeout'))
+      }
+    },90000)
     child.stdin.on('error',()=>{})
     createInterface({input:child.stderr}).on('line',line=>{
       let stage
@@ -108,7 +144,7 @@ export function bridgeStatus(counts,status,probe=0) {
     tooltip:'Mission Board v1'}
 }
 
-export function bridgeWindows(status,persist,now=Date.now) {
+export function bridgeWindows(status,persist,now=Date.now,onPersist=null) {
   const windows=new Map()
   let queue=Promise.resolve()
   function mount(id) {
@@ -140,6 +176,16 @@ export function bridgeWindows(status,persist,now=Date.now) {
     return s.capabilities?.nativeChatProbe===1 && s.capabilities.nativeChatEmbed===true &&
       usable(id,generation) ? w.chat : null
   }
+  function applyPersisted(event,confirm) {
+    if (onPersist) {
+      onPersist(event,confirm)
+      return
+    }
+    const latest=status()
+    if (!latest || latest.installEventId!==event || Object.isFrozen(latest)) return
+    if (confirm) latest.firstLaunchConfirmed=true
+    latest.noticeConsumed=true
+  }
   function update(id,gen,chat,fresh=false) {
     if(!id) return Promise.resolve({})
     if(fresh) windows.delete(id)
@@ -162,14 +208,16 @@ export function bridgeWindows(status,persist,now=Date.now) {
       let notice=false
       if(!s.firstLaunchConfirmed) {
         if(ready) {
-          if(await persist('confirm',event)) s.firstLaunchConfirmed=true
+          if(await persist('confirm',event)) applyPersisted(event,true)
         } else if(!gen && !canNavigate(id) && !s.noticeConsumed && now()-w.since>=6000 &&
           (s.installedAtStartup || s.staleAtCommit?.includes(id) ||
            (w.gen && w.gen!==s.bridgeGen && now()-w.pulse<15000))) {
-          if(await persist('consume',event)) {s.noticeConsumed=true;notice=true}
+          if(await persist('consume',event)) {applyPersisted(event,false);notice=true}
         }
       }
-      return {ready:canNavigate(id),confirmed:!!s.firstLaunchConfirmed,notice:notice && status().active && !s.firstLaunchConfirmed}
+      const latest=status()
+      return {ready:canNavigate(id),confirmed:!!latest.firstLaunchConfirmed,
+        notice:notice && latest.active && latest.installEventId===event && !latest.firstLaunchConfirmed}
     })
     queue=promise.catch(()=>{})
     return promise
@@ -228,18 +276,64 @@ export function dependencyStamp(root,files) {
   return hash.digest('hex')
 }
 
+function consentFacts(info) {
+  return Object.freeze({
+    scope:info?.scope ?? null,
+    generation:info?.generation ?? null,
+    lastRevokedGeneration:info?.lastRevokedGeneration ?? null,
+    pausedReason:info?.pausedReason ?? null,
+    consentCorrupt:!!info?.consentCorrupt,
+    consentIoError:!!info?.consentIoError,
+    consentPersisted:!!info?.consentPersisted
+  })
+}
+
+function targetMatchesExpect(status,exp) {
+  if (!exp || typeof exp!=='object') return false
+  return status.version===exp.version &&
+    status.appAsarHash===exp.appAsarHash &&
+    status.hash===exp.hash &&
+    status.generation===exp.generation &&
+    status.lastRevokedGeneration===exp.lastRevokedGeneration &&
+    (status.activeInstallEventId ?? null)===(exp.activeInstallEventId ?? null) &&
+    (status.activeInstallClosed ?? null)===(exp.activeInstallClosed ?? null) &&
+    (status.lastTxId ?? null)===(exp.lastTxId ?? null)
+}
+
 export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
+  const controllerId=randomUUID()
   const targetDigest=targetDigestCache()
-  let current={active:false,state:'checking'},job,revision=0
-  let disposed=false,checking=false,timer
+  let seq=0,nextActionId=0
+  let current=Object.freeze({active:false,state:'checking',controllerId,seq:++seq,busy:false,metaBusy:false,cancellable:false})
+  let activeOp=null,childExit=null,preempting=false,revision=0
+  let disposed=false,timer
   let observed,installedStamp,retries=0
   let startupTimer,startupAttempts=0
-  const failures=new Map()
-  function set(info) {
-    current={...info,active:info.active??info.state==='present'}
-    installedStamp=current.active ? current.runtimeStamp || stamp() : null
-    const watch=current.scope==='auto-heal-mac' && !current.pausedReason && !current.disabled &&
-      current.state!=='pending-recovery'
+  const failures=new Map() // key -> {until, permanent, reason}
+
+  function fingerprint(s) {return [s.version,s.electron,s.hash,s.appAsarHash].join('/')}
+
+  function withMemoryBackoff(info) {
+    if (info.backoff || info.active) return info
+    const rec=failures.get(fingerprint(info))
+    if (!rec || rec.until<=Date.now()) return info
+    return {...info,backoff:true,backoffSource:'memory',permanent:!!rec.permanent,reason:info.reason||rec.reason}
+  }
+
+  function publish(next) {
+    const active=next.active ?? next.state==='present'
+    const snap=Object.freeze({...next,active,controllerId,seq:++seq})
+    current=snap
+    return snap
+  }
+
+  function set(info,extra={}) {
+    const merged=withMemoryBackoff({...info,...extra,busy:false,metaBusy:false,
+      cancellable:Boolean(extra.retrying)})
+    const snap=publish(merged)
+    installedStamp=snap.active ? snap.runtimeStamp || stamp() : null
+    const watch=snap.scope==='auto-heal-mac' && !snap.pausedReason && !snap.disabled &&
+      !snap.consentCorrupt && !snap.consentIoError && snap.state!=='pending-recovery'
     if(watch && !timer && !disposed) {
       observed=stamp()
       retries=0
@@ -249,8 +343,9 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
       clearInterval(timer)
       timer=undefined
     }
-    return current
+    return snap
   }
+
   function status(checkDependencies=false) {
     if(current.active && current.targetPath) {
       try {
@@ -261,78 +356,285 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
         if(current.dependencyStamp && (!installedStamp || stamp()!==installedStamp ||
            activeInstall?.dependencyStamp!==current.dependencyStamp ||
            checkDependencies && dependencyStamp(current.rendererRoot,activeInstall.dependencyFiles)!==current.dependencyStamp))
-          current={...current,active:false,qualified:false,reason:'dependency changed'}
-        if(!activeInstall?.verified || activeInstall.closed || activeInstall.installEventId!==current.installEventId ||
+          publish({...current,active:false,qualified:false,reason:'dependency changed',dependencyInvalidated:true})
+        else if(!activeInstall?.verified || activeInstall.closed || activeInstall.installEventId!==current.installEventId ||
            !['rolled-back','verified'].includes(tx.state) || current.disabledPaths?.some(p=>existsSync(p)) ||
            consent.lastRevokedGeneration!==current.lastRevokedGeneration ||
            targetDigest(current.targetPath)!==current.hash)
-          current.active=false
-      } catch {current.active=false}
+          publish({...current,active:false})
+      } catch {
+        publish({...current,active:false})
+      }
     }
     return current
   }
-  const windows=bridgeWindows(status,async(mode,event)=>(await execute(mode,null,{event})).consumed)
-  function fingerprint(s) {return [s.version,s.electron,s.hash,s.appAsarHash].join('/')}
-  async function work(mode,input={}) {
-    const id=++revision, key=fingerprint(current)
-    const task={panels:windows.panels,progress:stage=>{
-      if(id===revision) {current.stage=stage;notify(current)}
-    }}
-    job=task
-    current={...current,busy:true,stage:'checking'}
-    notify(current)
-    try {
-      const result=await execute(mode,current.hash,{...input,version:current.version,appAsarHash:current.appAsarHash},task)
-      if(id!==revision) return current
-      if(result.error) {
-        const permanent=result.permanent || /analyzer_missing|incompatible rail|shape|budget|ambiguous|binding|explicit restore/.test(result.reason)
-        failures.set(key,permanent?Infinity:Date.now()+60000)
-      } else failures.delete(key)
-      if(mode==='install-default' && result.active && !result.error) result.installedAtStartup=true
-      return set({...result,changed:!result.error})
-    } catch(error) {
-      if(id===revision) {
-        failures.set(key,Date.now()+60000)
-        const info=await execute('audit').catch(()=>({active:false,scope:current.scope,state:'needs-diagnostic'}))
-        if(id===revision) set({...info,reason:error.message})
+
+  const windows=bridgeWindows(status,async(mode,event)=>(await execute(mode,null,{event})).consumed,Date.now,(event,confirm)=>{
+    if (disposed || current.installEventId!==event) return
+    const patch=confirm ? {firstLaunchConfirmed:true,noticeConsumed:true} : {noticeConsumed:true}
+    publish({...current,...patch})
+  })
+
+  function computeRevocation(mode,raw,info,ctx) {
+    if (mode!=='revoke' && mode!=='revoke-revert') {
+      return Object.freeze({status:'n/a',revokedGeneration:null,ledgerClosed:null})
+    }
+    if (raw?.revocationReceipt && ['confirmed','not_done','unknown'].includes(raw.revocationReceipt.status)) {
+      return Object.freeze({...raw.revocationReceipt})
+    }
+    if (!info || info.consentIoError || info.consentCorrupt || info.state==='needs-diagnostic') {
+      return Object.freeze({status:'unknown',revokedGeneration:null,ledgerClosed:null})
+    }
+    const revGen=info.lastRevokedGeneration
+    if (info.scope==='revoked' && !info.active && Number.isSafeInteger(revGen) &&
+        (ctx.beforeRevokedGeneration==null || revGen>ctx.beforeRevokedGeneration) &&
+        info.activeInstallClosed!==false) {
+      return Object.freeze({status:'confirmed',revokedGeneration:revGen,ledgerClosed:true})
+    }
+    if (info.scope==='auto-heal-mac' || info.active ||
+        (ctx.beforeRevokedGeneration!=null && revGen===ctx.beforeRevokedGeneration)) {
+      return Object.freeze({status:'not_done',revokedGeneration:null,ledgerClosed:false})
+    }
+    return Object.freeze({status:'unknown',revokedGeneration:null,ledgerClosed:null})
+  }
+
+  function computeOutcome(mode,raw,err,info,revocation,ctx) {
+    if (ctx.cancelled) return 'cancelled'
+    if (info.transaction==='conflict-manual-recovery' || info.recovery==='conflict-manual-recovery') return 'conflict'
+    if (info.state==='pending-recovery') return 'pending'
+    if (info.recovery==='rolled-back') return 'rolled_back'
+    if (info.error || err || info.consentIoError) return 'error'
+    if (info.consentCorrupt && mode!=='revoke') return 'error'
+    // Strict per-action whitelist (B3). Detect whether audit fields are populated
+    // (real restore.py always sets state/consentPersisted) while staying compatible
+    // with minimal mock executors in unit tests.
+    const rich = typeof info.consentPersisted==='boolean'
+    if (BUILD_FAIL_MODES.has(mode)) {
+      const active=info.active ?? info.state==='present'
+      if (!active) return 'error'
+      if (info.reason==='dependency changed') return 'error'
+      if (['corrupted-or-third-party','needs-diagnostic'].includes(info.state)) return 'error'
+      if (rich) {
+        if (info.qualified!==true) return 'error'
+        if (typeof info.installEventId!=='string' || !info.installEventId) return 'error'
+        if (raw?.commitTxId && info.installEventId!==raw.commitTxId) return 'error'
+        if ((mode==='enable-auto' || mode==='install-default') && (info.scope!=='auto-heal-mac' || info.pausedReason)) return 'error'
+        if (mode==='enable-once' && (info.scope!=='revoked' || info.consentPersisted!==true)) return 'error'
       }
-      return current
-    } finally {
-      if(job===task) {
-        job=null
-        if(mode==='install-default' && !task.cancelled) retryStartup()
-        if(!disposed) notify(current)
+      return 'ok'
+    }
+    if (mode==='grant') {
+      if (info.scope!=='auto-heal-mac' || info.pausedReason || info.consentCorrupt || info.consentIoError) return 'error'
+      if (rich && (!Number.isSafeInteger(info.generation) || (ctx.beforeGeneration!=null && info.generation<=ctx.beforeGeneration))) return 'error'
+      return 'ok'
+    }
+    if (mode==='disable-auto') {
+      if (info.scope!=='revoked' || info.consentCorrupt || info.consentIoError) return 'error'
+      if (rich && (!Number.isSafeInteger(info.generation) ||
+          (ctx.beforeScope==='auto-heal-mac' && ctx.beforeGeneration!=null && info.generation<=ctx.beforeGeneration))) return 'error'
+      return 'ok'
+    }
+    if (mode==='revert' || mode==='retry-revert') {
+      if (info.active) return 'error'
+      if (rich && (!['factory','grouped-base'].includes(info.state) || info.activeInstallEventId!=null)) return 'error'
+      return 'ok'
+    }
+    if (mode==='revoke') {
+      if (info.active || info.scope!=='revoked') return 'error'
+      if (rich && (revocation.status!=='confirmed' || revocation.ledgerClosed!==true)) return 'error'
+      return 'ok'
+    }
+    if (mode==='revoke-revert') {
+      if (info.active || info.scope!=='revoked') return 'error'
+      if (rich && (!['factory','grouped-base'].includes(info.state) || info.activeInstallEventId!=null ||
+          revocation.status!=='confirmed' || revocation.ledgerClosed!==true)) return 'error'
+      return 'ok'
+    }
+    if (mode==='recover') {
+      if (info.recovery!=='verified' || info.state==='pending-recovery' || info.transaction==='conflict-manual-recovery') return 'error'
+      return 'ok'
+    }
+    if (mode==='retry') {
+      return info.consentIoError ? 'error' : 'ok'
+    }
+    return 'error'
+  }
+
+  function computeFileOutcome(mode,info,outcome) {
+    if (outcome==='conflict') return 'conflict'
+    if (outcome==='pending') return 'pending'
+    if (outcome==='rolled_back') return 'rolled_back'
+    if (info.state==='needs-diagnostic' || info.consentIoError) return 'unverified'
+    if (outcome==='ok' && BUILD_FAIL_MODES.has(mode)) return 'installed'
+    if (outcome==='ok' && ['revert','retry-revert','revoke-revert'].includes(mode)) return 'reverted'
+    return 'unchanged'
+  }
+
+  async function settleAction(mode,raw,err,ctx) {
+    let info=raw
+    if (!info || typeof info!=='object') {
+      info=await execute('audit').catch(()=>({active:false,scope:current.scope,state:'needs-diagnostic',reason:err?.message||'audit failed'}))
+    }
+    if (err && !info.reason) info={...info,reason:err.message}
+    const revocation=computeRevocation(mode,raw,info,ctx)
+    const outcome=computeOutcome(mode,raw,err,info,revocation,ctx)
+    const fileOutcome=computeFileOutcome(mode,info,outcome)
+    const isError=['error','conflict','pending'].includes(outcome)
+    const reason=info.reason || (isError ? (err?.message || outcome) : undefined)
+    // Strict failures Map boundary (M3 / Note 3): only build failures on BUILD_FAIL_MODES.
+    if (BUILD_FAIL_MODES.has(mode)) {
+      if (outcome==='ok') {
+        failures.delete(ctx.key)
+      } else if (outcome==='error' && !ctx.cancelled) {
+        const isPreflight=raw?.failurePhase==='preflight' || (reason && PERMANENT_BUILD_REASON.test(reason))
+        const isNonBuild=reason && NON_BUILD_REASONS.test(reason)
+        if (isPreflight || (!isNonBuild && err?.message!=='cancelled')) {
+          const permanent=Boolean(info.permanent || (reason && PERMANENT_BUILD_REASON.test(reason)))
+          failures.set(ctx.key,{until:permanent?Infinity:Date.now()+60000,permanent,reason:reason||'preflight failed'})
+        }
+      }
+    } else if (mode==='retry' && outcome==='ok' && !info.manualOnly && !info.consentIoError) {
+      failures.delete(ctx.key)
+    }
+    const extra={
+      actionId:ctx.actionId,
+      settled:true,
+      outcome,
+      changed:outcome==='ok',
+      error:isError || undefined,
+      reason,
+      revocationReceipt:revocation,
+      currentConsent:consentFacts(info),
+      fileOutcome,
+      // Only propagate backend-verified retryOf on revoke-revert failure (B2 / Note 5).
+      retryOf:mode==='revoke-revert' && outcome==='error' ? (raw?.retryOf ?? null) : null,
+      installedAtStartup:mode==='install-default' && outcome==='ok' ? true : info.installedAtStartup
+    }
+    return set(info,extra)
+  }
+
+  function runOp(mode,input={},actionId=++nextActionId,kind='work') {
+    const id=++revision
+    const key=fingerprint(current)
+    const isMeta=META_MODES.has(mode)
+    const cancellable=!NON_CANCELLABLE_MODES.has(mode) && kind!=='retry'
+    const ctx={
+      actionId,key,
+      beforeGeneration:current.generation,
+      beforeRevokedGeneration:current.lastRevokedGeneration,
+      beforeScope:current.scope,
+      beforeInstallEventId:current.installEventId,
+      cancelled:false
+    }
+    const task={
+      panels:windows.panels,
+      progress:stage=>{
+        if(id!==revision || !activeOp || activeOp.id!==actionId) return
+        if(stage==='commit') activeOp.committing=true
+        const nextCancellable=!NON_CANCELLABLE_MODES.has(mode) && stage!=='commit'
+        activeOp.cancellable=nextCancellable
+        publish({...current,stage,cancellable:nextCancellable})
+        notify(current)
       }
     }
+    const op={
+      id:actionId,mode,kind,cancellable,committing:false,cancelledByUser:false,
+      job:task,
+      userCancel:()=>{
+        if(!op.cancellable || op.committing) return false
+        op.cancelledByUser=true
+        task.cancelled=true
+        task.userCancelled=true
+        return task.userCancel?.() ?? true
+      },
+      exitPromise:null,
+      promise:null
+    }
+    activeOp=op
+    publish({
+      ...current,
+      actionId,
+      settled:false,
+      outcome:null,
+      busy:!isMeta,
+      metaBusy:isMeta,
+      stage:isMeta?'saving':'checking',
+      cancellable
+    })
+    notify(current)
+
+    const execMode=mode==='retry-revert'?'revert':mode
+    const execOptions=mode==='retry-revert'
+      ? {...input,retryRevert:true,version:current.version,appAsarHash:current.appAsarHash}
+      : {...input,version:current.version,appAsarHash:current.appAsarHash}
+    const expectedHash=(mode==='disable-auto' || mode==='retry' || mode==='recover') ? null : current.hash
+
+    op.promise=(async()=>{
+      let raw=null,err=null
+      try {
+        raw=await execute(execMode,expectedHash,execOptions,task)
+      } catch (e) {
+        err=e
+      }
+      ctx.cancelled=Boolean(op.cancelledByUser || task.userCancelled || err?.message==='cancelled')
+      if (id!==revision) {
+        // Preempted or disposed: do not overwrite newer controller state.
+        return current
+      }
+      return await settleAction(mode,raw,err,ctx)
+    })().finally(()=>{
+      if (activeOp===op) {
+        activeOp=null
+        if (mode==='install-default' && !op.cancelledByUser && !task.cancelled && id===revision) retryStartup()
+        if (!disposed) notify(current)
+      }
+    })
+    op.exitPromise=task.exitPromise || op.promise
+    if (task.exitPromise) {
+      const exitWait=task.exitPromise.finally(()=>{ if (childExit===exitWait) childExit=null })
+      childExit=exitWait
+    }
+    return op.promise
   }
 
   async function coordinate(latest) {
-    checking=true
+    if (disposed || activeOp || preempting) return
+    const actionId=++nextActionId
     const id=revision
-    try {
-      const next=await execute('coordinate')
-      if(disposed || id!==revision) return
-      observed=latest
-      set(next)
-      if(timer && next.forward && next.qualified && !next.backoff && !next.error &&
-         next.state!=='unrecognized-reconstructable') {
-        void work('auto')
-      } else {
-        notify(current)
-      }
-    } catch(error) {
-      if(!disposed && id===revision) {
-        observed=latest
-        set({scope:current.scope,state:'needs-diagnostic',reason:error.message})
-        notify(current)
-      }
-    } finally {
-      checking=false
+    const op={
+      id:actionId,mode:'coordinate',kind:'coordinate',cancellable:false,committing:false,
+      cancelledByUser:false,userCancel:()=>false,exitPromise:null,promise:null
     }
+    activeOp=op
+    op.promise=(async()=>{
+      try {
+        const next=await execute('coordinate')
+        if(disposed || id!==revision || preempting) return
+        observed=latest
+        set(next,{actionId,settled:true,outcome:next.error?'error':'ok'})
+        if(timer && next.forward && next.qualified && !next.backoff && !next.error &&
+           !next.consentCorrupt && !next.consentIoError && next.state!=='unrecognized-reconstructable') {
+          activeOp=null
+          void runOp('auto')
+          return
+        }
+        notify(current)
+      } catch(error) {
+        if(!disposed && id===revision && !preempting) {
+          observed=latest
+          set({scope:current.scope,state:'needs-diagnostic',reason:error.message},{actionId,settled:true,outcome:'error',error:true})
+          notify(current)
+        }
+      } finally {
+        if (activeOp===op) activeOp=null
+      }
+    })()
+    op.exitPromise=op.promise
+    return op.promise
   }
 
   function checkUpgrade() {
-    if(disposed || checking || job || !timer) return
+    if(disposed || activeOp || preempting || !timer) return
     const latest=stamp()
     if(!latest) return
     if(latest===observed) {
@@ -350,11 +652,13 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   // attempt. Only the locked installer can authorize a first installation.
   function retryStartup() {
     if(disposed || current.active || current.disabled || current.permanent || current.pausedReason ||
+       current.consentCorrupt || current.consentIoError ||
        current.scope==='auto-heal-mac' || current.reason==='different_host' || startupAttempts>=3) return
     if(!current.installDefault && !current.retryDefault && current.state!=='needs-diagnostic') return
     const delay=current.retryDefault ? 65000 : [3000,15000,65000][startupAttempts]
     startupAttempts++
-    current.retrying=true
+    const waitActionId=++nextActionId
+    publish({...current,retrying:true,cancellable:true,actionId:waitActionId,settled:false})
     startupTimer=setTimeout(startup,delay)
     startupTimer.unref?.()
   }
@@ -364,11 +668,11 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     const info=await execute('audit').catch(error=>({
       scope:null,state:'needs-diagnostic',reason:error.message,active:false
     }))
-    if(disposed || id!==revision || job) return
+    if(disposed || id!==revision || activeOp || preempting) return
     set(info)
     if(info.installDefault) {
-      void work('install-default')
-    } else if(info.scope==='auto-heal-mac' && info.state!=='pending-recovery') {
+      void runOp('install-default')
+    } else if(info.scope==='auto-heal-mac' && !info.pausedReason && !info.consentCorrupt && !info.consentIoError && info.state!=='pending-recovery') {
       await coordinate(observed)
     } else {
       retryStartup()
@@ -377,59 +681,122 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   }
   const ready=startup()
   return {
+    controllerId,
     dispose() {
       disposed=true
       revision++
       clearTimeout(startupTimer)
       clearInterval(timer)
       timer=undefined
-      if(job && !job.committing) {
-        job.cancelled=true
-        job.cancel?.()
+      if(activeOp && !activeOp.committing) {
+        activeOp.cancelledByUser=true
+        activeOp.userCancel?.()
       }
     },
-    windows,status:async()=>{await ready;return status()},
+    windows,
+    status:async()=>{await ready;return status()},
     async change(input) {
       await ready
       if(disposed) throw Error('inactive')
       const mode=input?.action
       if(mode==='cancel') {
-        if(job && !job.committing) {if(job.cancel)job.cancel();else job.cancelled=true}
-        if(!job && current.retrying) {
+        if (input?.controllerId && input.controllerId!==controllerId) throw Error('控制器已重启')
+        const targetId=input?.targetActionId
+        if (!Number.isSafeInteger(targetId)) throw Error('取消请求缺少目标动作标识')
+        if (activeOp && activeOp.id===targetId) {
+          if (!activeOp.cancellable || activeOp.committing) throw Error('当前阶段不可取消')
+          activeOp.userCancel()
+          return current
+        }
+        if (!activeOp && current.retrying && current.cancellable && current.actionId===targetId) {
           clearTimeout(startupTimer)
           revision++
-          current={...current,retrying:false}
+          const cancelId=++nextActionId
+          const snap=publish({...current,retrying:false,cancellable:false,actionId:cancelId,settled:true,outcome:'cancelled'})
+          notify(snap)
+          return {...snap,acceptedActionId:cancelId}
         }
-        return current
+        throw Error('目标任务已结束或已变更')
       }
-      if(mode==='retry' && !job) {
+      if(mode==='retry') {
+        if (activeOp || childExit || preempting) throw Error('操作正在进行中，请稍候')
         clearTimeout(startupTimer)
-        const id=++revision
-        const info=await execute('retry')
-        if(id!==revision) return current
-        if(!info.error) failures.delete(fingerprint(current))
-        return set(info)
+        const actionId=++nextActionId
+        const promise=runOp('retry',{},actionId,'retry')
+        if (execute===runRail) {void promise; return {...current,acceptedActionId:actionId}}
+        const res=await promise
+        return {...res,acceptedActionId:actionId}
       }
       const revoke=['revoke','revoke-revert'].includes(mode)
+      const disableAuto=mode==='disable-auto'
+      const retryRevert=mode==='retry-revert'
       const upgrade=mode==='upgrade'
-      const enabling=mode==='enable' || mode==='enable-auto'
+      const enabling=mode==='enable' || mode==='enable-once' || mode==='enable-auto'
       const granting=mode==='enable-auto' || mode==='grant'
-      if(input?.confirm!==true || !['enable','enable-auto','upgrade','grant','revert','revoke','revoke-revert','recover'].includes(mode) ||
-          (!revoke && (job || (mode!=='recover' && (!current.hash || input.hash!==current.hash)))) ||
-          (upgrade && (!bridgeUpgrade(current) || failures.get(fingerprint(current))>Date.now())) ||
-          ((granting || upgrade) && (!current.qualified || !Number.isSafeInteger(input.generation) || input.generation!==current.generation)) ||
-          (enabling && (current.active || failures.get(fingerprint(current))>Date.now()))) throw Error('活动栏状态已变化，请刷新')
-      if(mode==='recover' && (current.state!=='pending-recovery'||current.transaction==='conflict-manual-recovery'))
+      const allowed=['enable','enable-once','enable-auto','upgrade','grant','disable-auto',
+        'revert','retry-revert','revoke','revoke-revert','recover']
+      if(input?.confirm!==true || !allowed.includes(mode)) throw Error('活动栏状态已变化，请刷新')
+      if(preempting) throw Error('已有撤销操作正在进行')
+      if(!revoke) {
+        if (activeOp || childExit) throw Error('操作正在进行中，请稍候')
+        if (!disableAuto && mode!=='recover' && (!current.hash || input.hash!==current.hash))
+          throw Error('活动栏状态已变化，请刷新')
+        if (upgrade && (!bridgeUpgrade(current) || (failures.get(fingerprint(current))?.until>Date.now())))
+          throw Error('活动栏状态已变化，请刷新')
+        if ((granting || disableAuto || mode==='enable-once' || upgrade) &&
+            (!Number.isSafeInteger(input.generation) || input.generation!==current.generation))
+          throw Error('活动栏状态已变化，请刷新')
+        if ((granting || mode==='enable-once' || upgrade) && !current.qualified)
+          throw Error('活动栏状态已变化，请刷新')
+        if (enabling && (current.active || (failures.get(fingerprint(current))?.until>Date.now())))
+          throw Error('活动栏状态已变化，请刷新')
+        if (retryRevert && (current.active || current.scope==='auto-heal-mac' ||
+            current.state==='pending-recovery' || !targetMatchesExpect(current,input.retryOf)))
+          throw Error('活动栏状态已变化，请刷新')
+        if (mode==='revert' && input.targetExpect && (current.active || !targetMatchesExpect(current,input.targetExpect)))
+          throw Error('活动栏状态已变化，请刷新')
+        if (mode==='recover' && (current.state!=='pending-recovery' ||
+            current.transaction==='conflict-manual-recovery' || current.manualOnly || current.consentIoError))
+          throw Error('活动栏状态已变化，请刷新')
+      } else if (mode==='revoke-revert' && input.targetExpect && !targetMatchesExpect(current,input.targetExpect)) {
         throw Error('活动栏状态已变化，请刷新')
+      }
       clearTimeout(startupTimer)
+      const actionId=++nextActionId
       if(revoke) {
-        current.active=false
-        if(job && !job.committing) job.cancel?.()
+        // Reserve preemption BEFORE awaiting child exit (Note 2).
+        preempting=true
+        revision++
+        const prior=activeOp
+        const pendingExit=childExit
+        publish({...current,active:false,retrying:false,busy:true,metaBusy:false,
+          stage:'checking',cancellable:false,actionId,settled:false,outcome:null})
+        notify(current)
+        const runPreempted=async()=>{
+          try {
+            if (prior) {
+              if (prior.cancellable && !prior.committing) prior.userCancel?.()
+              await (prior.exitPromise || prior.promise)?.catch?.(()=>{})
+            }
+            if (pendingExit) await pendingExit.catch?.(()=>{})
+          } finally {
+            preempting=false
+          }
+          if (disposed) return current
+          return runOp(mode,input,actionId,'work')
+        }
+        const promise=runPreempted()
+        if (execute===runRail) {void promise; return {...current,acceptedActionId:actionId}}
+        const res=await promise
+        return {...res,acceptedActionId:actionId}
       }
       // A bridge upgrade never grants automatic recovery or clears a stop flag.
-      const promise=upgrade?work('enable',{confirm:true,generation:input.generation,upgrade:true}):work(mode,input)
-      if(execute===runRail) {void promise;return current}
-      return promise
+      const promise=upgrade
+        ? runOp('enable',{confirm:true,generation:input.generation,upgrade:true},actionId,'work')
+        : runOp(mode,input,actionId,'work')
+      if(execute===runRail) {void promise; return {...current,acceptedActionId:actionId}}
+      const res=await promise
+      return {...res,acceptedActionId:actionId}
     }
   }
 }

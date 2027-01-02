@@ -1223,7 +1223,7 @@ document.addEventListener('click',event=>{
   if (event.composedPath().includes($('issues')) || event.composedPath().includes($('issueToggle'))) return
   if (!$('issues').hidden) showIssues(false)
   // React may already have replaced the clicked SVG when the event bubbles.
-  if (event.composedPath().some(node=>node.matches?.('#drawer,.card,#sidebar,button,input,select,label,dialog'))) return
+  if (event.composedPath().some(node=>node.matches?.('#drawer,#railOffer,.card,#sidebar,button,input,select,label,dialog'))) return
   closeDetail()
 })
 $('wide').hidden = editor
@@ -1269,12 +1269,23 @@ let probing=false,freshDocument=true
 async function probeBridge() {
   if(probing) return
   probing=true
+  const reqInstall=board?.rail?.installEventId ?? null
+  const reqGen=board?.rail?.bridgeGen ?? null
   try {
     const waiting=editor && detail && !detail.ticket && !detail.retriedDrawer && selected?.lane==='needs' &&
       !selected.number && selected.canReply && !chat.readOnly() ? detail : null
     const result=await request('probeBridge',{fresh:freshDocument,waitingDrawer:!!waiting})
     freshDocument=false
     displayReload(result?.reloadEvent,result?.ready)
+    const curInstall=board?.rail?.installEventId ?? null
+    const curGen=board?.rail?.bridgeGen ?? null
+    if (curInstall===reqInstall && curGen===reqGen) {
+      const drawerReady=waiting ? !!result?.drawerReady : (chat.native() ? true : 'unprobed')
+      displayRail.setWindowState?.({probed:true,ready:!!result?.ready,drawerReady,
+        reloadEvent:result?.reloadEvent ?? null,installEventId:reqInstall,bridgeGen:reqGen,at:Date.now()})
+    } else {
+      displayRail.setWindowState?.(null)
+    }
     if (result?.ready) chat.resume()
     if (waiting && detail===waiting && result?.drawerReady) {
       waiting.drawerReady=true
@@ -1284,7 +1295,9 @@ async function probeBridge() {
       lastReady=!!result?.ready
       if(board) void fetchBoard()
     }
-  } catch {} finally {probing=false}
+  } catch {
+    displayRail.setWindowState?.(null)
+  } finally {probing=false}
 }
 void probeBridge()
 setInterval(probeBridge,5000)

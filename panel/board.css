@@ -812,19 +812,26 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 .chat-document .html-preview {padding:12px;max-height:320px;overflow:auto;background:white;color:#222}
 .chat-document [hidden] {display:none!important}
 
-#railOffer {flex:none;padding:9px var(--gutter);background:var(--selection);border-top:1px solid var(--line);font-size:12px;max-height:50vh;overflow:auto}
+#railOffer {flex:none;flex-direction:column;align-items:stretch;gap:8px;padding:9px var(--gutter);background:var(--selection);border-top:1px solid var(--line);font-size:12px;max-height:50vh;overflow:auto}
+#railHead {align-items:flex-start;justify-content:space-between;flex-wrap:nowrap;gap:10px}
 #railSummary {flex:1 1 240px;line-height:1.6;overflow-wrap:anywhere}
 #railSummary:empty {display:none}
-#railClose {margin-left:auto}
+#railClose {flex:none;margin-left:auto;border:0;font-size:16px;line-height:1;padding:2px 6px;color:var(--sub)}
 #railOffer button {max-width:100%;white-space:normal}
-#railMore {min-width:0}
-#railRecovery {margin:4px 0 8px}
-#railAuto {margin-bottom:8px}
-#railMain:not(:has(> button:not([hidden]))) {display:none}
-#railMore summary {cursor:pointer;color:var(--blue);padding:5px 0}
-#railMore[open] {flex-basis:100%;order:1}
-#railNote {color:var(--copy);line-height:1.6;margin-bottom:8px;overflow-wrap:anywhere}
-#railClose {border:0;font-size:16px;color:var(--sub)}
+#railControls {gap:8px 10px}
+#railControls:not(:has(> :not([hidden]))) {display:none}
+#railOffer .rail-check {display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--fg);font-size:12px;line-height:1.45;user-select:none}
+#railOffer .rail-check input {margin:0;flex:none;cursor:pointer}
+#railOffer .rail-check input[role="switch"] {appearance:none;-webkit-appearance:none;width:30px;height:17px;border-radius:999px;background:var(--line);border:1px solid color-mix(in srgb,var(--sub) 35%,var(--line));position:relative;transition:background .15s,border-color .15s}
+#railOffer .rail-check input[role="switch"]::after {content:"";position:absolute;top:1px;left:1px;width:13px;height:13px;border-radius:50%;background:var(--card);box-shadow:0 1px 2px #0003;transition:transform .15s}
+#railOffer .rail-check input[role="switch"]:checked {background:var(--ink);border-color:var(--ink)}
+#railOffer .rail-check input[role="switch"]:checked::after {transform:translateX(13px)}
+#railOffer .rail-check input:disabled {opacity:.55;cursor:wait}
+#railDiag {min-width:0}
+#railDiag summary {cursor:pointer;color:var(--blue);padding:2px 0;font-size:12px}
+#railNote {color:var(--copy);line-height:1.6;margin:6px 0 8px;overflow-wrap:anywhere}
+#railDiagActions {gap:8px}
+#railDiagActions:not(:has(> :not([hidden]))) {display:none}
 #railToggle {color:var(--copy);background:var(--muted);font-weight:550}
 #railToggle::after {content:"▾";margin-left:5px}
 #railToggle[aria-expanded=true]::after {content:"▴"}

@@ -29,14 +29,14 @@ export default function activate(orca) {
   const refresh = () => schedule.refresh()
   let probe=0
   const rail = railController(undefined,status=>{
-    if(!status.busy) {
+    if(!status.busy && !status.metaBusy) {
       const result=status.active ? 'active' : status.retrying ? 'retrying' : 'inactive'
       console.info('看板入口安装',result,status.state,status.transaction || '-',
         status.capabilities?.navigationBridge===true,status.scope || '-',
         status.reason?.split('\n')[0].slice(0,100) || '-')
     }
     orca.panels.post('rail-progress',status)
-    if(!status.busy) void refresh()
+    if(!status.busy && !status.metaBusy) void refresh()
   })
   const reload=windowReload(rail.windows.reloadEvent)
   disposeBoard = () => {

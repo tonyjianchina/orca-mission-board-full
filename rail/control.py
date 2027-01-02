@@ -23,10 +23,27 @@ POLICY=('machineId','pluginKey','publisher','sourceKind','sourceOrigin','capabil
 INSTANCE=('pluginVersion','pluginContentHash','installedAt')
 
 
+def _is_int(value):
+    return type(value) is int
+
+
 def semver(value):
     require(isinstance(value,str) and re.fullmatch(r'(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}',value),
             'uncertain version')
     return tuple(map(int,value.split('.')))
+
+
+def valid_build_record(value):
+    if not isinstance(value,dict):
+        return False
+    asar,version=value.get('appAsarHash'),value.get('orcaVersion')
+    if not (isinstance(asar,str) and asar and isinstance(version,str)):
+        return False
+    try:
+        semver(version)
+        return True
+    except Incompatible:
+        return False
 
 
 def instance():
@@ -98,8 +115,8 @@ def digest(path):
 
 
 def valid_generation(c,n):
-    return (type(n) is int and type(c.get('lastRevokedGeneration')) is int and
-            type(c.get('generation')) is int and 0<=c['lastRevokedGeneration']<=n<=c['generation'])
+    return (isinstance(c,dict) and _is_int(n) and _is_int(c.get('lastRevokedGeneration')) and
+            _is_int(c.get('generation')) and 0<=c['lastRevokedGeneration']<=n<=c['generation'])
 
 
 def newer(a,b):
@@ -123,7 +140,7 @@ def authorized(t,c):
     a=t.get('authorizedCommit') or {}
     n=a.get('consentGeneration')
     valid=(valid_generation(c,n) if t['direction']=='install' else
-           t['direction']=='revert' and type(n) is int and n==c.get('generation'))
+           t['direction']=='revert' and _is_int(n) and isinstance(c,dict) and n==c.get('generation'))
     return (valid and bool(a.get('requestId')) and
             a.get('action')==('enable' if t['direction']=='install' else 'revert') and
             a.get('observedRawHash')==t['beforeHash'] and a.get('candidateDigest')==t['afterHash']
@@ -141,25 +158,50 @@ class Control:
                 'isolate app and state together')
 
     @contextmanager
-    def lock(self):
+    def lock(self,timeout=10.0):
         self.root.mkdir(0o700,parents=True,exist_ok=True)
         require(not self.locked and self.root.resolve()==self.root,'unsafe state')
         self.root.chmod(0o700)
         with (self.root/'rail.lock').open('a') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
+            deadline=time.monotonic()+timeout
+            while True:
+                try:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    require(time.monotonic()<deadline,'lock-timeout')
+                    time.sleep(0.025)
             self.locked=True
             try:
                 yield
             finally:
                 self.locked=False
 
-    def read(self,key):
+    def read_raw(self,key):
+        path=self.root/(key+'.json')
         try:
-            return json.loads((self.root/(key+'.json')).read_bytes())
+            raw=path.read_bytes()
         except FileNotFoundError:
-            return {}
+            return dict(status='missing',data=None,error=None)
+        except OSError as exc:
+            return dict(status='io_error',data=None,error=str(exc))
+        try:
+            data=json.loads(raw)
+        except (ValueError,UnicodeDecodeError) as exc:
+            return dict(status='corrupt',data=None,error=str(exc))
+        if not isinstance(data,dict):
+            return dict(status='corrupt',data=None,error='not object')
+        return dict(status='ok',data=data,error=None)
 
-    def save(self,key,value):
+    def read(self,key):
+        doc=self.read_raw(key)
+        if doc['status']=='ok':
+            return doc['data']
+        if doc['status']=='missing':
+            return {}
+        raise Incompatible(f"{key} {doc['status']}: {doc['error'] or 'unreadable'}")
+
+    def save(self,key,value,on_replace=None):
         require(self.locked,'lock required')
         value['updatedAt']=time.time()
         with tempfile.NamedTemporaryFile(dir=self.root,delete=False) as f:
@@ -167,10 +209,97 @@ class Control:
             f.flush()
             os.fsync(f.fileno())
         os.replace(f.name,self.root/(key+'.json'))
+        if on_replace:
+            on_replace()
         sync(self.root)
 
+    def consent_integrity(self):
+        c_doc=self.read_raw('consent')
+        l_doc=self.read_raw('ledger')
+        t_doc=self.read_raw('transaction')
+        for name,doc in (('consent',c_doc),('ledger',l_doc),('transaction',t_doc)):
+            if doc['status']=='io_error':
+                return dict(ok=False,file_missing=c_doc['status']=='missing',corrupt=False,io_error=True,
+                            recoverable_by_revoke=False,manual_only=True,pending=False,
+                            bad_ledger_keys=[],reason=f'{name} unreadable: {doc["error"]}',
+                            consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
+        t_state=t_doc['data'].get('state') if t_doc['status']=='ok' else None
+        is_pending=t_state in PENDING
+        if t_doc['status']=='corrupt' or l_doc['status']=='corrupt':
+            bad='transaction' if t_doc['status']=='corrupt' else 'ledger'
+            return dict(ok=False,file_missing=c_doc['status']=='missing',corrupt=True,io_error=False,
+                        recoverable_by_revoke=False,manual_only=True,pending=is_pending,
+                        bad_ledger_keys=[],reason=f'{bad} corrupted',
+                        consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
+        ledger=l_doc['data'] or {}
+        records=ledger.get('records')
+        if records is not None and not isinstance(records,dict):
+            return dict(ok=False,file_missing=c_doc['status']=='missing',corrupt=True,io_error=False,
+                        recoverable_by_revoke=False,manual_only=True,pending=is_pending,
+                        bad_ledger_keys=[],reason='ledger records corrupted',
+                        consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
+        records=records or {}
+        active_row=ledger.get('activeInstall')
+        if active_row is not None and not isinstance(active_row,dict):
+            return dict(ok=False,file_missing=c_doc['status']=='missing',corrupt=True,io_error=False,
+                        recoverable_by_revoke=False,manual_only=True,pending=is_pending,
+                        bad_ledger_keys=[],reason='activeInstall corrupted',
+                        consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
+        for key,row in records.items():
+            if not isinstance(row,dict):
+                return dict(ok=False,file_missing=c_doc['status']=='missing',corrupt=True,io_error=False,
+                            recoverable_by_revoke=False,manual_only=True,pending=is_pending,
+                            bad_ledger_keys=[],reason=f'ledger record {key} corrupted',
+                            consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
+        consent_corrupt=False
+        reason=None
+        c=c_doc['data'] if c_doc['status']=='ok' else None
+        if c_doc['status']=='corrupt':
+            consent_corrupt=True
+            reason='consent corrupted'
+        elif c_doc['status']=='ok':
+            gen=c.get('generation')
+            rev=c.get('lastRevokedGeneration')
+            schema=c.get('schemaVersion')
+            if not (_is_int(schema) and schema==1 and c.get('scope') in ('revoked','auto-heal-mac') and
+                    _is_int(gen) and gen>=0 and _is_int(rev) and 0<=rev<=gen):
+                consent_corrupt=True
+                reason='consent integrity error'
+        bad_ledger_keys=[]
+        future_row=False
+        def check_row(key,row):
+            nonlocal future_row
+            if row.get('closed'):
+                return
+            is_unclosed_active=(key=='__active__') or (row.get('verified') is True)
+            if not is_unclosed_active:
+                return
+            k=row.get('consentGeneration')
+            if not (_is_int(k) and k>=0):
+                bad_ledger_keys.append(key)
+            elif c_doc['status']=='ok' and not consent_corrupt and k>c['generation']:
+                future_row=True
+        if active_row is not None:
+            check_row('__active__',active_row)
+        for key,row in records.items():
+            check_row(key,row)
+        if future_row:
+            consent_corrupt=True
+            reason=reason or 'consent integrity error'
+        if bad_ledger_keys:
+            reason=reason or 'ledger consentGeneration invalid'
+        corrupt=consent_corrupt or bool(bad_ledger_keys)
+        manual_only=bool(is_pending and corrupt)
+        recoverable=bool(corrupt and not manual_only)
+        return dict(ok=not corrupt,file_missing=c_doc['status']=='missing',corrupt=corrupt,io_error=False,
+                    recoverable_by_revoke=recoverable,manual_only=manual_only,pending=is_pending,
+                    bad_ledger_keys=bad_ledger_keys,reason=reason,
+                    consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
+
     def idle(self):
-        require(self.read('transaction').get('state') not in PENDING,'pending-recovery')
+        t_doc=self.read_raw('transaction')
+        require(t_doc['status'] in ('ok','missing'),'transaction unreadable')
+        require((t_doc['data'] or {}).get('state') not in PENDING,'pending-recovery')
 
     def disabled(self,clear=False):
         paths=[p/'disabled-v2' for p in (self.root,self.legacy)]
@@ -182,24 +311,112 @@ class Control:
         return any(os.path.lexists(p) for p in paths)
 
     def consent(self):
-        c=self.read('consent')
-        if not c:
+        c_doc=self.read_raw('consent')
+        if c_doc['status']=='ok':
+            return c_doc['data']
+        if c_doc['status']=='missing':
             # A lost consent file cannot retroactively prove an old grant.
-            old=self.read('ledger').get('records',{})
-            n=max([v['consentGeneration']+1 for v in old.values()]+[0])
-            c=dict(schemaVersion=1,scope='revoked',generation=n,lastRevokedGeneration=n)
-        return c
+            l_doc=self.read_raw('ledger')
+            old=(l_doc['data'] or {}).get('records') if l_doc['status']=='ok' else None
+            vals=[]
+            if isinstance(old,dict):
+                for row in old.values():
+                    if isinstance(row,dict) and _is_int(row.get('consentGeneration')) and row['consentGeneration']>=0:
+                        vals.append(row['consentGeneration']+1)
+            n=max(vals+[0])
+            return dict(schemaVersion=1,scope='revoked',generation=n,lastRevokedGeneration=n)
+        raise Incompatible(f"consent {c_doc['status']}")
+
+    def revoke_detailed(self,progress=None):
+        require(self.locked,'lock required')
+        st=self.consent_integrity()
+        require(not st['io_error'],'state io error')
+        require(not st['manual_only'],'manual recovery required')
+        if st['corrupt']:
+            require(st['recoverable_by_revoke'],'manual recovery required')
+        c_raw=st['consent_doc']['data'] if st['consent_doc']['status']=='ok' else None
+        ledger=dict(st['ledger_doc']['data'] or {}) if st['ledger_doc']['status']=='ok' else {}
+        records=ledger.get('records') if isinstance(ledger.get('records'),dict) else {}
+        active_row=ledger.get('activeInstall') if isinstance(ledger.get('activeInstall'),dict) else None
+        all_rows=list(records.values())+([active_row] if active_row is not None else [])
+        k_max=max([r['consentGeneration'] for r in all_rows
+                   if isinstance(r,dict) and _is_int(r.get('consentGeneration')) and r['consentGeneration']>=0]+[0])
+        c_gen=c_raw['generation'] if isinstance(c_raw,dict) and _is_int(c_raw.get('generation')) and c_raw['generation']>=0 else 0
+        c_rev=c_raw['lastRevokedGeneration'] if isinstance(c_raw,dict) and _is_int(c_raw.get('lastRevokedGeneration')) and c_raw['lastRevokedGeneration']>=0 else 0
+        n=max(c_gen,c_rev,k_max)+1
+        if progress is not None:
+            progress.update(generation=n,consent_replaced=False,consent_synced=False,ledger_closed=False)
+        if st['ok'] and isinstance(c_raw,dict):
+            next_c=dict(c_raw)
+            next_c.update(schemaVersion=1,scope='revoked',generation=n,lastRevokedGeneration=n,
+                          pausedReason=None,revokedAt=time.time())
+        else:
+            next_c=dict(schemaVersion=1,scope='revoked',generation=n,lastRevokedGeneration=n,
+                        pausedReason=None,revokedAt=time.time())
+            if isinstance(c_raw,dict):
+                for key in ('baselineBuild','lastAppliedBuild'):
+                    if valid_build_record(c_raw.get(key)):
+                        next_c[key]=c_raw[key]
+        def mark_replaced():
+            if progress is not None:
+                progress['consent_replaced']=True
+        self.save('consent',next_c,on_replace=mark_replaced)
+        if progress is not None:
+            progress['consent_synced']=True
+        ledger_dirty=False
+        if active_row is not None and not active_row.get('closed'):
+            active_row['closed']=True
+            ledger['activeInstall']=active_row
+            ledger_dirty=True
+        for key in st['bad_ledger_keys']:
+            if key=='__active__':
+                if active_row is not None:
+                    active_row['closed']=True
+                    active_row['quarantinedReason']='invalid_consent_generation'
+                    ledger['activeInstall']=active_row
+                    ledger_dirty=True
+            elif key in records and isinstance(records[key],dict):
+                records[key]['closed']=True
+                records[key]['quarantinedReason']='invalid_consent_generation'
+                ledger_dirty=True
+        if ledger_dirty:
+            self.save('ledger',ledger)
+        if progress is not None:
+            progress['ledger_closed']=True
+        return n
 
     def revoke(self):
+        return self.revoke_detailed()
+
+    def disable_auto(self,expected_generation):
+        require(self.locked,'lock required')
+        self.idle()
+        st=self.consent_integrity()
+        require(st['ok'],'consent integrity error: revoke required')
         c=self.consent()
-        n=max(c.get('generation',0),c.get('lastRevokedGeneration',0))+1
-        c.update(scope='revoked',generation=n,lastRevokedGeneration=n,revokedAt=time.time())
+        require(_is_int(expected_generation) and expected_generation==c['generation'],'authorization changed')
+        if st['file_missing'] or c.get('scope')!='auto-heal-mac':
+            return c
+        c=dict(c)
+        c.update(scope='revoked',generation=c['generation']+1,pausedReason=None,autoDisabledAt=time.time())
         self.save('consent',c)
-        ledger=self.read('ledger')
-        if ledger.get('activeInstall'):
-            ledger['activeInstall']['closed']=True
-            self.save('ledger',ledger)
-        return n
+        return c
+
+    def persist_once_choice(self,expected_generation):
+        require(self.locked,'lock required')
+        self.idle()
+        st=self.consent_integrity()
+        require(st['ok'],'consent integrity error: revoke required')
+        c=self.consent()
+        require(_is_int(expected_generation) and expected_generation==c['generation'],'authorization changed')
+        if st['file_missing'] or c.get('scope')=='auto-heal-mac':
+            n=c['generation']+1
+            c=dict(c)
+            c.update(schemaVersion=1,scope='revoked',generation=n,
+                     lastRevokedGeneration=n if st['file_missing'] else c['lastRevokedGeneration'],
+                     pausedReason=None,autoDisabledAt=time.time())
+            self.save('consent',c)
+        return c['generation']
 
     def checked_instance(self):
         i=self.probe()
@@ -208,6 +425,7 @@ class Control:
         return i
 
     def grant(self,b):
+        require(self.consent_integrity()['ok'],'consent integrity error: revoke required')
         i=self.checked_instance()
         c=self.prepare_grant(b,i)
         self.save('consent',c)
@@ -216,19 +434,23 @@ class Control:
     def prepare_grant(self,b,i,activation='manual'):
         require(self.locked,'lock required')
         self.idle()
-        c=self.consent()
+        require(self.consent_integrity()['ok'],'consent integrity error: revoke required')
+        c=dict(self.consent())
         require(valid_generation(c,c['generation']),'revoke first')
         build=b.build()
         require(all(build.values()),'baseline required')
         highest=c.get('lastAppliedBuild')
-        if not highest or newer(build,highest):
+        if not valid_build_record(highest) or newer(build,highest):
             highest=build
-        c.update(**i,scope='auto-heal-mac',activation=activation,baselineBuild=build,lastAppliedBuild=highest,
-                 generation=c['generation']+1,pausedReason=None)
+        c.update(**i,schemaVersion=1,scope='auto-heal-mac',activation=activation,baselineBuild=build,
+                 lastAppliedBuild=highest,generation=c['generation']+1,pausedReason=None)
         return c
 
     def coordinate(self,b):
         require(self.locked,'lock required')
+        st=self.consent_integrity()
+        if not st['ok']:
+            return False
         c=self.consent()
         if c.get('scope')!='auto-heal-mac' or c.get('pausedReason') is not None:
             return False
@@ -238,7 +460,7 @@ class Control:
             require(valid_generation(c,c['generation']) and c['schemaVersion']==1 and
                     all(i[k]==c[k] for k in POLICY),'policy changed')
             for key in ('baselineBuild','lastAppliedBuild'):
-                require(c[key]['appAsarHash'] and semver(c[key]['orcaVersion']),'baseline missing')
+                require(valid_build_record(c.get(key)),'baseline missing')
             require(not newer(c['baselineBuild'],c['lastAppliedBuild']),'invalid high water')
             if any(c[k]!=i[k] for k in INSTANCE):
                 require(semver(i['pluginVersion'])>semver(c['pluginVersion']),'plugin reinstalled or downgraded')
@@ -250,14 +472,25 @@ class Control:
             self.save('consent',c)
             return False
 
-    def active(self,b):
-        row=self.read('ledger').get('activeInstall')
-        if (b.matches(row) and not self.disabled() and not row.get('closed') and
-            valid_generation(self.read('consent'),row.get('consentGeneration')) and
-            self.read('transaction').get('state') not in PENDING):
+    def matched_install(self,b):
+        st=self.consent_integrity()
+        if not st['ok'] or st['file_missing']:
+            return None
+        row=(st['ledger_doc']['data'] or {}).get('activeInstall') if st['ledger_doc']['status']=='ok' else None
+        c=st['consent_doc']['data']
+        t_state=(st['tx_doc']['data'] or {}).get('state') if st['tx_doc']['status']=='ok' else None
+        if (isinstance(row,dict) and b.matches(row) and not self.disabled() and not row.get('closed') and
+            valid_generation(c,row.get('consentGeneration')) and t_state not in PENDING):
             return row
+        return None
+
+    def active(self,b):
+        return self.matched_install(b)
 
     def event(self,b,event,confirm):
+        st=self.consent_integrity()
+        if not st['ok']:
+            return False
         ledger=self.read('ledger')
         row=self.active(b)
         if not row or not event or row.get('installEventId')!=event or row['firstLaunchConfirmed']:
@@ -271,14 +504,23 @@ class Control:
         self.save('ledger',ledger)
         return True
 
-    def commit(self,b,direction,data,token,generator,meta=None,hook=lambda _:None):
+    def commit(self,b,direction,data,token,generator,meta=None,hook=lambda _:None,on_tx=None):
         proof=token.consume()
         self.idle()
         require(direction in ('install','revert') and len(data)==len(b.raw),'invalid action')
+        st=self.consent_integrity()
+        require(not st['io_error'],'state io error')
+        if direction=='install':
+            require(st['ok'],'consent integrity error: revoke required')
+        else:
+            require(st['ledger_doc']['status'] in ('ok','missing') and st['tx_doc']['status'] in ('ok','missing') and
+                    st['consent_doc']['status'] in ('ok','missing'),'consent integrity error: revoke required')
         c=self.consent()
-        if not self.read('consent'):
+        if st['file_missing']:
             self.save('consent',c)
         tx=uuid4().hex
+        if on_tx:
+            on_tx(tx)
         backups=self.root/'backups'
         backups.mkdir(0o700,exist_ok=True)
         require(backups.resolve()==backups,'unsafe backup')
@@ -339,7 +581,7 @@ class Control:
         self.save('ledger',ledger)
         hook('ledger')
         c=self.consent()
-        if t['direction']=='install' and c['scope']=='auto-heal-mac' and c.get('lastAppliedBuild'):
+        if t['direction']=='install' and c['scope']=='auto-heal-mac' and valid_build_record(c.get('lastAppliedBuild')):
             if newer(t,c['lastAppliedBuild']):
                 c.update(lastAppliedBuild={k:t[k] for k in ('orcaVersion','appAsarHash')},lastAppliedTxId=tx)
                 self.save('consent',c)
@@ -347,7 +589,11 @@ class Control:
 
     def recover(self,hook=lambda _:None):
         require(self.locked,'lock required')
-        t=self.read('transaction')
+        st=self.consent_integrity()
+        require(not st['io_error'],'state io error')
+        t_doc=st['tx_doc']
+        require(t_doc['status'] in ('ok','missing'),'transaction corrupted')
+        t=t_doc['data'] or {}
         state=t.get('state')
         if state in ('verified','rolled-back'):
             # Crash after the durable terminal record and before unlink.
@@ -361,6 +607,12 @@ class Control:
             return state
         if state not in ('prepared','swapped'):
             return state
+        if t.get('direction')=='revert':
+            require(not st['manual_only'] or (st['consent_doc']['status'] in ('ok','missing') and
+                    st['ledger_doc']['status'] in ('ok','missing') and
+                    _is_int((st['consent_doc']['data'] or {}).get('generation'))),'manual recovery required')
+        else:
+            require(st['ok'] and not st['manual_only'],'manual recovery required')
         tx=t['txId']
         before,after=t['beforeHash'],t['afterHash']
         try:
@@ -398,7 +650,7 @@ class Control:
             b.check()
         except (OSError,KeyError,ValueError,Incompatible):
             return self.conflict(t)
-        ok=authorized(t,self.read('consent'))
+        ok=authorized(t,st['consent_doc']['data'] if st['consent_doc']['status']=='ok' else {})
         if t['direction']=='revert':
             if after!=t['userBaseHash'] or not ok:
                 return self.conflict(t)

@@ -357,3 +357,37 @@ test('a same-version replacement invalidates a checked native grant without runn
     assert(!(await rail.status()).active)
   }
 })
+
+test('frozen snapshots publish new seq on confirm/consume and ignore stale writes after install replacement',async()=>{
+  let time=0,seq=1
+  let current=Object.freeze({active:true,bridgeGen:gen,installEventId:'ev1',staleAtCommit:['A'],
+    capabilities:{navigationBridge:true},seq})
+  let gate=Promise.withResolvers()
+  const events=[]
+  const api=bridgeWindows(()=>current,async(mode,event)=>{
+    events.push([mode,event])
+    if (mode==='consume') await gate.promise
+    return true
+  },()=>time,(event,confirm)=>{
+    if (current.installEventId!==event) return
+    current=Object.freeze({...current,seq:++seq,
+      ...(confirm?{firstLaunchConfirmed:true,noticeConsumed:true}:{noticeConsumed:true})})
+  })
+  // Consume on frozen snapshot -> install replaced mid-await -> stale write discarded!
+  await api.update('A')
+  time+=6000
+  const pending=api.update('A')
+  current=Object.freeze({active:true,bridgeGen:gen,installEventId:'ev2',staleAtCommit:[],
+    capabilities:{navigationBridge:true},seq:++seq})
+  gate.resolve()
+  const res=await pending
+  assert.equal(res.notice,false)
+  assert.equal(current.noticeConsumed,undefined)
+  // Confirm on frozen snapshot publishes new seq cleanly without TypeError.
+  const seqBefore=current.seq
+  await api.update('A',gen)
+  assert.equal(current.firstLaunchConfirmed,true)
+  assert.equal(current.noticeConsumed,true)
+  assert(current.seq>seqBefore)
+  assert.deepEqual(events,[['consume','ev1'],['confirm','ev2']])
+})

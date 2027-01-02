@@ -291,6 +291,26 @@ test('installation replacement, bad feed, pane or host change invalidates an exi
   }
 })
 
+test('metaBusy during grant/disable-auto keeps Window B native chat renewal intact while build busy or revoke invalidates it',async t=>{
+  const h=fixture(t)
+  const panelB={...panel,id:'panel-B'}
+  const d=await h.load(undefined,panelB)
+  const input={ticket:d.ticket,cycle:1,generation}
+  assert.equal(h.exec('drawerPrepare',input,panelB),true)
+  assert.ok(await h.exec('claimDrawer',{...input,phase:'mount'},panelB))
+  // Simulate Window A running grant / disable-auto (metaBusy=true, busy=false).
+  h.status.metaBusy=true
+  h.status.busy=false
+  assert.equal(await h.exec('claimDrawer',{...input,phase:'renew'},panelB),true)
+  h.bridge.authorize(h.board.rows[0],d,panelB)
+  // Contrast: real build busy or revocation immediately invalidates Window B.
+  h.status.metaBusy=false
+  h.status.busy=true
+  assert.equal(await h.exec('claimDrawer',{...input,phase:'renew'},panelB),null)
+  assert.equal(h.events.at(-1).data.phase,'invalid')
+  assert.throws(()=>h.bridge.authorize(h.board.rows[0],d,panelB))
+})
+
 test('an item changing chats or live panes cannot inherit an old read at the same timestamp',()=>{
   const row=sample()
   row.id='local/item/same'

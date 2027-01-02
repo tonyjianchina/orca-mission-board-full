@@ -1079,3 +1079,61 @@ test('中文界面主对话卡片与右栏标题统一带 Bot 前缀，底部元
   assert.equal($('title').textContent,'【OPC 经营看板】-主对话')
   $('close').click()
 })
+
+test('点击设置条与诊断信息标题不会关闭右栏或清空草稿，Escape 先关闭设置条且焦点回到顶栏',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[{
+    id:'local/item/r1',host:'local',lane:'needs',at:now,source:'bot',botId:'bot1',owner:'Bot1',
+    title:'请审批方案',canReply:true,session:'s1',number:101,
+    question:{revision:'rev1',event:'e1',available:true,choices:[{question:'是否同意',multi:false,replies:[{label:'同意'},{label:'暂缓'}]}]}
+  }]
+  const rail={
+    version:'1.4.329',electron:'45.8.2',state:'recorded-installed',hash:'H1',appAsarHash:'ASAR',
+    active:true,qualified:true,scope:'auto-heal-mac',generation:3,lastRevokedGeneration:1,
+    consentPersisted:true,activeInstallEventId:'e'.repeat(32),activeInstallClosed:false,lastTxId:'t'.repeat(32),
+    installEventId:'e'.repeat(32),bridgeGen:'0123456789ab',
+    capabilities:{navigationBridge:true,ownerWindow:true,readSync:true,nativePicker:true,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true}
+  }
+  const events=new Map()
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name) {
+      if (name==='snapshot') return {...summary({hosts:[host],rows,at:now,problems:[]},{}),rail}
+      if (name==='detail') return {
+        at:now,lane:'needs',roundId:null,revision:'rev1',event:'e1',available:true,
+        choices:rows[0].question.choices,receipts:{},access:'ok'
+      }
+      if (name==='probeBridge') return {ready:true,reloadEvent:null}
+      if (name==='railChange') return {...rail,scope:'revoked',generation:4,outcome:'ok',changed:true}
+      return true
+    }
+  }}
+  await import('./board.js?m4-rail-bubble')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  document.querySelector('.card[data-row-id="local/item/r1"] .title').click()
+  for (let i=0;i<200 && $('drawer').hidden;i++) await delay(5)
+  assert.ok(!$('drawer').hidden)
+  $('reply').value='保留这份草稿'
+  $('reply').dispatchEvent(new window.Event('input'))
+
+  // Open #railOffer, click real <summary>, #railNote, #railSummary, and switch -> drawer & draft MUST survive!
+  $('railToggle').click()
+  assert.ok(!$('railOffer').hidden)
+  $('railDiag').querySelector('summary').click()
+  $('railNote').click()
+  $('railSummary').click()
+  assert.ok(!$('drawer').hidden)
+  assert.equal($('reply').value,'保留这份草稿')
+
+  // Escape inside #railOffer closes #railOffer only, returns focus to #railToggle, keeps #drawer open!
+  $('railAutoToggle').focus()
+  $('railAutoToggle').dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+  assert.ok($('railOffer').hidden)
+  assert.ok(!$('drawer').hidden)
+  assert.equal($('reply').value,'保留这份草稿')
+  assert.equal(document.activeElement,$('railToggle'))
+  $('close').click()
+})

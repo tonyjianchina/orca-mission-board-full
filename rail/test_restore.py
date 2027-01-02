@@ -138,6 +138,26 @@ class PureFixture(Fixture):
             self.assertTrue(self.ctrl.disabled())
             self.assertFalse(self.ctrl.disabled(True))
 
+    def test_lock_timeout_raises_cleanly(self):
+        import fcntl
+        self.ctrl.root.mkdir(parents=True,exist_ok=True)
+        with (self.ctrl.root/'rail.lock').open('a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaisesRegex(Incompatible,'lock-timeout'):
+                with self.ctrl.lock(timeout=0.08):
+                    pass
+
+    def test_audit_reports_stable_identity_and_integrity_fields(self):
+        info=audit(self.ctrl)
+        self.assertFalse(info['consentPersisted'])
+        self.assertFalse(info['consentCorrupt'])
+        self.assertFalse(info['consentIoError'])
+        self.assertFalse(info['manualOnly'])
+        self.assertEqual(info['generation'],0)
+        self.assertEqual(info['lastRevokedGeneration'],0)
+        self.assertIsNone(info['activeInstallEventId'])
+        self.assertIsNone(info['activeInstallClosed'])
+
     def test_registered(self):
         for prefix in ('4b9fd5f5117b','59d1ecc84679','104c6294338d'):
             self.assertTrue(any(h.startswith(prefix) for h in LEGACY_RAIL))

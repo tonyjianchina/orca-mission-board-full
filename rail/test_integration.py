@@ -62,6 +62,17 @@ class MacClone(unittest.TestCase):
             for mode,expected in [('consume',True),('consume',False),('confirm',True),('consume',False)]:
                 self.assertEqual(action(lab,mode,options=options)['consumed'],expected)
             self.assertTrue(action(lab,'audit')['firstLaunchConfirmed'])
+            # Verify disable-auto keeps target bytes, active sidebar & bridgeGen intact, then re-grant works.
+            disabled_auto=action(lab,'disable-auto',options=dict(confirm=True,generation=installed['generation']))
+            self.assertTrue(disabled_auto['active'])
+            self.assertEqual(disabled_auto['scope'],'revoked')
+            self.assertEqual(disabled_auto['bridgeGen'],installed['bridgeGen'])
+            self.assertEqual(disabled_auto['installEventId'],installed['installEventId'])
+            self.assertEqual(Build(app).raw,expected_bytes)
+            regranted=action(lab,'grant',disabled_auto['hash'],dict(confirm=True,generation=disabled_auto['generation'],
+                version=disabled_auto['version'],appAsarHash=disabled_auto['appAsarHash']))
+            self.assertTrue(regranted['active'] and regranted['scope']=='auto-heal-mac')
+            self.assertEqual(regranted['bridgeGen'],installed['bridgeGen'])
             restored=action(lab,'revoke-revert',installed['hash'])
             self.assertEqual(restored['state'],'factory' if source.base==source.factory else 'grouped-base')
             self.assertFalse(restored['active'])

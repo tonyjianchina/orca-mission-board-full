@@ -113,8 +113,12 @@ test('升级检查期间撤销或停用，看板丢弃迟到的恢复结果',asy
     stamp='326'
     t.mock.timers.tick(120000)
     if(stop==='dispose') rail.dispose()
-    else await rail.change({action:'revoke',confirm:true})
-    finish({...grant,forward:true})
+    else {
+      const pendingRevoke=rail.change({action:'revoke',confirm:true})
+      finish({...grant,forward:true})
+      await pendingRevoke
+    }
+    if(stop==='dispose') finish({...grant,forward:true})
     await settle()
     assert.equal(calls.filter(mode=>mode==='coordinate').length,2)
     assert.ok(!calls.includes('auto'))
@@ -187,7 +191,11 @@ test('首次安装遇到授权落盘延迟会复查，撤销或停用后不会�
     await rail.status()
     await settle()
     if(stop==='dispose') rail.dispose()
-    if(['cancel','revoke'].includes(stop)) await rail.change({action:stop,confirm:true})
+    if(stop==='revoke') await rail.change({action:'revoke',confirm:true})
+    if(stop==='cancel') {
+      const st=await rail.status()
+      await rail.change({action:'cancel',targetActionId:st.actionId,controllerId:st.controllerId})
+    }
     for(let i=0;i<5;i++) {
       t.mock.timers.tick(66000)
       await settle()
@@ -279,4 +287,85 @@ test('upgrading a verified earlier bridge is explicit and preserves recovery pre
     assert.equal((await rail.status()).scope,scope)
     await assert.rejects(rail.change({...upgrade,hash:'B'}))
   }
+})
+
+test('disable-auto stops 60s polling while keeping active install and metaBusy separated from busy',async t=>{
+  t.mock.timers.enable({apis:['setInterval']})
+  const seen=[]
+  const calls=[]
+  let stamp='329'
+  const gate=Promise.withResolvers()
+  const base={scope:'auto-heal-mac',state:'recorded-installed',version:'1.4.329',hash:'H',
+    appAsarHash:'asar',qualified:true,active:true,generation:3,lastRevokedGeneration:0,
+    consentPersisted:true,bridgeGen:'0123456789ab',installEventId:'e'.repeat(32)}
+  const rail=railController(async(mode,hash,opts)=>{
+    calls.push({mode,hash,opts})
+    if (mode==='audit' || mode==='coordinate') return base
+    if (mode==='disable-auto') {
+      await gate.promise
+      return {...base,scope:'revoked',generation:4}
+    }
+    return base
+  },s=>seen.push(s),()=>stamp)
+  t.after(()=>rail.dispose())
+  await rail.status()
+  // Wrong generation, boolean generation, missing confirm rejected.
+  for (const bad of [{action:'disable-auto',confirm:true,generation:2},{action:'disable-auto',confirm:true,generation:true},
+    {action:'disable-auto',confirm:false,generation:3}])
+    await assert.rejects(rail.change(bad))
+  const pending=rail.change({action:'disable-auto',confirm:true,generation:3})
+  const mid=seen.at(-1)
+  assert.equal(mid.metaBusy,true)
+  assert.equal(mid.busy,false)
+  assert.equal(mid.cancellable,false)
+  assert.equal(mid.active,true)
+  // Cannot cancel non-cancellable disable-auto.
+  await assert.rejects(rail.change({action:'cancel',targetActionId:mid.actionId,controllerId:mid.controllerId}))
+  gate.resolve()
+  const done=await pending
+  assert.equal(done.outcome,'ok')
+  assert.equal(done.scope,'revoked')
+  assert.equal(done.active,true)
+  assert.equal(done.generation,4)
+  assert(done.seq>mid.seq)
+  // Advancing stamp & 60s timer must NOT trigger coordinate or auto.
+  const countBefore=calls.length
+  stamp='330'
+  t.mock.timers.tick(120000)
+  await settle()
+  assert.equal(calls.length,countBefore)
+})
+
+test('cancel binds controllerId and targetActionId, and grant/disable-auto do not clear build failures',async t=>{
+  let gate=Promise.withResolvers()
+  const base={scope:'revoked',state:'factory',version:'1.4.329',hash:'H',appAsarHash:'asar',
+    qualified:true,active:false,generation:1,lastRevokedGeneration:0,consentPersisted:true}
+  let state={...base}
+  const rail=railController(async(mode)=>{
+    if (mode==='audit') return state
+    if (mode==='enable-once') {
+      await gate.promise
+      return {...state,error:true,failurePhase:'preflight',reason:'preflight: shape mismatch',permanent:true}
+    }
+    if (mode==='grant') return {...state,scope:'auto-heal-mac',generation:2}
+    if (mode==='retry') return state
+    return state
+  })
+  t.after(()=>rail.dispose())
+  await rail.status()
+  const run=rail.change({action:'enable-once',confirm:true,hash:'H',generation:1,clearDisabled:true})
+  const cur=await rail.status()
+  assert.equal(cur.cancellable,true)
+  await assert.rejects(rail.change({action:'cancel',targetActionId:cur.actionId+99,controllerId:cur.controllerId}))
+  await assert.rejects(rail.change({action:'cancel',targetActionId:cur.actionId,controllerId:'wrong-controller'}))
+  gate.resolve()
+  const failed=await run
+  assert.equal(failed.outcome,'error')
+  assert.equal((await rail.status()).backoff,true)
+  assert.equal((await rail.status()).backoffSource,'memory')
+  // Grant does NOT clear build failure cache; explicit retry DOES.
+  await rail.change({action:'grant',confirm:true,hash:'H',generation:1})
+  assert.equal((await rail.status()).backoff,true)
+  await rail.change({action:'retry'})
+  assert.equal((await rail.status()).backoff,undefined)
 })
