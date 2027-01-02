@@ -1,3 +1,19 @@
+# v1.7.19
+
+- 在看板顶部点「开启左侧入口」并确认，即可添加入口。升级后自动恢复可在「更多设置」中单独授权。
+- 修复「待我处理」右栏漏显示当前问题、选项和自定义回答入口的问题。窗口连接就绪后会重新检查，旧入口需要重载时会给出提示。
+- 无法确认唯一会话时，看板会刷新并重试一次校验。若仍未通过，会用中文或英文说明原因和处理方法。目标或问题变化时暂停发送，不会自动重发消息。
+- 自动恢复未开启时，设置里只说明开启后的作用。已开启和已暂停的状态仍会显示。
+
+本版不增加权限。启用或更新原生入口会备份并修改 Orca.app，严格签名校验会失败。卸载前请先选择「撤销并还原」。
+
+- Choose **Enable sidebar button** at the top of the board and confirm. You can authorize automatic recovery after upgrades separately in **More settings**.
+- Fixed a missing question, options and custom answer field in the **Needs review** drawer. The board checks again when the window connects and prompts you to reload an outdated integration.
+- If the board cannot verify a unique chat, it refreshes and retries verification once. If that fails, it explains why and what to do in English or Chinese. A change of chat or question blocks sending. Messages are never resent automatically.
+- When automatic recovery is off, settings explain what it does without repeating its status. The on and paused states remain visible.
+
+No new permissions are required. Enabling or updating the native integration backs up and modifies Orca.app, which invalidates strict signature verification. Choose **Revoke and restore** before uninstalling.
+
 # v1.7.18
 
 - 默认卡片改用 12 px 标题和 11 px 正文，缩小段间留白，方便在同一屏浏览更多任务。标题仍可显示三行，任务说明和进展各保留两行。

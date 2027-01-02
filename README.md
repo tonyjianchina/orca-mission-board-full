@@ -6,6 +6,13 @@ Find the tasks that need you across paired Macs. Review a bot question, reply in
 
 ![Mission Board with sample projects and tasks across three Macs](assets/cover.png)
 
+## What’s new in v1.7.19
+
+- Choose **Enable sidebar button** at the top of the board and confirm. You can authorize automatic recovery after upgrades separately in **More settings**.
+- Fixed a missing question, options and custom answer field in the **Needs review** drawer. The board checks again when the window connects and prompts you to reload an outdated integration.
+- If the board cannot verify a unique chat, it refreshes and retries verification once. If that fails, it explains why and what to do in English or Chinese. A change of chat or question blocks sending. Messages are never resent automatically.
+- When automatic recovery is off, settings explain what it does without repeating its status. The on and paused states remain visible.
+
 ## Get started
 
 **On first run, after compatibility checks, Mission Board backs up and modifies the Orca.app renderer to enable the activity bar button, exact navigation and automatic recovery. This causes strict signature verification to fail.**
