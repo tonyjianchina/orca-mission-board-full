@@ -1964,7 +1964,10 @@ test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确�
   }
   assert.equal(receiptStore.confirmedCount(),5,'all five confirmed scopes protected under partial snapshot')
   partial=false
+  await events.get('updated')()
+  assert.ok(document.querySelector('.card[data-row-id="local/item/cap-acc"]'),'complete snapshot restores 103')
   await openById(extra.id)
+  assert.equal($('choices').querySelector('.guide').textContent,'已回复','106 remains accepted after recovery')
   assert.equal($('choices').querySelector('.option').disabled,true,'new partial-snapshot confirmation persists')
   assert.equal(receiptStore.confirmedCount(),3,'complete snapshot allows obsolete history to be pruned')
 
