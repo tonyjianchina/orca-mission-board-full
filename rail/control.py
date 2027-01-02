@@ -19,6 +19,7 @@ HOME=Path.home()/'Library/Application Support/orca'
 STATE=HOME/'mission-board/rail-state'
 LEGACY=Path.home()/'Documents/备份/Orca/mission-board'
 PENDING={'prepared','swapped','conflict-manual-recovery'}
+VALID_TX_STATES={'prepared','swapped','verified','rolled-back','conflict-manual-recovery'}
 POLICY=('machineId','pluginKey','publisher','sourceKind','sourceOrigin','capabilityHash','policyVersion')
 INSTANCE=('pluginVersion','pluginContentHash','installedAt')
 
@@ -213,34 +214,75 @@ class Control:
             on_replace()
         sync(self.root)
 
+    def _validate_transaction(self,t_doc):
+        if t_doc['status']=='missing':
+            return dict(valid=True,pending=False,state=None,reason=None)
+        if t_doc['status']!='ok':
+            return dict(valid=False,pending=False,state=None,reason='transaction corrupted')
+        tx=t_doc['data']
+        state=tx.get('state')
+        if not isinstance(state,str) or state not in VALID_TX_STATES:
+            return dict(valid=False,pending=False,state=None,reason='transaction state corrupted')
+        tx_id=tx.get('txId')
+        if not isinstance(tx_id,str) or not re.fullmatch('[a-f0-9]{32}',tx_id):
+            return dict(valid=False,pending=False,state=None,reason='transaction id corrupted')
+        direction=tx.get('direction')
+        # Every state is persisted from the same prepared record. Check the
+        # shape before even terminal cleanup can dereference paths or receipts.
+        required=('targetPath','targetFile','backupPath','stagedName','rollbackStagedName',
+                  'orcaVersion','appAsarHash','generatorVersion','beforeHash','afterHash','userBaseHash')
+        proof=tx.get('authorizedCommit')
+        if (direction not in ('install','revert') or
+                not all(isinstance(tx.get(k),str) and tx[k] and '\x00' not in tx[k] for k in required) or
+                not isinstance(tx.get('meta'),dict) or not isinstance(proof,dict) or
+                not _is_int(proof.get('consentGeneration')) or proof['consentGeneration']<0 or
+                not all(isinstance(proof.get(k),str) and proof[k] for k in
+                        ('requestId','action','observedRawHash','candidateDigest','orcaVersion',
+                         'appAsarHash','targetFile','generatorVersion')) or
+                (direction=='install' and not (isinstance(tx.get('bridgeGen'),str) and tx['bridgeGen'])) or
+                tx['stagedName']!='.mission-board-'+tx_id or tx['rollbackStagedName']!='.mission-board-rb-'+tx_id or
+                not Path(tx['targetPath']).is_absolute() or not Path(tx['backupPath']).is_absolute() or
+                not all(re.fullmatch('[0-9a-f]{64}',tx[k]) for k in ('beforeHash','afterHash','userBaseHash')) or
+                (state=='rolled-back' and not tx.get('noSwap') and
+                 tx.get('forwardVerified') not in (tx['beforeHash'],tx['afterHash'])) or
+                (state=='swapped' and tx.get('forwardVerified')!=tx['beforeHash']) or
+                (state=='verified' and not tx.get('noSwap') and tx.get('forwardVerified')!=tx['beforeHash']) or
+                ('noSwap' in tx and (tx['noSwap'] is not True or tx['beforeHash']!=tx['afterHash']))):
+            return dict(valid=False,pending=False,state=None,reason='transaction evidence corrupted')
+        return dict(valid=True,pending=state in PENDING,state=state,reason=None)
+
     def consent_integrity(self):
         c_doc=self.read_raw('consent')
         l_doc=self.read_raw('ledger')
         t_doc=self.read_raw('transaction')
-        def fail(corrupt,io_error,reason,pending=False,manual_only=True,recoverable=False,offline_revert=False,bad_keys=None):
+        def fail(corrupt,io_error,reason,pending=False,manual_only=True,recoverable=False,
+                 offline_revert=False,only_missing_r=False,tx_corrupt=False,ledger_corrupt=False,bad_keys=None):
             return dict(ok=False,file_missing=c_doc['status']=='missing',corrupt=corrupt,io_error=io_error,
                         recoverable_by_revoke=recoverable,manual_only=manual_only,pending=pending,
-                        offline_revert_allowed=offline_revert,bad_ledger_keys=bad_keys or [],reason=reason,
+                        offline_revert_allowed=offline_revert,only_missing_r=only_missing_r,
+                        tx_corrupt=tx_corrupt,ledger_corrupt=ledger_corrupt,
+                        bad_ledger_keys=bad_keys or [],reason=reason,
                         consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
         for name,doc in (('consent',c_doc),('ledger',l_doc),('transaction',t_doc)):
             if doc['status']=='io_error':
                 return fail(False,True,f'{name} unreadable: {doc["error"]}')
-        t_state=t_doc['data'].get('state') if t_doc['status']=='ok' else None
-        is_pending=t_state in PENDING
-        if t_doc['status']=='corrupt' or l_doc['status']=='corrupt':
-            bad='transaction' if t_doc['status']=='corrupt' else 'ledger'
-            return fail(True,False,f'{bad} corrupted',pending=is_pending)
+        tx_info=self._validate_transaction(t_doc)
+        is_pending=tx_info['pending']
+        if not tx_info['valid']:
+            return fail(True,False,tx_info['reason'] or 'transaction corrupted',pending=False,tx_corrupt=True)
+        if l_doc['status']=='corrupt':
+            return fail(True,False,'ledger corrupted',pending=is_pending,ledger_corrupt=True)
         ledger=l_doc['data'] or {}
         # Item 01 (P0): explicit `records: null` or non-dict records MUST be manualOnly, never treated as missing.
         if 'records' in ledger and not isinstance(ledger['records'],dict):
-            return fail(True,False,'ledger records corrupted',pending=is_pending)
+            return fail(True,False,'ledger records corrupted',pending=is_pending,ledger_corrupt=True)
         records=ledger.get('records',{})
         if 'activeInstall' in ledger and not isinstance(ledger['activeInstall'],dict):
-            return fail(True,False,'activeInstall corrupted',pending=is_pending)
+            return fail(True,False,'activeInstall corrupted',pending=is_pending,ledger_corrupt=True)
         active_row=ledger.get('activeInstall')
         for key,row in records.items():
             if not isinstance(row,dict):
-                return fail(True,False,f'ledger record {key} corrupted',pending=is_pending)
+                return fail(True,False,f'ledger record {key} corrupted',pending=is_pending,ledger_corrupt=True)
         # Item 02: detect unexplainable conflict between activeInstall and matching records entry.
         if active_row is not None:
             aid=active_row.get('txId') or active_row.get('installEventId')
@@ -248,28 +290,31 @@ class Control:
                 hist=records[aid]
                 if (hist.get('consentGeneration')!=active_row.get('consentGeneration') or
                         hist.get('afterHash')!=active_row.get('afterHash')):
-                    return fail(True,False,'ledger activeInstall conflict',pending=is_pending)
+                    return fail(True,False,'ledger activeInstall conflict',pending=is_pending,ledger_corrupt=True)
         consent_corrupt=False
-        offline_revert_allowed=False
-        reason=None
+        only_missing_r=False
+        reasons=[]
         c=c_doc['data'] if c_doc['status']=='ok' else None
+        readable_gen=None
         if c_doc['status']=='corrupt':
             consent_corrupt=True
-            reason='consent corrupted'
+            reasons.append('consent corrupted')
         elif c_doc['status']=='ok':
             gen=c.get('generation')
             rev=c.get('lastRevokedGeneration')
             schema=c.get('schemaVersion')
+            if _is_int(gen) and gen>=0:
+                readable_gen=gen
             if not (_is_int(schema) and schema==1 and c.get('scope') in ('revoked','auto-heal-mac') and
                     _is_int(gen) and gen>=0 and _is_int(rev) and 0<=rev<=gen):
                 consent_corrupt=True
-                reason='consent integrity error'
-                # Narrow CLI offline-revert exemption (Item 10): ONLY when ledger/tx are healthy,
-                # not pending, consent is a dict with valid int generation and ONLY lastRevokedGeneration is missing.
-                if (not is_pending and _is_int(schema) and schema==1 and
+                reasons.append('consent integrity error')
+                # Item 10: Track whether missing lastRevokedGeneration is the SOLE consent defect;
+                # independent G vs K checks below still run and veto offline_revert_allowed if any K > G.
+                if (_is_int(schema) and schema==1 and
                         c.get('scope') in ('revoked','auto-heal-mac') and
                         _is_int(gen) and gen>=0 and 'lastRevokedGeneration' not in c):
-                    offline_revert_allowed=True
+                    only_missing_r=True
         bad_ledger_keys=[]
         future_row=False
         def check_row(key,row):
@@ -282,7 +327,7 @@ class Control:
             k=row.get('consentGeneration')
             if not (_is_int(k) and k>=0):
                 bad_ledger_keys.append(key)
-            elif c_doc['status']=='ok' and not consent_corrupt and k>c['generation']:
+            elif readable_gen is not None and k>readable_gen:
                 future_row=True
         if active_row is not None:
             check_row('__active__',active_row)
@@ -290,24 +335,28 @@ class Control:
             check_row(key,row)
         if future_row:
             consent_corrupt=True
-            offline_revert_allowed=False
-            reason=reason or 'consent integrity error'
+            only_missing_r=False
+            reasons.append('ledger consentGeneration exceeds generation')
         if bad_ledger_keys:
-            offline_revert_allowed=False
-            reason=reason or 'ledger consentGeneration invalid'
+            only_missing_r=False
+            reasons.append('ledger consentGeneration invalid')
         corrupt=consent_corrupt or bool(bad_ledger_keys)
         manual_only=bool(is_pending and corrupt)
         recoverable=bool(corrupt and not manual_only)
+        reason='; '.join(dict.fromkeys(reasons)) if reasons else None
         return dict(ok=not corrupt,file_missing=c_doc['status']=='missing',corrupt=corrupt,io_error=False,
                     recoverable_by_revoke=recoverable,manual_only=manual_only,pending=is_pending,
-                    offline_revert_allowed=bool(offline_revert_allowed and not bad_ledger_keys),
+                    offline_revert_allowed=bool(only_missing_r and not is_pending),
+                    only_missing_r=bool(only_missing_r),tx_corrupt=False,ledger_corrupt=False,
                     bad_ledger_keys=bad_ledger_keys,reason=reason,
                     consent_doc=c_doc,ledger_doc=l_doc,tx_doc=t_doc)
 
     def idle(self):
         t_doc=self.read_raw('transaction')
         require(t_doc['status'] in ('ok','missing'),'transaction unreadable')
-        require((t_doc['data'] or {}).get('state') not in PENDING,'pending-recovery')
+        tx_info=self._validate_transaction(t_doc)
+        require(tx_info['valid'],'manual recovery required')
+        require(not tx_info['pending'],'pending-recovery')
 
     def disabled(self,clear=False):
         paths=[p/'disabled-v2' for p in (self.root,self.legacy)]
@@ -486,15 +535,16 @@ class Control:
             self.save('consent',c)
             return False
 
-    def matched_install(self,b):
+    def matched_install(self,b,ignore_disabled=False):
         st=self.consent_integrity()
         if not st['ok'] or st['file_missing']:
             return None
         row=(st['ledger_doc']['data'] or {}).get('activeInstall') if st['ledger_doc']['status']=='ok' else None
         c=st['consent_doc']['data']
         t_state=(st['tx_doc']['data'] or {}).get('state') if st['tx_doc']['status']=='ok' else None
-        if (isinstance(row,dict) and b.matches(row) and not self.disabled() and not row.get('closed') and
-            valid_generation(c,row.get('consentGeneration')) and t_state not in PENDING):
+        if (isinstance(row,dict) and b.matches(row) and (ignore_disabled or not self.disabled()) and
+            not row.get('closed') and valid_generation(c,row.get('consentGeneration')) and
+            t_state not in PENDING):
             return row
         return None
 
@@ -577,7 +627,7 @@ class Control:
                 b.check(swapped=True)
             except Exception:
                 return self.conflict(t)
-        return self.recover(hook,_allow_legacy_revert=allow_legacy_revert and direction=='revert')
+        return self.recover(hook,_legacy_revert_tx=tx if (allow_legacy_revert and direction=='revert' and st['offline_revert_allowed']) else None)
 
     def conflict(self,t):
         t['state']='conflict-manual-recovery'
@@ -605,13 +655,13 @@ class Control:
                 self.save('consent',c)
         hook('baseline')
 
-    def recover(self,hook=lambda _:None,_allow_legacy_revert=False):
+    def recover(self,hook=lambda _:None,_legacy_revert_tx=None):
         require(self.locked,'lock required')
         st=self.consent_integrity()
         require(not st['io_error'],'state io error')
+        require(not st['tx_corrupt'] and not st['ledger_corrupt'],'manual recovery required')
         t_doc=st['tx_doc']
-        require(t_doc['status'] in ('ok','missing'),'transaction corrupted')
-        t=t_doc['data'] or {}
+        t=t_doc['data'] if t_doc['status']=='ok' else {}
         state=t.get('state')
         if state in ('verified','rolled-back'):
             # Crash after the durable terminal record and before unlink.
@@ -626,24 +676,13 @@ class Control:
         if state not in ('prepared','swapped'):
             return state
         # Item 01 & 10: enforce full structural integrity before any recovery write.
-        # Only an in-flight CLI legacy revert (missing R alone, healthy ledger/tx) may pass _allow_legacy_revert.
-        if _allow_legacy_revert and t.get('direction')=='revert':
-            c_raw=st['consent_doc']['data'] if st['consent_doc']['status']=='ok' else None
-            l_doc=st['ledger_doc']
-            l_data=l_doc['data'] if l_doc['status']=='ok' else {}
-            ledger_ok=l_doc['status'] in ('ok','missing') and (
-                ('records' not in l_data or isinstance(l_data['records'],dict)) and
-                ('activeInstall' not in l_data or isinstance(l_data['activeInstall'],dict)) and
-                all(isinstance(r,dict) for r in (l_data.get('records') or {}).values())
-            )
-            legacy_consent_ok=(isinstance(c_raw,dict) and _is_int(c_raw.get('schemaVersion')) and
-                               c_raw['schemaVersion']==1 and c_raw.get('scope') in ('revoked','auto-heal-mac') and
-                               _is_int(c_raw.get('generation')) and c_raw['generation']>=0 and
-                               'lastRevokedGeneration' not in c_raw)
-            require(ledger_ok and (st['ok'] or legacy_consent_ok),'manual recovery required')
+        # Only the exact in-flight CLI legacy revert tx (where missing R is the SOLE defect
+        # and ledger/tx are completely healthy) may pass _legacy_revert_tx.
+        tx=t['txId']
+        if _legacy_revert_tx is not None and _legacy_revert_tx==tx and t.get('direction')=='revert':
+            require(st['ok'] or st['only_missing_r'],'manual recovery required')
         else:
             require(st['ok'] and not st['manual_only'],'manual recovery required')
-        tx=t['txId']
         before,after=t['beforeHash'],t['afterHash']
         try:
             b=Build(self.app)

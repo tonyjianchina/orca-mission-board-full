@@ -1239,12 +1239,22 @@ test('点击设置条与诊断信息标题不会关闭右栏、清空草稿或�
     assert.equal(document.activeElement,$('railToggle'))
   }
 
-  // Item 11: Stale probeBridge response arriving AFTER installEventId switched is discarded cleanly (no reload banner)!
+  // Item 11: Stale probeBridge response arriving AFTER rail-progress pushed a new installEventId
+  // WITHOUT firing updated (board.rail is still old!) MUST be discarded cleanly (no reload banner)!
+  probeGate=Promise.withResolvers()
+  const probingPushOnly=window.probe()
+  events.get('rail-progress')({...rail,installEventId:'d'.repeat(32),activeInstallEventId:'d'.repeat(32),bridgeGen:'fedcba987654',seq:10})
+  probeGate.resolve({ready:false,reloadEvent:'e'.repeat(32)})
+  probeGate=null
+  await probingPushOnly
+  assert.ok($('railResult').hidden)
+
+  // Item 11: Stale probeBridge response arriving AFTER updated switched installEventId is also discarded!
   probeGate=Promise.withResolvers()
   const probing=window.probe()
-  rail={...rail,installEventId:'f'.repeat(32),activeInstallEventId:'f'.repeat(32),bridgeGen:'abcdef012345'}
+  rail={...rail,installEventId:'f'.repeat(32),activeInstallEventId:'f'.repeat(32),bridgeGen:'abcdef012345',seq:11}
   await events.get('updated')()
-  probeGate.resolve({ready:false,reloadEvent:'e'.repeat(32)})
+  probeGate.resolve({ready:false,reloadEvent:'d'.repeat(32)})
   probeGate=null
   await probing
   assert.ok($('railResult').hidden)

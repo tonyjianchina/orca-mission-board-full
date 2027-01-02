@@ -23,10 +23,13 @@ class PureFixture(Fixture):
 
     def test_retry_clears_only_failure(self):
         control=self.ctrl
+        # Produce a complete rolled-back transaction with the real writer.
+        with self.assertRaises(InterruptedError):
+            self.install(lambda stage: (_ for _ in ()).throw(InterruptedError()) if stage=='prepared' else None)
         with control.lock():
+            self.assertEqual(control.recover(),'rolled-back')
             control.revoke()
             control.save('ledger',{'records':{}})
-            control.save('transaction',{'state':'rolled-back'})
             control.save('failure',dict(fingerprint=fingerprint(self.b),permanent=True,reason='old failure'))
         def protected():
             paths=[control.root/(key+'.json') for key in ('consent','ledger','transaction')]

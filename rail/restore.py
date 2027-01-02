@@ -8,14 +8,23 @@ import json
 import os
 import tempfile
 import time
-from control import Control, Token, STATE, PENDING, _is_int, sync, valid_generation
+from control import Control, Token, STATE, _is_int, sync, valid_generation
 from discover import APP, Build, Incompatible, require, sha
 from preflight import CHAT_PROBE, GENERATOR, preflight, qualified, drawer_build
 
 TARGET_KEYS=('version','appAsarHash','hash','generation','lastRevokedGeneration',
              'activeInstallEventId','activeInstallClosed','lastTxId')
-NON_BUILD_PREFLIGHT_REASONS=('build changed','host changed','target changed','authorization changed',
-                             'lock-timeout','runtime or policy changed','disabled-v2','automatic recovery paused')
+# Only fixed compatibility checks from preflight/generate. In particular,
+# arbitrary subprocess stderr ("preflight: ...") and analyzer I/O are not evidence.
+BUILD_FAILURE_EXACT=frozenset((
+    'picker placeholder','drawer host','drawer placeholder','drawer bindings',
+    'bridge placeholder','reversibility','unrecognized grouping payload',
+    'unsupported Electron node mode','drawer read regression','byte budget',
+))
+
+
+def _is_confirmed_build_failure(error):
+    return isinstance(error,Incompatible) and str(error) in BUILD_FAILURE_EXACT
 
 
 class ActionFailure(Incompatible):
@@ -105,7 +114,18 @@ def validate_expect_schema(obj,label='invalid target binding'):
     return obj
 
 
-def assert_target_matches(control,b,exp,require_no_active=False,label='target changed'):
+def suppressed_install(control,b,exp):
+    if not control.disabled():
+        return None
+    row=control.matched_install(b,ignore_disabled=True)
+    if row is None:
+        return None
+    require(row.get('installEventId') and row['installEventId']==exp['activeInstallEventId'] and
+            verify_dependencies(b,row)[0],'target changed')
+    return row
+
+
+def assert_target_matches(control,b,exp,require_no_active=False,allowed_active_row=None,label='target changed'):
     st=control.consent_integrity()
     require(st['ok'],'consent integrity error')
     c=control.consent()
@@ -118,8 +138,12 @@ def assert_target_matches(control,b,exp,require_no_active=False,label='target ch
     require((row.get('installEventId') if isinstance(row,dict) else None)==exp['activeInstallEventId'],label)
     require((bool(row.get('closed')) if isinstance(row,dict) else None)==exp['activeInstallClosed'],label)
     require(tx.get('txId')==exp['lastTxId'],label)
-    if require_no_active:
-        require(control.matched_install(b) is None,'target became active')
+    matched=control.matched_install(b)
+    if allowed_active_row is not None:
+        require(matched==allowed_active_row and verify_dependencies(b,matched)[0],
+                'target became active')
+    elif require_no_active:
+        require(matched is None,'target became active')
 
 
 def _revocation_receipt(progress,post_audit=None):
@@ -265,7 +289,9 @@ def audit(control,b=None):
     )
     if st['io_error']:
         return dict(status,state='needs-diagnostic',reason=st['reason'] or 'state io error')
-    if tx.get('state') in PENDING:
+    if st['tx_corrupt']:
+        return dict(status,state='needs-diagnostic',transaction=None,reason=st['reason'] or 'transaction corrupted')
+    if st['pending']:
         extra=dict(state='pending-recovery')
         if st['corrupt']:
             extra['reason']=st['reason'] or 'consent integrity error'
@@ -386,7 +412,7 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                                     commit_tx_id=attempt_tx_id,file_outcome=f_out) from exc
             post=audit(control)
             return dict(post,revocationReceipt=_revocation_receipt(rev_progress,post),
-                        commitTxId=attempt_tx_id,fileOutcome='reverted')
+                        commitTxId=attempt_tx_id,fileOutcome='reverted' if attempt_tx_id else 'unchanged')
         # Independent revoke or non-interactive CLI revoke-revert/remove.
         rev_progress={}
         try:
@@ -505,7 +531,9 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                     generation=control.consent()['generation']
                 if b.raw==b.base:
                     post=audit(control,b)
-                    return dict(post,revocationReceipt=_revocation_receipt(cli_rev_progress,post),fileOutcome='reverted') if cli_rev_progress else dict(post,fileOutcome='reverted')
+                    if cli_rev_progress:
+                        post['revocationReceipt']=_revocation_receipt(cli_rev_progress,post)
+                    return dict(post,commitTxId=None,fileOutcome='unchanged')
                 token=Token(b,'revert',b.base,generation,GENERATOR)
                 begin()
                 state=control.commit(b,'revert',b.base,token,GENERATOR,on_tx=record_rev_tx,
@@ -541,13 +569,17 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                 _is_int(o.get('generation')) and generation==o['generation'] and
                 not o.get('clearDisabled') and not combined and not enable_once,'bridge upgrade unavailable')
     post_lock1_expect=enable_expect
+    reactivated_row=None
     if enable_once:
         # B1 & Item 03: Lock #1 verifies frozen targetExpect, persists single-build revoked choice
-        # BEFORE clearing disabled-v2 flags (never clears if save fails).
+        # BEFORE clearing disabled-v2 flags (never clears if save fails). If an exact valid row was
+        # suppressed solely by disabled-v2, freeze it for exact revalidation at Lock #2.
         with control.lock():
             control.idle()
             b.check()
             assert_target_matches(control,b,enable_expect,require_no_active=True)
+            if o.get('clearDisabled') is True:
+                reactivated_row=suppressed_install(control,b,enable_expect)
             generation,new_rev=control.persist_once_choice(o['generation'])
             post_lock1_expect=dict(enable_expect,generation=generation,lastRevokedGeneration=new_rev)
             if o.get('clearDisabled') is True:
@@ -560,6 +592,7 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             b.check()
             if enable_expect is not None:
                 assert_target_matches(control,b,enable_expect,require_no_active=True)
+                reactivated_row=suppressed_install(control,b,enable_expect)
             require(not control.disabled(True),'disabled-v2')
     elif enable_expect is not None:
         with control.lock():
@@ -576,12 +609,10 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         candidate,meta=check(b,notify)
     except Exception as error:
         reason=str(error)[:320] if isinstance(error,Incompatible) else type(error).__name__
-        is_build_fail=(mode!='verify' and not any(reason.startswith(k) for k in NON_BUILD_PREFLIGHT_REASONS))
+        is_build_fail=(mode!='verify' and _is_confirmed_build_failure(error))
         if is_build_fail:
-            permanent=isinstance(error,Incompatible) and any(key in reason for key in
-                ('analyzer_missing','shape','binding','budget','ambiguous','AssertionError','MIXED_END','preflight:'))
             with control.lock():
-                control.save('failure',dict(fingerprint=fingerprint(b),permanent=permanent,
+                control.save('failure',dict(fingerprint=fingerprint(b),permanent=True,
                                             reason=reason,retryAt=time.time()+60))
         raise ActionFailure(str(error)[:512] if isinstance(error,Incompatible) else type(error).__name__,
                             phase='preflight',file_outcome='unchanged',build_failure=is_build_fail) from error
@@ -601,7 +632,9 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             b.check()
             require(qualified(b) and not control.disabled() and control.consent_integrity()['ok'],'runtime or policy changed')
             if post_lock1_expect is not None:
-                assert_target_matches(control,b,post_lock1_expect,require_no_active=True)
+                assert_target_matches(control,b,post_lock1_expect,
+                                      require_no_active=(reactivated_row is None),
+                                      allowed_active_row=reactivated_row)
             if mode=='auto':
                 require(control.coordinate(b),'automatic recovery paused')
             if upgrade:
@@ -610,6 +643,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                         checked_chat(features) and features.get('nativeChatEmbed') is False and
                         features.get('nativeChatReason') and control.active(b) and
                         generation==control.consent()['generation']):
+                    # A negative recheck is a diagnostic, not permission to swap
+                    # an otherwise usable bridge. Preserve the old ledger/backup.
                     control.save('failure',dict(fingerprint=fingerprint(b),permanent=True,
                                                 reason='native_chat_unavailable'))
                     return dict(audit(control,b),error=True,failurePhase='preflight',buildFailure=True,fileOutcome='unchanged')
@@ -629,6 +664,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
             if enable_once:
                 require(generation==control.consent()['generation'],'authorization changed')
             i=control.checked_instance() if combined else control.probe()
+            # Validate consent before swapping. Publish it only after verification,
+            # under the same lock, so failures and concurrent revocation win.
             if combined:
                 require(generation==control.consent()['generation'],'authorization changed')
                 if initial:
@@ -643,6 +680,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                 control.save('consent',grant)
             if control.read_raw('failure')['status']=='ok':
                 control.save('failure',{})
+            # This optional companion has its own ledger and explicit revoke.
+            # Only maintain a previously verified installation after an upgrade.
             if mode=='auto' or combined:
                 import bots_group
                 try:
@@ -673,18 +712,19 @@ def main():
     control=Control(app,state)
     try:
         result=action(control,args.mode,args.expected,json.loads(args.options))
+        if result.get('error'):
+            result.setdefault('buildFailure',False)
         print(json.dumps(result,ensure_ascii=False))
     except Exception as error:
         try:
             info=audit(control)
         except Exception:
             info={'state':'needs-diagnostic','active':False}
-        info.update(error=True,reason=str(error)[:512] if isinstance(error,Incompatible) else type(error).__name__)
+        info.update(error=True,reason=str(error)[:512] if isinstance(error,Incompatible) else type(error).__name__,
+                    buildFailure=bool(error.build_failure) if isinstance(error,ActionFailure) else False)
         if isinstance(error,ActionFailure):
             if error.phase:
                 info['failurePhase']=error.phase
-            if error.build_failure:
-                info['buildFailure']=True
             if error.revocation is not None:
                 info['revocationReceipt']=error.revocation
             if error.retry_of is not None:

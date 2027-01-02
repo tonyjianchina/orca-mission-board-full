@@ -1266,23 +1266,30 @@ const displayReload=reloadControls(request,()=>sending || modelControls.busy() |
   detail?.picks?.some((picks,index)=>picks.size && !detail.receipts?.[index]))
 let lastReady=false
 let probing=false,freshDocument=true
+function acceptedRailInstall() {
+  const accepted=displayRail.acceptedInstall?.()
+  if (accepted?.received) return accepted
+  return {
+    controllerId:board?.rail?.controllerId ?? null,
+    installEventId:board?.rail?.installEventId ?? null,
+    bridgeGen:board?.rail?.bridgeGen ?? null
+  }
+}
+
 async function probeBridge() {
   if(probing) return
   probing=true
-  const reqInstall=board?.rail?.installEventId ?? null
-  const reqGen=board?.rail?.bridgeGen ?? null
+  const {controllerId,installEventId:reqInstall,bridgeGen:reqGen}=acceptedRailInstall()
+  const stillCurrent=()=>{
+    const current=acceptedRailInstall()
+    return current.controllerId===controllerId && current.installEventId===reqInstall && current.bridgeGen===reqGen
+  }
   try {
     const waiting=editor && detail && !detail.ticket && !detail.retriedDrawer && selected?.lane==='needs' &&
       !selected.number && selected.canReply && !chat.readOnly() ? detail : null
     const result=await request('probeBridge',{fresh:freshDocument,waitingDrawer:!!waiting})
+    if (!stillCurrent()) return
     freshDocument=false
-    const curInstall=board?.rail?.installEventId ?? null
-    const curGen=board?.rail?.bridgeGen ?? null
-    // Item 11: Discard the ENTIRE stale response (including all side effects) on install mismatch.
-    if (curInstall!==reqInstall || curGen!==reqGen) {
-      displayRail.setWindowState?.(null)
-      return
-    }
     displayReload(result?.reloadEvent,result?.ready)
     const drawerReady=waiting ? !!result?.drawerReady
       : chat.ready?.() ? true
@@ -1300,7 +1307,7 @@ async function probeBridge() {
       if(board) void fetchBoard()
     }
   } catch {
-    displayRail.setWindowState?.(null)
+    if (stillCurrent()) displayRail.setWindowState?.(null)
   } finally {probing=false}
 }
 void probeBridge()

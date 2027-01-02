@@ -141,12 +141,12 @@ export function railControls(request,opts={}) {
 
   const box=$('railOffer'), toggle=$('railToggle'), note=$('railNote'), diag=$('railDiag')
   const autoWrap=$('railAutoWrap'), autoToggle=$('railAutoToggle'), autoLabel=$('railAutoLabel')
-  let shown=false,status={},sending=false,cancelling=false
+  let shown=false,status={},hasStatus=false,sending=false,cancelling=false
   let wantAuto=true,lastActive=null
-  let lastControllerId=null,lastSeq=-1
+  let lastControllerId=null,lastSeq=-1,maxSeenActionId=-1
   // Item 07: Remember retired controllerIds so late pushes/replies can never re-takeover the view.
   const retiredControllers=new Set()
-  let activeReq=null // {action, controllerId, actionId, userClosed, superseded, beforePersisted, beforeDisabled, timer}
+  let activeReq=null // {action, controllerId, actionId, userClosed, superseded, beforeScope, beforeGeneration, beforeRevokedGeneration, beforePersisted, beforeDisabled, timer}
   let retryOf=null
   // Item 08: Bind notice to controller/state facts so newer authoritative facts auto-invalidate it.
   let outcomeNotice=null // {text, controllerId, generation, lastRevokedGeneration, active, scope, state}
@@ -208,6 +208,7 @@ export function railControls(request,opts={}) {
     }
     lastControllerId=newId
     lastSeq=-1
+    maxSeenActionId=-1
     clearReqTimer()
     activeReq=null
     terminalBuf.clear()
@@ -242,6 +243,9 @@ export function railControls(request,opts={}) {
       clearReqTimer()
       activeReq=null
     }
+    // Item 07: A superseded request ONLY ends its own tracking — never hides reload banner,
+    // mutates retryOf, overwrites notices, or collapses the panel!
+    if (superseded) return
     if (act && act.startsWith('revoke') && outcome==='ok') {
       const resultBanner=$('railResult')
       if (resultBanner) resultBanner.hidden=true
@@ -259,17 +263,32 @@ export function railControls(request,opts={}) {
       noticeText=tr('原事务已回滚，当前文件状态：'+stateName+'。','Transaction rolled back. Current file state: '+stateName+'.')
     } else if (outcome==='cancelled') {
       if (act==='enable-once') {
-        const savedOnce=term.consentPersisted===true && term.scope==='revoked'
-        const clearedFlags=req?.beforeDisabled && !term.disabled
-        if (savedOnce && clearedFlags) {
-          noticeText=tr('已取消检查（已保存本次单次选择并已清除暂停标记，均保持不变）。',
-            'Checks cancelled. Your saved single-build choice and cleared stop flags remain in place.')
-        } else if (savedOnce) {
-          noticeText=tr('已取消检查（已保存本次单次选择，保持不变）。',
-            'Checks cancelled. Your saved single-build choice remains in place.')
+        const known=!term.consentIoError && !term.consentCorrupt && !term.manualOnly &&
+          term.state!=='needs-diagnostic' && typeof term.disabled==='boolean' &&
+          typeof req.beforeDisabled==='boolean' && typeof req.beforePersisted==='boolean' &&
+          Number.isSafeInteger(req.beforeGeneration) && Number.isSafeInteger(req.beforeRevokedGeneration) &&
+          req.beforeRevokedGeneration>=0 && req.beforeRevokedGeneration<=req.beforeGeneration &&
+          ['revoked','auto-heal-mac'].includes(req.beforeScope)
+        const unchanged=known && term.scope===req.beforeScope && term.consentPersisted===req.beforePersisted &&
+          term.generation===req.beforeGeneration && term.lastRevokedGeneration===req.beforeRevokedGeneration
+        const saved=known && (!req.beforePersisted || req.beforeScope==='auto-heal-mac') &&
+          term.scope==='revoked' && term.consentPersisted===true &&
+          Number.isSafeInteger(term.generation) && term.generation===req.beforeGeneration+1 &&
+          term.lastRevokedGeneration===(req.beforePersisted?req.beforeRevokedGeneration:term.generation)
+        if (unchanged && req.beforePersisted && req.beforeScope==='revoked') {
+          noticeText=tr('已取消检查，当前单次授权偏好保持不变。','Checks cancelled. Your existing single-build preference is unchanged.')
+        } else if (unchanged && term.disabled===req.beforeDisabled) {
+          noticeText=tr('已取消检查，尚未写入设置或修改 Orca.app。','Checks cancelled before saving settings or modifying Orca.app.')
+        } else if (saved) {
+          noticeText=term.disabled
+            ? tr('已取消检查（已保存本次单次选择，但暂停标记仍存在）。',
+                'Checks cancelled. Your single-build choice was saved and stop flags remain.')
+            : req.beforeDisabled
+              ? tr('已取消检查（已保存本次单次选择并已清除暂停标记）。',
+                  'Checks cancelled. Your single-build choice was saved and stop flags were cleared.')
+              : tr('已取消检查（已保存本次单次选择）。','Checks cancelled. Your single-build choice was saved.')
         } else {
-          noticeText=tr('已取消检查，尚未写入设置或修改 Orca.app。',
-            'Checks cancelled before saving settings or modifying Orca.app.')
+          noticeText=tr('已取消检查，设置结果待核对。','Checks cancelled. Check your settings to verify the result.')
         }
       } else {
         noticeText=tr('已取消检查。','Checks cancelled.')
@@ -335,6 +354,9 @@ export function railControls(request,opts={}) {
       }
     }
     const cid=next.controllerId ?? lastControllerId
+    if (Number.isSafeInteger(next.actionId) && next.actionId>maxSeenActionId) {
+      maxSeenActionId=next.actionId
+    }
     // Buffer terminal results keyed by (controllerId, actionId) independently of seq (M2 & Item 07).
     if (next.settled===true && Number.isSafeInteger(next.actionId)) {
       pushBounded(terminalBuf,termKey(cid,next.actionId),next)
@@ -347,6 +369,7 @@ export function railControls(request,opts={}) {
       const prevInstall=status.installEventId ?? null
       const prevGen=status.bridgeGen ?? null
       status=next
+      hasStatus=true
       if (prevActive!==null && prevActive!==Boolean(status.active)) wantAuto=true
       lastActive=Boolean(status.active)
       if ((status.installEventId ?? null)!==prevInstall || (status.bridgeGen ?? null)!==prevGen || !status.active) {
@@ -356,10 +379,14 @@ export function railControls(request,opts={}) {
       if (retryOf && !matchesBinding(status,retryOf)) retryOf=null
       if (outcomeNotice && !noticeStillValid(outcomeNotice,status)) outcomeNotice=null
     }
-    // Item 07: Mark request as superseded (never discard its terminal tracking, never let it auto-close).
-    if (activeReq && Number.isSafeInteger(activeReq.actionId) &&
-        Number.isSafeInteger(next.actionId) && next.actionId>activeReq.actionId) {
+    // Item 07: Mark request as superseded whenever a newer actionId has been observed on this controller.
+    if (activeReq && Number.isSafeInteger(activeReq.actionId) && activeReq.actionId<maxSeenActionId) {
       activeReq.superseded=true
+      clearReqTimer()
+      activeReq=null
+    }
+    if (replyReq && Number.isSafeInteger(replyReq.actionId) && replyReq.actionId<maxSeenActionId) {
+      replyReq.superseded=true
     }
     const req=replyReq || activeReq
     if (req && (!req.controllerId || !cid || req.controllerId===cid)) {
@@ -403,8 +430,11 @@ export function railControls(request,opts={}) {
       actionId:null,
       userClosed:false,
       superseded:false,
-      beforePersisted:Boolean(status.consentPersisted),
-      beforeDisabled:Boolean(status.disabled),
+      beforeScope:status.scope ?? null,
+      beforeGeneration:Number.isSafeInteger(status.generation) ? status.generation : null,
+      beforeRevokedGeneration:Number.isSafeInteger(status.lastRevokedGeneration) ? status.lastRevokedGeneration : null,
+      beforePersisted:status.consentPersisted,
+      beforeDisabled:typeof status.disabled==='boolean' ? status.disabled : null,
       timer:null
     }
     activeReq=req
@@ -439,14 +469,16 @@ export function railControls(request,opts={}) {
       const reply=await request('railChange',input)
       if (!reply || typeof reply!=='object') return
       // Item 07: Drop reply from retired controller immediately.
-      if (reply.controllerId && retiredControllers.has(reply.controllerId)) return
+      if (activeReq!==req || (reply.controllerId && retiredControllers.has(reply.controllerId))) return
       if (reply.controllerId && !req.controllerId) req.controllerId=reply.controllerId
       const acceptedId=Number.isSafeInteger(reply.acceptedActionId) ? reply.acceptedActionId
         : (Number.isSafeInteger(reply.actionId) ? reply.actionId : null)
       req.actionId=acceptedId
-      if (action.startsWith('revoke') && reply.outcome==='ok') {
-        const resultBanner=$('railResult')
-        if (resultBanner) resultBanner.hidden=true
+      if (Number.isSafeInteger(acceptedId) && acceptedId<maxSeenActionId) {
+        req.superseded=true
+        clearReqTimer()
+        activeReq=null
+        return
       }
       applyIncoming(reply,true,req)
       if (activeReq===req && (reply.busy || reply.metaBusy)) {
@@ -457,10 +489,9 @@ export function railControls(request,opts={}) {
         },LOST_TERMINAL_MS)
       }
     } catch (error) {
-      if (activeReq===req) {
-        clearReqTimer()
-        activeReq=null
-      }
+      if (activeReq!==req || req.superseded) return
+      clearReqTimer()
+      activeReq=null
       setNotice(localizeReason(error?.message || tr('状态已变化，请重新检查','State changed. Check again.')),status)
     } finally {
       sending=false
@@ -563,6 +594,8 @@ export function railControls(request,opts={}) {
     const validNotice=outcomeNotice && noticeStillValid(outcomeNotice,s) ? outcomeNotice.text : null
     const summaryParts=[]
     if (busyLine) summaryParts.push(busyLine)
+    if (ioError && s.outcome==='cancelled' && outcomeNotice?.action==='enable-once')
+      summaryParts.push(outcomeNotice.text)
     if (manualOnly) {
       summaryParts.push(ioError
         ? tr('无法读取设置状态文件，请检查权限后重新检查，禁止自动写入。','Cannot read state files. Check file permissions before retrying; writes are blocked.')
@@ -782,6 +815,11 @@ export function railControls(request,opts={}) {
   })
 
   const update=next=>applyIncoming(next,false)
+  update.acceptedInstall=()=>({
+    received:hasStatus,controllerId:lastControllerId,
+    installEventId:status.installEventId ?? null,
+    bridgeGen:status.bridgeGen ?? null
+  })
   update.setWindowState=next=>{
     clearWindowTimer()
     windowState=next

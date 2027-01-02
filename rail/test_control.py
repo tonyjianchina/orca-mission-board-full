@@ -735,8 +735,12 @@ class SettingsSimplifyProtocol(Fixture):
         self.assertEqual((self.ctrl.root/'ledger.json').read_text(),'{"records":null}')
 
         # Case B: Existing swapped tx + {"records": null} -> recover refuses read-only, leaves files untouched.
-        tx_text=json.dumps({'state':'swapped','txId':'a'*32,'direction':'install'})
-        (self.ctrl.root/'transaction.json').write_text(tx_text)
+        (self.ctrl.root/'ledger.json').unlink()
+        with self.assertRaises(Crash):
+            self.install(fail_at('swapped'))
+        tx_text=(self.ctrl.root/'transaction.json').read_text()
+        (self.ctrl.root/'ledger.json').write_text('{"records":null}')
+        self.assertTrue(self.ctrl.consent_integrity()['pending'])
         info2=audit(self.ctrl)
         self.assertTrue(info2['manualOnly'])
         with self.assertRaisesRegex(Incompatible,'manual recovery required'):
@@ -745,23 +749,31 @@ class SettingsSimplifyProtocol(Fixture):
         self.assertEqual((self.ctrl.root/'transaction.json').read_text(),tx_text)
 
     def test_02_missing_consent_synthesizes_above_orphan_active_install(self):
+        # Case A (Item 14): Lost consent.json with orphan activeInstall K=1 AND a different-ID low-K
+        # matching history row so classify() sees recorded-installed and reaches Lock #1 + preflight!
         self.install()
-        # Simulate lost consent.json with orphan activeInstall K=1 and empty records.
         with self.ctrl.lock():
             ledger=self.ctrl.read('ledger')
             row=dict(ledger['activeInstall'],consentGeneration=1)
-            self.ctrl.save('ledger',{'records':{},'activeInstall':row})
+            alt_row=dict(row,txId='d'*32,installEventId='d'*32,consentGeneration=0)
+            self.ctrl.save('ledger',{'records':{'d'*32:alt_row},'activeInstall':row})
         (self.ctrl.root/'consent.json').unlink(missing_ok=True)
         info=audit(self.ctrl)
         self.assertFalse(info['active'])
+        self.assertEqual(info['state'],'recorded-installed')
         self.assertEqual(info['generation'],2)
         self.assertEqual(info['lastRevokedGeneration'],2)
-        # Preflight failure on enable-once MUST NOT revive the orphan activeInstall.
+        preflight_calls=0
+        def fail_preflight(b,n):
+            nonlocal preflight_calls
+            preflight_calls+=1
+            raise Incompatible('preflight: bad')
         with self.assertRaises(ActionFailure):
             action(self.ctrl,'enable-once',info['hash'],
                    dict(confirm=True,interactive=True,generation=info['generation'],
                         targetExpect=self.expect_of(info),version=info['version'],appAsarHash=info['appAsarHash']),
-                   check=lambda b,n:(_ for _ in ()).throw(Incompatible('preflight: bad')))
+                   check=fail_preflight)
+        self.assertEqual(preflight_calls,1)
         after=audit(self.ctrl)
         self.assertFalse(after['active'])
         self.assertEqual(after['lastRevokedGeneration'],3)
@@ -770,11 +782,111 @@ class SettingsSimplifyProtocol(Fixture):
             self.ctrl.grant(Build(self.app))
         self.assertFalse(audit(self.ctrl)['active'])
 
-        # Conflicting activeInstall vs records -> manualOnly.
+        # Case B (Item 14): Empty records with orphan activeInstall -> rejected BEFORE preflight!
+        with self.ctrl.lock():
+            self.ctrl.save('ledger',{'records':{},'activeInstall':row})
+        (self.ctrl.root/'consent.json').unlink(missing_ok=True)
+        info_empty=audit(self.ctrl)
+        self.assertEqual(info_empty['state'],'unrecognized-reconstructable')
+        preflight_calls=0
+        with self.assertRaisesRegex(Incompatible,'explicit restore required'):
+            action(self.ctrl,'enable-once',info_empty['hash'],
+                   dict(confirm=True,interactive=True,generation=info_empty['generation'],
+                        targetExpect=self.expect_of(info_empty),version=info_empty['version'],appAsarHash=info_empty['appAsarHash']),
+                   check=fail_preflight)
+        self.assertEqual(preflight_calls,0)
+
+        # Case C: Conflicting activeInstall vs same-ID records -> manualOnly.
         with self.ctrl.lock():
             tid=row['txId']
             self.ctrl.save('ledger',{'records':{tid:dict(row,consentGeneration=99)},'activeInstall':row})
         self.assertTrue(audit(self.ctrl)['manualOnly'])
+
+    def test_03_disabled_suppressed_active_row_allows_revalidation_and_blocks_rival(self):
+        # Item 03: Valid recorded install suppressed solely by disabled-v2 flags.
+        # 1) enable-auto succeeds after clearing flags;
+        # 2) enable-once succeeds after clearing flags;
+        # 3) preflight failure after clearing flags honestly reflects reactivated row + unchanged scope;
+        # 4) concurrent same-hash noSwap rival replacement between Lock #1 and Lock #2 is STILL rejected!
+        self.ctrl.root.mkdir(parents=True,exist_ok=True)
+        self.ctrl.legacy.mkdir(parents=True,exist_ok=True)
+        action(self.ctrl,'enable',self.b.hash,dict(confirm=True),check=self.check)
+
+        def touch_flags():
+            for p in (self.ctrl.root/'disabled-v2',self.ctrl.legacy/'disabled-v2'):
+                p.touch()
+
+        # 1) enable-auto on disabled-suppressed row
+        touch_flags()
+        sup=audit(self.ctrl)
+        self.assertFalse(sup['active'])
+        self.assertTrue(sup['disabled'])
+        with patch('sys.stdin',io.StringIO('{"panels":[]}\n')):
+            done_auto=action(self.ctrl,'enable-auto',sup['hash'],
+                             dict(confirm=True,interactive=True,clearDisabled=True,
+                                  generation=sup['generation'],targetExpect=self.expect_of(sup),
+                                  version=sup['version'],appAsarHash=sup['appAsarHash']),
+                             check=self.check)
+        self.assertTrue(done_auto['active'])
+        self.assertFalse(done_auto['disabled'])
+        self.assertEqual(done_auto['scope'],'auto-heal-mac')
+        self.assertEqual(done_auto['commitTxId'],done_auto['installEventId'])
+
+        # 2) enable-once on disabled-suppressed row
+        touch_flags()
+        sup2=audit(self.ctrl)
+        self.assertFalse(sup2['active'])
+        with patch('sys.stdin',io.StringIO('{"panels":[]}\n')):
+            done_once=action(self.ctrl,'enable-once',sup2['hash'],
+                             dict(confirm=True,interactive=True,clearDisabled=True,
+                                  generation=sup2['generation'],targetExpect=self.expect_of(sup2),
+                                  version=sup2['version'],appAsarHash=sup2['appAsarHash']),
+                             check=self.check)
+        self.assertTrue(done_once['active'])
+        self.assertFalse(done_once['disabled'])
+        self.assertEqual(done_once['scope'],'revoked')
+        self.assertTrue(done_once['consentPersisted'])
+
+        # 3) Preflight failure on disabled-suppressed row -> flags cleared, row reactivated, scope stays revoked!
+        touch_flags()
+        sup3=audit(self.ctrl)
+        with self.assertRaises(ActionFailure):
+            action(self.ctrl,'enable-auto',sup3['hash'],
+                   dict(confirm=True,interactive=True,clearDisabled=True,
+                        generation=sup3['generation'],targetExpect=self.expect_of(sup3),
+                        version=sup3['version'],appAsarHash=sup3['appAsarHash']),
+                   check=lambda b,n:(_ for _ in ()).throw(Incompatible('preflight: bad')))
+        after_fail=audit(self.ctrl)
+        self.assertFalse(after_fail['disabled'])
+        self.assertTrue(after_fail['active'])
+        self.assertEqual(after_fail['scope'],'revoked')
+        self.assertTrue(after_fail['consentPersisted'])
+        self.assertEqual(after_fail['installEventId'],sup3['activeInstallEventId'])
+        self.assertEqual(after_fail['generation'],sup3['generation'])
+        action(self.ctrl,'retry')
+
+        # 4) Concurrent same-hash rival replacement between Lock #1 and Lock #2 MUST be rejected!
+        touch_flags()
+        sup4=audit(self.ctrl)
+        exp4=self.expect_of(sup4)
+        def rival_noswap(b,n):
+            with self.ctrl.lock():
+                b_now=Build(self.app)
+                tok=Token(b_now,'install',b_now.raw,sup4['generation'],GENERATOR)
+                self.ctrl.commit(b_now,'install',b_now.raw,tok,GENERATOR,
+                                 dict(bridgeGen=self.gen,capabilities={'navigationBridge':True}))
+            return self.check(b,n)
+        with patch('sys.stdin',io.StringIO('{"panels":[]}\n')):
+            with self.assertRaisesRegex(ActionFailure,'target changed|target became active'):
+                action(self.ctrl,'enable-auto',sup4['hash'],
+                       dict(confirm=True,interactive=True,clearDisabled=True,
+                            generation=sup4['generation'],targetExpect=exp4,
+                            version=sup4['version'],appAsarHash=sup4['appAsarHash']),
+                       check=rival_noswap)
+        final=audit(self.ctrl)
+        self.assertTrue(final['active'])
+        self.assertEqual(final['scope'],'revoked')
+        self.assertNotEqual(final['installEventId'],sup4['activeInstallEventId'])
 
     def test_03_interactive_enable_freezes_target_expect_against_concurrent_noswap(self):
         # Enable, revoke (leaving recorded-installed residual), then start enable-auto;
@@ -993,12 +1105,11 @@ class SettingsSimplifyProtocol(Fixture):
                        version=self.b.version,appAsarHash=self.b.asar),
                   check=self.check)
         exp_a5=self.expect_of(a5)
-        def commit_returns_rolled_back(b,direction,data,token,generator,meta=None,hook=lambda _:None,on_tx=None,allow_legacy_revert=False):
-            tx_id='f'*32
-            if on_tx:
-                on_tx(tx_id)
-            self.ctrl.save('transaction',{'txId':tx_id,'direction':'revert','state':'rolled-back'})
-            return 'rolled-back'
+        real_commit=self.ctrl.commit
+        def commit_returns_rolled_back(*args,**kwargs):
+            with self.assertRaises(Crash):
+                real_commit(*args,**kwargs,hook=fail_at('prepared'))
+            return self.ctrl.recover()
         with patch('sys.stdin',io.StringIO('{"panels":[]}\n')), \
              patch.object(self.ctrl,'commit',side_effect=commit_returns_rolled_back):
             with self.assertRaises(ActionFailure) as ctx7:
@@ -1007,7 +1118,8 @@ class SettingsSimplifyProtocol(Fixture):
                             version=a5['version'],appAsarHash=a5['appAsarHash']))
         self.assertEqual(ctx7.exception.revocation['status'],'confirmed')
         self.assertIsNotNone(ctx7.exception.retry_of)
-        self.assertEqual(ctx7.exception.retry_of['lastTxId'],'f'*32)
+        self.assertEqual(ctx7.exception.retry_of['lastTxId'],self.ctrl.read('transaction')['txId'])
+        self.assertNotEqual(ctx7.exception.retry_of['lastTxId'],exp_a5['lastTxId'])
         self.assertEqual(ctx7.exception.file_outcome,'rolled_back')
 
         # Target replaced with a DIFFERENT patched hash before failure audit -> retryOf MUST be None!
@@ -1032,15 +1144,38 @@ class SettingsSimplifyProtocol(Fixture):
         self.assertIsNone(ctx8.exception.retry_of)
         self.b.target.write_bytes(self.b.base)
 
-    def test_09_preflight_build_changed_does_not_write_failure_json(self):
-        with self.assertRaises(ActionFailure) as ctx:
-            action(self.ctrl,'enable',self.b.hash,dict(confirm=True),
-                   check=lambda b,n:(_ for _ in ()).throw(Incompatible('build changed')))
-        self.assertFalse(ctx.exception.build_failure)
-        self.assertFalse((self.ctrl.root/'failure.json').exists())
+    def test_04_restore_distinguishes_base_from_verified_exchange(self):
+        noop=action(self.ctrl,'revert')
+        self.assertEqual(noop['fileOutcome'],'unchanged')
+        self.assertIsNone(noop['commitTxId'])
+        self.assertFalse((self.ctrl.root/'transaction.json').exists())
+        self.install()
+        restored=action(self.ctrl,'revert')
+        self.assertEqual(restored['fileOutcome'],'reverted')
+        self.assertEqual(restored['transaction'],'verified')
+        self.assertEqual(restored['lastTxId'],restored['commitTxId'])
+        self.assertIsNone(restored['activeInstallEventId'])
+        self.assertIsNone(restored['activeInstallClosed'])
 
-    def test_10_offline_revert_blocks_corrupt_ledger_and_both_pending_directions(self):
-        # Non-dict record in ledger -> offline revert refuses with ZERO disk writes!
+    def test_09_preflight_build_failure_positive_classification(self):
+        # Non-build errors (build changed, live dependency changed, PermissionError) NEVER write failure.json!
+        for exc in (Incompatible('build changed'),Incompatible('live dependency changed'),
+                    Incompatible('preflight: EACCES shape'),PermissionError('EACCES')):
+            with self.assertRaises(ActionFailure) as ctx:
+                action(self.ctrl,'enable',self.b.hash,dict(confirm=True),
+                       check=lambda b,n,e=exc:(_ for _ in ()).throw(e))
+            self.assertFalse(ctx.exception.build_failure)
+            self.assertFalse((self.ctrl.root/'failure.json').exists())
+
+        # Confirmed build failure DOES mark build_failure=True and writes failure.json!
+        with self.assertRaises(ActionFailure) as ctx_ok:
+            action(self.ctrl,'enable',self.b.hash,dict(confirm=True),
+                   check=lambda b,n:(_ for _ in ()).throw(Incompatible('byte budget')))
+        self.assertTrue(ctx_ok.exception.build_failure)
+        self.assertTrue((self.ctrl.root/'failure.json').exists())
+
+    def test_10_offline_revert_blocks_corrupt_ledger(self):
+        # 1) Non-dict record in ledger -> offline revert refuses with ZERO disk writes!
         self.install()
         raw_before=self.b.target.read_bytes()
         with self.ctrl.lock():
@@ -1052,14 +1187,104 @@ class SettingsSimplifyProtocol(Fixture):
             action(self.ctrl,'revert')
         self.assertEqual(self.b.target.read_bytes(),raw_before)
 
-        # Pending + corrupt consent in BOTH install and revert directions -> recover refuses zero writes!
-        for direction in ('install','revert'):
-            (self.ctrl.root/'transaction.json').write_text(json.dumps({'state':'swapped','txId':'b'*32,'direction':direction}))
-            (self.ctrl.root/'consent.json').write_bytes(b'{bad')
-            self.assertTrue(audit(self.ctrl)['manualOnly'])
+    def test_10_compound_defects(self):
+        # 2) G=4 missing R + TWO consistent unclosed K=5 rows -> compound defect blocks offline revert!
+        self.install()
+        raw_before=self.b.target.read_bytes()
+        with self.ctrl.lock():
+            ledger=self.ctrl.read('ledger')
+            tid=ledger['activeInstall']['txId']
+            ledger['activeInstall']['consentGeneration']=5
+            ledger['records'][tid]['consentGeneration']=5
+            self.ctrl.save('ledger',ledger)
+            c=self.ctrl.consent()
+            c['generation']=4
+            c.pop('lastRevokedGeneration',None)
+            self.ctrl.save('consent',c)
+        ledger_before=(self.ctrl.root/'ledger.json').read_bytes()
+        tx_before=(self.ctrl.root/'transaction.json').read_bytes()
+        backups_before=self.backups()
+        st=self.ctrl.consent_integrity()
+        self.assertFalse(st['offline_revert_allowed'])
+        self.assertIn('consent integrity error',st['reason'])
+        self.assertIn('exceeds generation',st['reason'])
+        with self.assertRaisesRegex(Incompatible,'consent integrity error'):
+            action(self.ctrl,'revert')
+        self.assertEqual(self.b.target.read_bytes(),raw_before)
+        self.assertEqual((self.ctrl.root/'ledger.json').read_bytes(),ledger_before)
+        self.assertEqual((self.ctrl.root/'transaction.json').read_bytes(),tx_before)
+        self.assertEqual(self.backups(),backups_before)
+
+    def test_10_bad_transaction_is_read_only(self):
+        self.install()
+        valid=self.ctrl.read('transaction')
+        # 3) Corrupt transaction.json (missing state, unknown state, list state) -> manualOnly, ZERO writes!
+        for bad_tx in ({},{'state':'mystery','txId':'a'*32},{'state':['swapped'],'txId':'a'*32},
+                       {'state':{},'txId':'a'*32},{'state':'verified','txId':'a'*32},
+                       {'state':'prepared','direction':'install','txId':'a'*32},
+                       dict(valid,targetPath=None),dict(valid,authorizedCommit=[]),
+                       dict(valid,state='swapped',forwardVerified=None)):
+            raw_b=self.b.target.read_bytes()
+            tx_raw=json.dumps(bad_tx).encode()
+            (self.ctrl.root/'transaction.json').write_bytes(tx_raw)
+            led_b=(self.ctrl.root/'ledger.json').read_bytes()
+            bak_b=self.backups()
+            consent_b=(self.ctrl.root/'consent.json').read_bytes()
+            info=audit(self.ctrl)
+            self.assertTrue(info['manualOnly'] and info['consentCorrupt'])
+            with self.assertRaisesRegex(Incompatible,'manual recovery required'):
+                action(self.ctrl,'revert')
             with self.assertRaisesRegex(Incompatible,'manual recovery required'):
                 action(self.ctrl,'recover')
-            self.assertEqual(self.b.target.read_bytes(),raw_before)
+            b=Build(self.app)
+            with self.ctrl.lock():
+                with self.assertRaisesRegex(Incompatible,'manual recovery required'):
+                    self.ctrl.recover()
+                with self.assertRaisesRegex(Incompatible,'manual recovery required'):
+                    self.ctrl.commit(b,'revert',b.base,Token(b,'revert',b.base,0,GENERATOR),GENERATOR)
+            self.assertEqual((self.ctrl.root/'consent.json').read_bytes(),consent_b)
+            self.assertEqual(self.b.target.read_bytes(),raw_b)
+            self.assertEqual((self.ctrl.root/'ledger.json').read_bytes(),led_b)
+            self.assertEqual((self.ctrl.root/'transaction.json').read_bytes(),tx_raw)
+            self.assertEqual(self.backups(),bak_b)
+
+    def backups(self):
+        return {p.name:p.read_bytes() for p in (self.ctrl.root/'backups').iterdir()}
+
+    def check_pending_corrupt(self,direction):
+        with self.ctrl.lock():
+            self.ctrl.save('ledger',dict(records={}))
+        if direction=='install':
+            with self.assertRaises(Crash):
+                self.install(fail_at('swapped'))
+        else:
+            self.install()
+            b=Build(self.app)
+            with self.ctrl.lock(),self.assertRaises(Crash):
+                token=Token(b,'revert',b.base,self.ctrl.consent()['generation'],GENERATOR)
+                self.ctrl.commit(b,'revert',b.base,token,GENERATOR,hook=fail_at('swapped'))
+        tx=self.ctrl.read('transaction')
+        self.assertEqual((tx['direction'],tx['state']),(direction,'swapped'))
+        self.assertTrue(self.ctrl.consent_integrity()['ok'])
+        (self.ctrl.root/'consent.json').write_bytes(b'{bad')
+        def originals():
+            return (self.b.target.read_bytes(),self.b.target.with_name(tx['stagedName']).read_bytes(),
+                    self.backups(),[(self.ctrl.root/name).read_bytes() for name in
+                                    ('ledger.json','consent.json','transaction.json')])
+        before=originals()
+        info=audit(self.ctrl)
+        self.assertTrue(info['manualOnly'] and info['consentCorrupt'])
+        self.assertEqual(info['state'],'pending-recovery')
+        for mode in ('recover','revert'):
+            with self.assertRaisesRegex(Incompatible,'manual recovery required'):
+                action(self.ctrl,mode)
+            self.assertEqual(originals(),before)
+
+    def test_10_pending_install_corrupt(self):
+        self.check_pending_corrupt('install')
+
+    def test_10_pending_revert_corrupt(self):
+        self.check_pending_corrupt('revert')
 
     def test_b2_dependency_invalidated_allows_object_bound_revoke_revert(self):
         self.b=fixture(self.app,'1.4.329')
@@ -1091,14 +1316,33 @@ class SettingsSimplifyProtocol(Fixture):
         self.assertEqual(restored['state'],'factory')
         self.assertEqual(restored['revocationReceipt']['status'],'confirmed')
 
-    def test_b3_recover_conflict_marks_error_and_io_error_blocks_retry_mutation(self):
-        with self.assertRaises(Exception):
+    def test_b3_recover_conflict_dir_sync_failure_and_io_error_retry(self):
+        with self.assertRaises(RuntimeError):
             self.install(lambda p:(_ for _ in ()).throw(RuntimeError('boom')) if p=='swapped' else None)
+        self.assertEqual(self.ctrl.read('transaction')['state'],'swapped')
         self.b.target.write_bytes(b'external')
         with patch('sys.stdin',io.StringIO('{"panels":[]}\n')):
             rec=action(self.ctrl,'recover',options=dict(interactive=True))
         self.assertEqual(rec['recovery'],'conflict-manual-recovery')
         self.assertTrue(rec['error'])
+
+    def test_replace_succeeds_before_directory_sync_error(self):
+        a=action(self.ctrl,'enable-auto',self.b.hash,
+                 dict(confirm=True,generation=0,version=self.b.version,appAsarHash=self.b.asar),
+                 check=self.check)
+        with patch('sys.stdin',io.StringIO('{"panels":[]}\n')), \
+             patch('control.sync',side_effect=OSError('dir fsync failed')):
+            with self.assertRaises(ActionFailure) as sync_ctx:
+                action(self.ctrl,'revoke-revert',a['hash'],
+                       dict(confirm=True,interactive=True,targetExpect=self.expect_of(a),
+                            version=a['version'],appAsarHash=a['appAsarHash']))
+        self.assertEqual(sync_ctx.exception.revocation['status'],'unknown')
+        self.assertFalse(sync_ctx.exception.revocation['ledgerClosed'])
+        self.assertIsNone(sync_ctx.exception.retry_of)
+        self.assertEqual(self.ctrl.consent()['generation'],a['generation']+1)
+        self.assertEqual(self.ctrl.consent()['scope'],'revoked')
+        self.assertFalse(self.ctrl.read('ledger')['activeInstall'].get('closed'))
+        self.assertEqual(self.b.target.read_bytes(),self.data)
 
         # I/O error on read_raw -> consentIoError=True, retry stays read-only.
         (self.ctrl.root/'failure.json').write_text(json.dumps({'reason':'keep'}))
@@ -1108,17 +1352,19 @@ class SettingsSimplifyProtocol(Fixture):
             action(self.ctrl,'retry')
         self.assertTrue((self.ctrl.root/'failure.json').exists())
 
-    def test_m5_corrupt_consent_and_bad_ledger_rows_never_resurrect_and_recover_cleanly(self):
+    def test_m5_consistent_future_k_recovers_via_revoke(self):
         self.install()
         with self.ctrl.lock():
             ledger=self.ctrl.read('ledger')
+            tid=ledger['activeInstall']['txId']
             ledger['activeInstall']['consentGeneration']=5
+            ledger['records'][tid]['consentGeneration']=5
             self.ctrl.save('ledger',ledger)
             c=self.ctrl.consent()
             c.update(scope='auto-heal-mac',generation=4,lastRevokedGeneration=0,lastAppliedBuild={'orcaVersion':'bad'})
             self.ctrl.save('consent',c)
         bad=audit(self.ctrl)
-        self.assertTrue(bad['consentCorrupt'] and bad['recoverableByRevoke'] and not bad['active'])
+        self.assertTrue(bad['consentCorrupt'] and bad['recoverableByRevoke'] and not bad['manualOnly'] and not bad['active'])
         with self.assertRaisesRegex(Incompatible,'consent integrity error'):
             action(self.ctrl,'disable-auto',options=dict(confirm=True,generation=4))
         rev=action(self.ctrl,'revoke')
@@ -1127,23 +1373,39 @@ class SettingsSimplifyProtocol(Fixture):
         self.assertEqual(rev['lastRevokedGeneration'],6)
         self.assertNotIn('lastAppliedBuild',self.ctrl.consent())
 
+    def test_m5_same_id_k_conflict_is_manual_only(self):
+        self.install()
+        with self.ctrl.lock():
+            ledger=self.ctrl.read('ledger')
+            ledger['activeInstall']['consentGeneration']=5
+            # records[tid] still has K=0 -> unexplainable conflict -> manualOnly!
+            self.ctrl.save('ledger',ledger)
+        bad=audit(self.ctrl)
+        self.assertTrue(bad['consentCorrupt'] and bad['manualOnly'] and not bad['recoverableByRevoke'])
+
+    def test_m5_bad_ledger_row_quarantined_by_revoke(self):
+        self.install()
         with self.ctrl.lock():
             ledger=self.ctrl.read('ledger')
             ledger.setdefault('records',{})['badrow']=dict(verified=True,consentGeneration='oops')
             self.ctrl.save('ledger',ledger)
-        bad2=audit(self.ctrl)
-        self.assertTrue(bad2['consentCorrupt'] and bad2['recoverableByRevoke'])
-        rev2=action(self.ctrl,'revoke')
-        self.assertFalse(rev2['consentCorrupt'])
+        bad=audit(self.ctrl)
+        self.assertTrue(bad['consentCorrupt'] and bad['recoverableByRevoke'])
+        rev=action(self.ctrl,'revoke')
+        self.assertFalse(rev['consentCorrupt'])
         self.assertTrue(self.ctrl.read('ledger')['records']['badrow']['closed'])
         self.assertEqual(self.ctrl.read('ledger')['records']['badrow']['quarantinedReason'],'invalid_consent_generation')
 
+    def test_m5_corrupt_consent_json_and_pending_manual_only(self):
+        self.install()
         (self.ctrl.root/'consent.json').write_bytes(b'{bad json')
-        bad3=audit(self.ctrl)
-        self.assertTrue(bad3['consentCorrupt'] and not bad3['active'])
+        bad=audit(self.ctrl)
+        self.assertTrue(bad['consentCorrupt'] and bad['recoverableByRevoke'] and not bad['active'])
         self.assertEqual(action(self.ctrl,'revoke')['consentCorrupt'],False)
 
-        (self.ctrl.root/'transaction.json').write_text(json.dumps({'state':'swapped','txId':'a'*32}))
+    def test_m5_pending_bad_json_manual_only(self):
+        with self.assertRaises(Crash):
+            self.install(fail_at('swapped'))
         (self.ctrl.root/'consent.json').write_bytes(b'[]')
         (self.ctrl.root/'failure.json').write_text(json.dumps({'reason':'keep'}))
         man=audit(self.ctrl)
