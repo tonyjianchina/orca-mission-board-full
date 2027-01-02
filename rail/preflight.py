@@ -12,7 +12,7 @@ from discover import (Build, Incompatible, require, sha, companion, encode, enco
 
 HERE=Path(__file__).resolve().parent
 ANALYZER=HERE/'vendor/analyzer.cjs'
-GENERATOR='1.7.20-live-agent'
+GENERATOR='1.7.21-live-agent'
 CHAT_PROBE=1
 RESULTS=('protocolFetchResult','reactEntryResult','navigationResult','coldStartResult')
 

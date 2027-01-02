@@ -57,10 +57,10 @@ test('only the unique, decoded session in this workspace and host may mount, eve
 
 // Drive the real IPC listener through mount and admission. Only Orca's lazy
 // imports, React/DOM, the worker reply and the live feed are fixtures.
-async function openDrawer(code,grant,snapshot,observation='live') {
+async function openDrawer(code,grant,snapshot,observation='live',draft) {
   const phases=[],frames=[],views=[],listeners=new Map()
   const noop=()=>{}
-  let now=1000,changed,layer,cleanup
+  let now=1000,changed,layer,cleanup,storeChanged
   const feed={activate:()=>noop,getSnapshot:()=>new Map([[job.sessionId,snapshot]]),
     getSessionObservation:()=>observation,subscribeSession:(_,fn)=>{changed=fn;return noop}}
   const x=setup(code.replace(/\bimport\(/g,'loadModule('),{
@@ -68,9 +68,10 @@ async function openDrawer(code,grant,snapshot,observation='live') {
       removeEventListener:key=>listeners.delete(key)},
     globals:{generation:'123456abcdef',Date:{now:()=>now},setInterval:noop,clearInterval:noop,
       requestAnimationFrame:fn=>frames.push(fn),cancelAnimationFrame:noop,
-      setTimeout:fn=>fn(),__mbStore:{getState:()=>x.state,subscribe:()=>noop},__mbFeed:()=>feed,
+      setTimeout:fn=>fn(),__mbStore:{getState:()=>x.state,subscribe:fn=>{storeChanged=fn;return noop}},__mbFeed:()=>feed,
       loadModule:path=>({[path.slice(2,-3)]:path.includes('LAZY')?{WithFallback:'chat'}:noop})}
   })
+  if (draft) x.draft=draft
   const root={inert:true,style:{},contains:el=>el===root,querySelector:()=>true}
   Object.assign(x.frame,{addEventListener:noop,removeEventListener:noop})
   x.document.querySelectorAll=selector=>selector==='webview'?[x.frame]:[]
@@ -103,7 +104,12 @@ async function openDrawer(code,grant,snapshot,observation='live') {
       await flush()
     }
   }
-  return {phases,views,root,cleanup,update:next=>{snapshot=next;changed()},input:next=>{
+  function refresh(next) {
+    const old={...x.state}
+    x.state.unifiedTabsByWorktree={[job.worktree]:[next]}
+    storeChanged(x.state,old)
+  }
+  return {phases,views,root,cleanup,refresh,update:next=>{snapshot=next;changed()},input:next=>{
     snapshot=next
     const blocked=[]
     listeners.get('beforeinput')({target:root,preventDefault:()=>blocked.push('default'),
@@ -133,6 +139,21 @@ for (const file of ['drawer.js','vendor/drawer.js']) {
       assert.equal(x.root.inert,true)
       assert.equal(x.phases.at(-1),'recheck')
     }
+  })
+  test(file+' keeps an owned draft through tab refresh but revokes input on a pane change',async t=>{
+    const draft={owner:{workspaceId:job.worktree,executionHostId:'local'},text:''}
+    const x=await openDrawer(code,switched,live,'live',draft)
+    t.after(x.cleanup)
+    assert.deepEqual(x.input(live),[])
+    draft.text='not sent'
+    x.refresh({...tab})
+    assert.deepEqual(x.phases,['mount','ready','visible'])
+    assert.deepEqual(x.input(live),[])
+    assert.equal(draft.text,'not sent')
+    x.refresh({...tab,paneKey:'different'})
+    assert.equal(x.root.inert,true)
+    assert.equal(x.phases.at(-1),'invalid')
+    assert.equal(draft.text,'not sent')
   })
   test(file+' refuses mismatched or unconfirmed sessions before rendering',async t=>{
     for (const [grant,value,phase,observation] of [
