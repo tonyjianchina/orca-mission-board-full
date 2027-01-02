@@ -1199,7 +1199,7 @@ test('点击设置条与诊断信息标题不会关闭右栏、清空草稿或�
     async request(name,input) {
       if (name==='snapshot') return {...summary({hosts:[host],rows,at:now,problems:[]},{}),rail}
       if (name==='detail') return {
-        at:now,lane:'needs',roundId:null,revision:'rev1',event:'e1',available:true,
+        at:now,conversationKey:input.conversationKey,lane:'needs',roundId:null,revision:'rev1',event:'e1',available:true,
         choices:rows[0].question.choices,receipts:{},access:'ok'
       }
       if (name==='mark') { marks++; return true }
