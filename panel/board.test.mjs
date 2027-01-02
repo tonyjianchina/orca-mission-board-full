@@ -276,7 +276,12 @@ test('连续阅读按任务保留顺序，更新、重读、加载失败和移�
   assert.notEqual(seen[b.id],b.at)
   const review=$('feedback').querySelector('.review')
   review.focus()
+  const mutations=[]
+  const observer=new window.MutationObserver(records=>mutations.push(...records))
+  observer.observe($('feedback'),{childList:true,characterData:true,subtree:true})
   await refresh()
+  observer.disconnect()
+  assert.equal(mutations.length,0,'same stale notice and review label must not rewrite feedback')
   assert.ok(document.activeElement===review)
   review.click()
   await delay(0)
@@ -1866,14 +1871,15 @@ test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确�
   const serverReceipts={'local/item/cap-acc':{'0':'accepted'}}
   let detailOverride={}
   let nextErrById={}
-  let snapFail=false
+  let snapFail=false,partial=false
   const events=new Map(),sends=[]
   window.orca={plugin:{
     on:(name,fn)=>events.set(name,fn),
     async request(name,input) {
       if (name==='snapshot') {
         if (snapFail) throw new Error('offline')
-        return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+        return summary({hosts:[host],rows:partial ? rows.filter(r=>r.number!==103) : rows,
+          at:Date.now(),problems:partial ? [{host:host.id,message:'partial'}] : []},{})
       }
       if (name==='detail') {
         const r=rows.find(x=>x.id===input.id)
@@ -1890,7 +1896,17 @@ test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确�
       }
     }
   }}
-  await import('./board.js?p1b-capacity-and-manual')
+  // Exercise the production handlers with a test-only two-scope cache.
+  const dir=mkdtempSync(join(tmpdir(),'mb-capacity-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  cpSync(new URL('.',import.meta.url),dir,{recursive:true,filter:src=>!src.endsWith('.test.mjs')})
+  writeFileSync(join(dir,'package.json'),'{"type":"module"}\n')
+  const file=join(dir,'board.js')
+  const source=readFileSync(file,'utf8')
+  assert.match(source,/const receiptStore = createReceiptStore\(\)/)
+  writeFileSync(file,source.replace('const receiptStore = createReceiptStore()',
+    'export const receiptStore = createReceiptStore({maxScopes:2})'))
+  const {receiptStore}=await import(pathToFileURL(file).href)
   await delay(0)
   const $=id=>document.getElementById(id)
   $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
@@ -1905,7 +1921,7 @@ test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确�
   nextErrById['local/item/cap-unc']='Request timed out'
   $('choices').querySelector('.option').onclick({isTrusted:true})
   await delay(20)
-  const sendsAfterUnc=sends.length
+  assert.equal(sends.length,1)
 
   await openById('local/item/cap-rev')
   nextErrById['local/item/cap-rev']='会话不唯一，送达待核对，请查看原会话'
@@ -1916,9 +1932,28 @@ test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确�
   assert.equal($('approvalDock').hidden,true,'detail-only accepted hides dock')
   serverReceipts['local/item/cap-acc']={}
 
-  // Switch away and overflow the production receiptStore (maxScopes=128) with 132 distinct confirmed scopes on cap-fill!
+  // While the snapshot omits 103, protect both 103 and a newly observed accepted 106.
+  // The ineligible host must not retire either scope during capacity pressure.
   await openById('local/item/cap-fill')
-  for (let i=1;i<=132;i++) {
+  snapFail=true
+  await events.get('updated')()
+  assert.match($('feedback').textContent,/数据不完整/)
+  const mutations=[]
+  const observer=new window.MutationObserver(records=>mutations.push(...records))
+  observer.observe($('feedback'),{childList:true,characterData:true,subtree:true})
+  await events.get('updated')()
+  observer.disconnect()
+  assert.equal(mutations.length,0,'same failure feedback must not rewrite the DOM')
+  snapFail=false
+  await events.get('updated')()
+  const extra={...rows[2],id:'local/item/partial',number:106,title:'部分数据卡',at:now-6,
+    question:{revision:'r106',event:'e106'}}
+  rows.push(extra)
+  partial=true
+  await events.get('updated')()
+  events.get('reply-state')({id:extra.id,at:extra.at,roundId:null,
+    conversationKey:conversationKey(extra),revision:'r106',key:'0',status:'accepted'})
+  for (let i=1;i<=3;i++) {
     rows[3].at=now+100+i
     rows[3].question={revision:'rf-'+i,event:'ef-'+i}
     await events.get('updated')()
@@ -1927,33 +1962,33 @@ test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确�
       conversationKey:conversationKey(rows[3]),revision:'rf-'+i,key:'0',status:'accepted'
     })
   }
-  // Even an incomplete/failed snapshot or lane switch must NOT drop live scopes
-  snapFail=true
-  await events.get('updated')()
-  snapFail=false
-  await events.get('updated')()
+  assert.equal(receiptStore.confirmedCount(),5,'all five confirmed scopes protected under partial snapshot')
+  partial=false
+  await openById(extra.id)
+  assert.equal($('choices').querySelector('.option').disabled,true,'new partial-snapshot confirmation persists')
+  assert.equal(receiptStore.confirmedCount(),3,'complete snapshot allows obsolete history to be pruned')
 
   // Verify cap-unc STILL locked as unknown and zero new sends on click
   await openById('local/item/cap-unc')
-  assert.equal($('choices').querySelector('.option').disabled,true,'uncertain survives >128 scope overflow')
+  assert.equal($('choices').querySelector('.option').disabled,true,'uncertain survives capacity pressure')
   assert.match($('approvalTitle').textContent,/送达待核对/)
   const sendsBeforeClick=sends.length
   $('choices').querySelector('.option').onclick({isTrusted:true})
   assert.equal(sends.length,sendsBeforeClick,'must NOT resend locked uncertain item')
-  assert.ok(sendsBeforeClick>=sendsAfterUnc)
+  assert.equal(sendsBeforeClick,2)
 
   // Verify cap-rev STILL locked on non-authoritative placeholder after overflow, then unlocks ONLY on fresh authoritative empty read
   detailOverride['local/item/cap-rev']={readOnly:true,receipts:{}}
   await openById('local/item/cap-rev')
-  assert.equal($('choices').querySelector('.option').disabled,true,'revocable lock survives >128 overflow + readOnly placeholder')
+  assert.equal($('choices').querySelector('.option').disabled,true,'revocable lock survives capacity pressure + readOnly placeholder')
   assert.match($('approvalTitle').textContent,/提交失败/,'revocable failed lock remains active after readOnly placeholder')
   detailOverride['local/item/cap-rev']={}
   await openById('local/item/cap-rev')
   assert.equal($('choices').querySelector('.option').disabled,false,'fresh authoritative empty read unlocks revocable lock')
 
-  // Verify cap-acc (detail-only accepted on live board) STILL accepted on stale empty read after >128 overflow
+  // Verify cap-acc (detail-only accepted on live board) STILL accepted on stale empty read after capacity pressure
   await openById('local/item/cap-acc')
-  assert.equal($('approvalDock').hidden,true,'detail-only accepted on live board survives >128 overflow + stale empty read')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted on live board survives capacity pressure + stale empty read')
 
   // 2. P2: Independent manual reply success -> delayed manual unknown push -> subsequent empty reload
   await openById('local/item/man-solo')

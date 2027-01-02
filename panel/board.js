@@ -69,10 +69,15 @@ function refreshLiveBoardScopes() {
     if (!set) { set = new Set(); byHost.set(row.host, set) }
     set.add(scope)
   }
+  // A partial snapshot can establish a new live scope but cannot retire an old one.
   for (const host of board.hosts || []) {
-    // Never shrink live scopes for a host with incomplete or stale snapshot data.
-    if (!taskDataReady(board, host.id)) continue
-    hostLiveScopes.set(host.id, byHost.get(host.id) || new Set())
+    if (taskDataReady(board, host.id)) hostLiveScopes.delete(host.id)
+  }
+  for (const [host, scopes] of byHost) {
+    const live = hostLiveScopes.get(host)
+    if (live) {
+      for (const scope of scopes) live.add(scope)
+    } else hostLiveScopes.set(host, scopes)
   }
 }
 function isLiveBoardScope(scope) {
