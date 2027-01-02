@@ -1148,3 +1148,128 @@ test('中文界面主对话卡片与右栏标题统一带 Bot 前缀，底部元
   assert.equal($('title').textContent,'【OPC 经营看板】-主对话')
   $('close').click()
 })
+
+test('点击设置条与诊断信息标题不会关闭右栏、清空草稿或批复选项，Escape 多焦点回焦且迟到探针不触发重载',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[{
+    id:'local/item/r1',host:'local',lane:'needs',at:now,source:'bot',botId:'bot1',owner:'Bot1',
+    title:'请审批方案',canReply:true,session:'s1',number:101,
+    question:{revision:'rev1',event:'e1',available:true,choices:[{question:'是否同意',multi:true,replies:[{label:'同意'},{label:'暂缓'}]}]}
+  }]
+  let rail={
+    version:'1.4.329',electron:'45.8.2',state:'recorded-installed',hash:'H1',appAsarHash:'ASAR',
+    active:true,qualified:true,scope:'auto-heal-mac',generation:3,lastRevokedGeneration:1,
+    consentPersisted:true,activeInstallEventId:'e'.repeat(32),activeInstallClosed:false,lastTxId:'t'.repeat(32),
+    installEventId:'e'.repeat(32),bridgeGen:'0123456789ab',
+    capabilities:{navigationBridge:true,ownerWindow:true,readSync:true,nativePicker:true,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true}
+  }
+  const events=new Map()
+  const railCalls=[]
+  let probeGate=null,marks=0
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return {...summary({hosts:[host],rows,at:now,problems:[]},{}),rail}
+      if (name==='detail') return {
+        at:now,lane:'needs',roundId:null,revision:'rev1',event:'e1',available:true,
+        choices:rows[0].question.choices,receipts:{},access:'ok'
+      }
+      if (name==='mark') { marks++; return true }
+      if (name==='probeBridge') {
+        if (probeGate) return probeGate.promise
+        return {ready:true,reloadEvent:null}
+      }
+      if (name==='railChange') {
+        railCalls.push(input)
+        rail={...rail,scope:'revoked',generation:4}
+        return {...rail,outcome:'ok',changed:true}
+      }
+      return true
+    }
+  }}
+  await import('./board.js?m4-rail-bubble')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  document.querySelector('.card[data-row-id="local/item/r1"] .title').click()
+  // Item 14: Wait until detail AND choice buttons actually finish rendering!
+  for (let i=0;i<200 && $('choices').querySelectorAll('button.option').length===0;i++) await delay(5)
+  assert.ok(!$('drawer').hidden)
+  const choiceBtn=$('choices').querySelector('button.option')
+  assert.ok(choiceBtn)
+  choiceBtn.onclick({isTrusted:true})
+  assert.equal(choiceBtn.getAttribute('aria-pressed'),'true')
+  assert.equal(choiceBtn.querySelector('b').textContent,'✓')
+  $('reply').value='保留这份草稿'
+  $('reply').dispatchEvent(new window.Event('input'))
+
+  // Open #railOffer, click real <summary>, #railNote, #railSummary, AND toggle #railAutoToggle!
+  $('railToggle').click()
+  assert.ok(!$('railOffer').hidden)
+  $('railDiag').querySelector('summary').click()
+  $('railNote').click()
+  $('railSummary').click()
+  $('railAutoToggle').checked=false
+  $('railAutoToggle').onchange()
+  await delay(10)
+  assert.equal(railCalls.at(-1)?.action,'disable-auto')
+  assert.ok(!$('drawer').hidden)
+  assert.equal($('reply').value,'保留这份草稿')
+  assert.equal(choiceBtn.getAttribute('aria-pressed'),'true')
+  assert.equal(marks,0)
+
+  // Close button inside #railOffer closes only #railOffer, keeps #drawer + draft + picked choice!
+  $('railClose').click()
+  assert.ok($('railOffer').hidden && !$('drawer').hidden)
+  assert.equal($('reply').value,'保留这份草稿')
+  assert.equal(choiceBtn.getAttribute('aria-pressed'),'true')
+  assert.equal(document.activeElement,$('railToggle'))
+
+  // Escape from multiple focus points (<summary>, #railAutoToggle, #railClose) closes only #railOffer!
+  for (const target of [$('railDiag').querySelector('summary'),$('railAutoToggle'),$('railClose')]) {
+    $('railToggle').click()
+    assert.ok(!$('railOffer').hidden)
+    target.focus()
+    target.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+    assert.ok($('railOffer').hidden)
+    assert.ok(!$('drawer').hidden)
+    assert.equal($('reply').value,'保留这份草稿')
+    assert.equal(choiceBtn.getAttribute('aria-pressed'),'true')
+    assert.equal(document.activeElement,$('railToggle'))
+  }
+
+  // Item 11: Stale probeBridge response arriving AFTER rail-progress pushed a new installEventId
+  // WITHOUT firing updated (board.rail is still old!) MUST be discarded cleanly (no reload banner)!
+  probeGate=Promise.withResolvers()
+  const probingPushOnly=window.probe()
+  events.get('rail-progress')({...rail,installEventId:'d'.repeat(32),activeInstallEventId:'d'.repeat(32),bridgeGen:'fedcba987654',seq:10})
+  probeGate.resolve({ready:false,reloadEvent:'e'.repeat(32)})
+  probeGate=null
+  await probingPushOnly
+  assert.ok($('railResult').hidden)
+
+  // Item 11: Stale probeBridge response arriving AFTER updated switched installEventId is also discarded!
+  probeGate=Promise.withResolvers()
+  const probing=window.probe()
+  rail={...rail,installEventId:'f'.repeat(32),activeInstallEventId:'f'.repeat(32),bridgeGen:'abcdef012345',seq:11}
+  await events.get('updated')()
+  probeGate.resolve({ready:false,reloadEvent:'d'.repeat(32)})
+  probeGate=null
+  await probing
+  assert.ok($('railResult').hidden)
+
+  // Item 14: Uncommitted choice selection protects against reload even after clearing text draft!
+  $('reply').value=''
+  $('reply').dispatchEvent(new window.Event('input'))
+  probeGate=Promise.withResolvers()
+  const validProbe=window.probe()
+  probeGate.resolve({ready:false,reloadEvent:'f'.repeat(32)})
+  probeGate=null
+  await validProbe
+  assert.ok(!$('railResult').hidden)
+  document.hasFocus=()=>true
+  await $('reloadWindow').onclick({isTrusted:true})
+  assert.match($('reloadHint').textContent,/未发送的回复或选项/)
+  $('close').click()
+})

@@ -1223,7 +1223,7 @@ document.addEventListener('click',event=>{
   if (event.composedPath().includes($('issues')) || event.composedPath().includes($('issueToggle'))) return
   if (!$('issues').hidden) showIssues(false)
   // React may already have replaced the clicked SVG when the event bubbles.
-  if (event.composedPath().some(node=>node.matches?.('#drawer,.card,#sidebar,button,input,select,label,dialog'))) return
+  if (event.composedPath().some(node=>node.matches?.('#drawer,#railOffer,.card,#sidebar,button,input,select,label,dialog'))) return
   closeDetail()
 })
 $('wide').hidden = editor
@@ -1266,15 +1266,37 @@ const displayReload=reloadControls(request,()=>sending || modelControls.busy() |
   detail?.picks?.some((picks,index)=>picks.size && !detail.receipts?.[index]))
 let lastReady=false
 let probing=false,freshDocument=true
+function acceptedRailInstall() {
+  const accepted=displayRail.acceptedInstall?.()
+  if (accepted?.received) return accepted
+  return {
+    controllerId:board?.rail?.controllerId ?? null,
+    installEventId:board?.rail?.installEventId ?? null,
+    bridgeGen:board?.rail?.bridgeGen ?? null
+  }
+}
+
 async function probeBridge() {
   if(probing) return
   probing=true
+  const {controllerId,installEventId:reqInstall,bridgeGen:reqGen}=acceptedRailInstall()
+  const stillCurrent=()=>{
+    const current=acceptedRailInstall()
+    return current.controllerId===controllerId && current.installEventId===reqInstall && current.bridgeGen===reqGen
+  }
   try {
     const waiting=editor && detail && !detail.ticket && !detail.retriedDrawer && selected?.lane==='needs' &&
       !selected.number && selected.canReply && !chat.readOnly() ? detail : null
     const result=await request('probeBridge',{fresh:freshDocument,waitingDrawer:!!waiting})
+    if (!stillCurrent()) return
     freshDocument=false
     displayReload(result?.reloadEvent,result?.ready)
+    const drawerReady=waiting ? !!result?.drawerReady
+      : chat.ready?.() ? true
+      : !$('railOffer').hidden ? 'paused'
+      : 'unprobed'
+    displayRail.setWindowState?.({probed:true,ready:!!result?.ready,drawerReady,
+      reloadEvent:result?.reloadEvent ?? null,installEventId:reqInstall,bridgeGen:reqGen,at:Date.now()})
     if (result?.ready) chat.resume()
     if (waiting && detail===waiting && result?.drawerReady) {
       waiting.drawerReady=true
@@ -1284,7 +1306,9 @@ async function probeBridge() {
       lastReady=!!result?.ready
       if(board) void fetchBoard()
     }
-  } catch {} finally {probing=false}
+  } catch {
+    if (stillCurrent()) displayRail.setWindowState?.(null)
+  } finally {probing=false}
 }
 void probeBridge()
 setInterval(probeBridge,5000)

@@ -357,3 +357,49 @@ test('a same-version replacement invalidates a checked native grant without runn
     assert(!(await rail.status()).active)
   }
 })
+
+test('frozen snapshots publish new seq on confirm/consume and ignore stale writes after install replacement',async()=>{
+  let time=0,seq=1
+  let current=Object.freeze({active:true,bridgeGen:gen,installEventId:'ev1',staleAtCommit:['A'],
+    capabilities:{navigationBridge:true},seq})
+  let gate=Promise.withResolvers()
+  let entered=Promise.withResolvers()
+  const events=[]
+  const api=bridgeWindows(()=>current,async(mode,event)=>{
+    events.push([mode,event])
+    if (mode==='consume' && event==='ev1') {
+      entered.resolve()
+      await gate.promise
+    }
+    return true
+  },()=>time,(event,confirm)=>{
+    if (current.installEventId!==event) return
+    current=Object.freeze({...current,seq:++seq,
+      ...(confirm?{firstLaunchConfirmed:true,noticeConsumed:true}:{noticeConsumed:true})})
+  })
+  // Item 13: Wait until ev1 genuinely enters persist('consume') before replacing with ev2!
+  await api.update('A')
+  time+=6000
+  const pending=api.update('A')
+  await entered.promise
+  current=Object.freeze({active:true,bridgeGen:gen,installEventId:'ev2',staleAtCommit:['B'],
+    capabilities:{navigationBridge:true},seq:++seq})
+  gate.resolve()
+  const res=await pending
+  assert.equal(res.notice,false)
+  assert.equal(current.noticeConsumed,undefined)
+  // Same-event consume on ev2 succeeds and publishes new seq on frozen snapshot.
+  await api.update('B')
+  time+=6000
+  const seqBeforeConsume=current.seq
+  const res2=await api.update('B')
+  assert.equal(res2.notice,true)
+  assert.equal(current.noticeConsumed,true)
+  assert(current.seq>seqBeforeConsume)
+  // Confirm on frozen snapshot publishes new seq cleanly without TypeError.
+  const seqBeforeConfirm=current.seq
+  await api.update('A',gen)
+  assert.equal(current.firstLaunchConfirmed,true)
+  assert(current.seq>seqBeforeConfirm)
+  assert.deepEqual(events,[['consume','ev1'],['consume','ev2'],['confirm','ev2']])
+})

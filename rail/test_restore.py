@@ -23,10 +23,13 @@ class PureFixture(Fixture):
 
     def test_retry_clears_only_failure(self):
         control=self.ctrl
+        # Produce a complete rolled-back transaction with the real writer.
+        with self.assertRaises(InterruptedError):
+            self.install(lambda stage: (_ for _ in ()).throw(InterruptedError()) if stage=='prepared' else None)
         with control.lock():
+            self.assertEqual(control.recover(),'rolled-back')
             control.revoke()
             control.save('ledger',{'records':{}})
-            control.save('transaction',{'state':'rolled-back'})
             control.save('failure',dict(fingerprint=fingerprint(self.b),permanent=True,reason='old failure'))
         def protected():
             paths=[control.root/(key+'.json') for key in ('consent','ledger','transaction')]
@@ -137,6 +140,26 @@ class PureFixture(Fixture):
                 (p/'disabled-v2').touch()
             self.assertTrue(self.ctrl.disabled())
             self.assertFalse(self.ctrl.disabled(True))
+
+    def test_lock_timeout_raises_cleanly(self):
+        import fcntl
+        self.ctrl.root.mkdir(parents=True,exist_ok=True)
+        with (self.ctrl.root/'rail.lock').open('a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaisesRegex(Incompatible,'lock-timeout'):
+                with self.ctrl.lock(timeout=0.08):
+                    pass
+
+    def test_audit_reports_stable_identity_and_integrity_fields(self):
+        info=audit(self.ctrl)
+        self.assertFalse(info['consentPersisted'])
+        self.assertFalse(info['consentCorrupt'])
+        self.assertFalse(info['consentIoError'])
+        self.assertFalse(info['manualOnly'])
+        self.assertEqual(info['generation'],0)
+        self.assertEqual(info['lastRevokedGeneration'],0)
+        self.assertIsNone(info['activeInstallEventId'])
+        self.assertIsNone(info['activeInstallClosed'])
 
     def test_registered(self):
         for prefix in ('4b9fd5f5117b','59d1ecc84679','104c6294338d'):

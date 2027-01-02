@@ -5,6 +5,7 @@ import {agentHistory,visibleTranscript} from './sources.mjs'
 import {conversation,drawerBridge,fitDetail} from './drawer.mjs'
 import {replyHandler} from './actions.mjs'
 import {completionState} from './read-state.mjs'
+import {railController} from './rail/lifecycle.mjs'
 
 const a='11000000-0000-4000-8000-000000000001'
 const b='11000000-0000-4000-8000-000000000002'
@@ -289,6 +290,116 @@ test('installation replacement, bad feed, pane or host change invalidates an exi
     assert.equal(h.events.at(-1).data.phase,'invalid')
     assert.throws(()=>h.bridge.authorize(h.board.rows[0],d,panel))
   }
+})
+
+test('real railController metaBusy during delayed grant/disable-auto keeps Window B 2s renewal, readAt, reply and nav intact while revoke invalidates all',async t=>{
+  // Item 13: Real controller + Window B independent handshake + native.key read fixture + 2s timer advance + real reply dispatch!
+  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:Date.now()})
+  const panelB={id:'editor-B',surface:'editor',contributionId:'wide'}
+  const chatB='9068917c-d93e-4b49-92b6-8eadefcfda99'
+  let gate=null,inFlight=null
+  let backendState={
+    active:true,qualified:true,state:'recorded-installed',version:'1.4.329',hash:'H1',appAsarHash:'ASAR',
+    scope:'auto-heal-mac',generation:3,lastRevokedGeneration:1,consentPersisted:true,
+    bridgeGen:generation,installEventId:'grant-1',activeInstallEventId:'grant-1',activeInstallClosed:false,
+    capabilities:{nativeChatProbe:1,nativeChatEmbed:true,navigationBridge:true,readSync:true}
+  }
+  const rail=railController(async(mode)=>{
+    if (mode==='audit' || mode==='coordinate') return {...backendState}
+    if (mode==='disable-auto') {
+      inFlight.resolve()
+      await gate.promise
+      backendState={...backendState,scope:'revoked',generation:4}
+      return {...backendState}
+    }
+    if (mode==='grant') {
+      inFlight.resolve()
+      await gate.promise
+      backendState={...backendState,scope:'auto-heal-mac',generation:5}
+      return {...backendState}
+    }
+    if (mode==='revoke') {
+      backendState={...backendState,active:false,scope:'revoked',generation:6,lastRevokedGeneration:6,activeInstallClosed:true}
+      return {...backendState,revocationReceipt:{status:'confirmed',revokedGeneration:6,ledgerClosed:true}}
+    }
+    return {...backendState}
+  })
+  t.after(()=>rail.dispose())
+  await rail.status()
+  await rail.windows.update(panelB.id,generation,chatB)
+
+  const rowA=sample(a)
+  rowA.native={key:rowA.conversation.paneKey,at:rowA.at}
+  const rows=[rowA,sample(b)]
+  const board={rows,at:Date.now(),problems:[]}
+  const handlers={},events=[],sent=[]
+  const api={panels:{handle:(key,fn)=>handlers[key]=fn,post:(name,data,to)=>events.push({name,data,to})}}
+  const run=async(host,args)=>{
+    if (args[1]==='show')
+      return {kind:'chat',orcaSessionId:a,places:[{orcaSessionId:a,updatedAt:rows[0].at,...rows[0].conversation}]}
+    if (args[1]==='read') return {orcaSessionId:a,entries}
+    sent.push(args[2])
+    return {status:'accepted',receipt:{orcaSessionId:a,requestId:'req-'+sent.length}}
+  }
+  const bridge=drawerBridge(api,rail,()=>board,run,()=>true)
+  t.after(()=>bridge.dispose())
+  const reply=replyHandler(run,new Map(),undefined,undefined,bridge.authorize)
+
+  const d=await bridge.load(rows[0],{conversationKey:conversationKey(rows[0])},panelB)
+  assert.ok(d.ticket,'Window B must receive a valid native drawer ticket')
+  const exec=(name,input)=>handlers[name](name==='claimDrawer'?{chat:chatB,...input}:input,{panel:panelB})
+  const token={ticket:d.ticket,cycle:1,generation}
+  assert.equal(exec('drawerPrepare',token),true)
+  assert.ok(await exec('claimDrawer',{...token,phase:'mount'}))
+  assert.equal(exec('drawerSignal',{...token,box}),true)
+  assert.equal(await exec('claimDrawer',{...token,phase:'ready'}),true)
+  assert.equal(await exec('claimDrawer',{...token,phase:'visible'}),true)
+
+  const renewals=[]
+  const renewalTimer=setInterval(()=>{
+    renewals.push(exec('claimDrawer',{...token,phase:'renew',readAt:rowA.at}))
+  },2000)
+  t.after(()=>clearInterval(renewalTimer))
+
+  // Window A runs delayed disable-auto across a 2s renewal interval -> Window B readAt, nav & real reply survive!
+  gate=Promise.withResolvers(); inFlight=Promise.withResolvers()
+  const pOff=rail.change({action:'disable-auto',confirm:true,generation:3})
+  await inFlight.promise
+  t.mock.timers.tick(2000)
+  const midOff=await rail.status()
+  assert.equal(midOff.metaBusy,true)
+  assert.equal(midOff.busy,false)
+  assert.equal(renewals.length,1)
+  assert.deepEqual(await renewals.shift(),{readAt:rowA.at})
+  assert.equal(rail.windows.canNavigate(panelB.id,generation),true)
+  await reply(rowA,{...d,confirm:true,text:'ok during metaBusy',at:rowA.at,roundId:rowA.roundId,version:null,revision:null},panelB)
+  assert.deepEqual(sent,['orca_session_id:'+a])
+  gate.resolve()
+  assert.equal((await pOff).outcome,'ok')
+
+  // Window A runs delayed grant across another 2s renewal interval -> readAt & authorize still survive!
+  gate=Promise.withResolvers(); inFlight=Promise.withResolvers()
+  const pOn=rail.change({action:'grant',confirm:true,hash:'H1',generation:4})
+  await inFlight.promise
+  t.mock.timers.tick(2000)
+  assert.equal((await rail.status()).metaBusy,true)
+  assert.equal(renewals.length,1)
+  assert.deepEqual(await renewals.shift(),{readAt:rowA.at})
+  bridge.authorize(rowA,d,panelB)
+  gate.resolve()
+  assert.equal((await pOn).outcome,'ok')
+
+  // Real revoke immediately invalidates Window B renewal, authorization, AND reply dispatch!
+  assert.equal((await rail.change({action:'revoke',confirm:true})).outcome,'ok')
+  assert.equal(rail.windows.canNavigate(panelB.id,generation),false)
+  t.mock.timers.tick(2000)
+  assert.equal(renewals.length,1)
+  assert.equal(await renewals.shift(),null)
+  assert.equal(events.at(-1).data.phase,'invalid')
+  assert.throws(()=>bridge.authorize(rowA,d,panelB))
+  const replyAfterRevoke=replyHandler(run,new Map(),undefined,undefined,bridge.authorize)
+  await assert.rejects(replyAfterRevoke(rowA,{...d,confirm:true,text:'blocked after revoke',at:rowA.at,roundId:rowA.roundId,version:null,revision:null},panelB),/会话标识已变化/)
+  assert.deepEqual(sent,['orca_session_id:'+a])
 })
 
 test('an item changing chats or live panes cannot inherit an old read at the same timestamp',()=>{

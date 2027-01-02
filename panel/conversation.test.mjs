@@ -396,10 +396,10 @@ test('persistent sidebar status leaves the native chat connected; closing settin
   await delay(100)
   assert(!chat.native() && !$('railOffer').hidden)
   assert.equal(calls.at(-1).input.box,null)
-  $('railMore').open=true
+  $('railDiag').open=true
   $('railClose').click()
   await delay(150)
-  assert($('railOffer').hidden && !$('railMore').open)
+  assert($('railOffer').hidden && !$('railDiag').open)
   assert(calls.at(-1).input.box)
   notify('ready')
   assert(chat.native() && $('thread').hidden)

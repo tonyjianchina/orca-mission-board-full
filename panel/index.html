@@ -55,26 +55,32 @@
     </div>
   </header>
   <div class="bar" id="railOffer" hidden>
-    <span role="status" id="railSummary"></span>
-    <div class="bar" id="railMain">
-      <button id="railConfirm" class="primary" aria-describedby="railSummary"></button>
-      <button id="railRecover"></button>
-      <button id="railCancel"></button>
+    <div id="railHead" class="bar">
+      <span role="status" id="railSummary"></span>
+      <button id="railClose" aria-label="关闭提示">×</button>
     </div>
-    <details id="railMore">
-      <summary>更多设置</summary>
-      <div id="railRecovery"></div>
-      <button id="railAuto" class="primary" aria-describedby="railRecovery railSummary"></button>
+    <div class="bar" id="railControls">
+      <button id="railConfirm" class="primary" aria-describedby="railSummary"></button>
+      <label id="railAutoWrap" class="rail-check" hidden>
+        <input type="checkbox" id="railAutoToggle">
+        <span id="railAutoLabel"></span>
+      </label>
+      <button id="railOnce" class="primary" aria-describedby="railSummary"></button>
+      <button id="railRecover" class="primary" aria-describedby="railSummary"></button>
+      <button id="railCancel"></button>
+      <button id="railRestore"></button>
+      <button id="railUndo"></button>
+      <button id="railStopAuto"></button>
+      <button id="railRevoke"></button>
+    </div>
+    <details id="railDiag">
+      <summary>诊断信息</summary>
       <div id="railNote"></div>
-      <div class="bar" id="railAdvanced">
-        <button id="railOnce" aria-describedby="railNote"></button>
-        <button id="railRestore"></button>
+      <div class="bar" id="railDiagActions">
         <button id="railRetry"></button>
-        <button id="railRevoke"></button>
-        <button id="railUndo"></button>
+        <button id="railDiagStopAuto"></button>
       </div>
     </details>
-    <button id="railClose"  aria-label="关闭提示">×</button>
   </div>
   <div class="content">
     <aside id="sidebar" aria-label="主机、Bot 和项目" hidden>
