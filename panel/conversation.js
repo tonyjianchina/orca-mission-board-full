@@ -18,13 +18,30 @@ const issues={
 }
 export const verificationMessage=code=>t(issues[code] || issues.invalid)
 
+function scheduleFrame(fn) {
+  const view=document.defaultView || globalThis.window
+  if (typeof view?.requestAnimationFrame==='function') {
+    return {type:'raf',id:view.requestAnimationFrame(fn),view}
+  }
+  return {type:'timeout',id:setTimeout(fn,16)}
+}
+
+function cancelFrame(handle) {
+  if (!handle) return
+  if (handle.type==='raf' && typeof handle.view?.cancelAnimationFrame==='function') {
+    handle.view.cancelAnimationFrame(handle.id)
+  } else {
+    clearTimeout(handle.id)
+  }
+}
+
 // The guest owns the available space and fallback history. Only the host
 // can resolve a ticket and create a NativeChatView. Never place session IDs,
 // paths, RPC names or snippets of transcript in the geometry message.
-export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
-  const drawer=$('drawer'),slot=$('conversation'),thread=$('thread')
+export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},getDockMode=()=>'') {
+  const drawer=$('drawer'),stage=$('chatStage'),slot=$('conversation'),thread=$('thread')
   const bar=$('chatBar'),state=$('chatState'),toggle=$('chatToggle')
-  let item,sequence=0,timer,layout,retry
+  let item,sequence=0,timer,layout,layoutKey=null,retry,finalRetry,relayoutFrame,relayoutTimer
   function label(text,error=false) {
     const value=t(text)
     if (state.textContent!==value) state.textContent=value
@@ -76,6 +93,38 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
         thread.scrollTop=thread.scrollHeight
     })
   }
+  function clearMountTimer(owner=item) {
+    clearTimeout(timer)
+    timer=null
+    if (owner?.mountTimer) {
+      clearTimeout(owner.mountTimer)
+      owner.mountTimer=null
+    }
+  }
+  function clearLayoutTimer() {
+    clearTimeout(layout)
+    layout=null
+    layoutKey=null
+  }
+  function clearRelayout() {
+    cancelFrame(relayoutFrame)
+    relayoutFrame=null
+    clearTimeout(relayoutTimer)
+    relayoutTimer=null
+  }
+  function clearFinalRetry() {
+    clearTimeout(finalRetry)
+    finalRetry=null
+  }
+  function clearAttemptBlocks(owner) {
+    if (!owner) return
+    owner.blockedAttemptKey=null
+    owner.blockedRestoredKey=null
+    owner.failedAttemptKey=null
+    owner.restoredAttemptKey=null
+    owner.failedAttemptCount=0
+    owner.pendingAttemptKey=null
+  }
   function signal(box,close=false) {
     const owner=item
     const cycle=owner.cycle=++sequence
@@ -100,7 +149,8 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     })
   }
   function suspend(close=false) {
-    clearTimeout(timer)
+    clearMountTimer(item)
+    clearRelayout()
     if (item?.ticket && (close || item.box)) signal(null,close)
     if (item) {
       item.ready=false
@@ -111,6 +161,8 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
   }
   function fail(reason) {
     if (!item) return
+    clearFinalRetry()
+    clearAttemptBlocks(item)
     suspend()
     item.reason=reason
     if (['invalid','ambiguous','recheck','grant'].includes(reason)) {
@@ -125,6 +177,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     if (!item) return
     const chat=item.chat && (!!item.history?.messages?.length || !!item.ticket && !item.reason)
     slot.hidden=!chat
+    if (stage) stage.hidden=!chat
     drawer.toggleAttribute('data-chat',chat)
     toggle.hidden=!item.history?.messages?.length && (!item.ticket || !!item.reason)
     toggle.textContent=t(chat?'任务详情':'返回对话')
@@ -153,61 +206,235 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
         rect.right>window.innerWidth+1 || rect.bottom+extra>window.innerHeight+1) return null
     return [window.innerWidth,window.innerHeight,rect.left,rect.top,rect.width,rect.height+extra]
   }
+  // Sampled in the stable fallback layout before toggling pending/compose.
+  // Keeps exact raw coordinates and critical boundary booleans so subpixel
+  // boundary crossings (e.g. 7.984375 -> 8) are never merged.
+  function stableAttemptKey(owner) {
+    const rect=slot.getBoundingClientRect()
+    const extra=!$('compose').hidden ? $('compose').getBoundingClientRect().height : 0
+    return JSON.stringify([
+      owner.ticket,
+      window.innerWidth,window.innerHeight,
+      rect.left,rect.top,rect.width,rect.height,
+      extra,
+      getDockMode() || '',
+      Boolean(eligible()),
+      Boolean(geometry(true))
+    ])
+  }
+  function scheduleKey(owner) {
+    const rect=slot.getBoundingClientRect()
+    const extra=!$('compose').hidden ? $('compose').getBoundingClientRect().height : 0
+    return JSON.stringify([
+      owner.ticket,
+      window.innerWidth,window.innerHeight,
+      rect.left,rect.top,rect.width,rect.height+extra,
+      getDockMode() || '',
+      Boolean(eligible()),
+      Boolean(geometry(true))
+    ])
+  }
+  function sendReadyLayout(owner,box,throttleMs) {
+    const {ticket,cycle}=owner
+    owner.box=box
+    if (throttleMs===160) owner.nextLayout=performance.now()+160
+    else owner.nextDiscreteLayout=performance.now()+throttleMs
+    const layoutId=++owner.layoutId
+    void request('drawerSignal',{ticket,cycle,box,layoutId}).catch(()=>null).then(ok=>{
+      if (!ok && item===owner && owner.cycle===cycle && owner.layoutId===layoutId)
+        fail(ok===false?'grant':'unavailable')
+    })
+  }
   function measure() {
-    if (!item || !item.ticket || item.reason || item.paused || retry) return
-    const box=eligible() && geometry(true)
-    if (box && item.box && box.every((n,i)=>Math.abs(n-item.box[i])<.5)) return
-    if (box && item.ready && item.box) {
-      // A resize within the same visible view is geometry only. Never tear
-      // down the native editor when the header, approval or host width moves.
-      const owner=item,{ticket,cycle}=owner
-      owner.box=box
-      // Layout notifications share the editor's IPC quota with replies,
-      // permissions and snapshots. Sample a drag, including its final frame.
-      owner.nextLayout=performance.now()+160
-      const layoutId=++owner.layoutId
-      void request('drawerSignal',{ticket,cycle,box,layoutId}).catch(()=>null).then(ok=>{
-        if (!ok && item===owner && owner.cycle===cycle && owner.layoutId===layoutId)
-          fail(ok===false?'grant':'unavailable')
-      })
+    if (!item || !item.ticket || item.reason || item.paused || retry || item.probing) return
+    const owner=item
+    if (owner.box) {
+      const box=eligible() && geometry(true)
+      // Short-circuit identical geometry for BOTH ready AND pending-with-box
+      // so waiting for a slow ready never restarts the mount cycle or leaks timeouts.
+      if (box && box.every((n,i)=>Math.abs(n-owner.box[i])<.5)) return
+      if (owner.ready) {
+        if (box) {
+          // A resize within the same visible view is geometry only. Never tear
+          // down the native editor when the header, approval or host width moves.
+          sendReadyLayout(owner,box,160)
+          return
+        }
+        suspend()
+        draw()
+        changed()
+        return
+      }
+      // Real geometry/eligibility change while pending: explicitly cancel old
+      // mount and its 8s timer before probing the replacement geometry.
+      owner.probing=true
+      try {
+        suspend()
+        draw()
+        changed()
+      } finally {
+        owner.probing=false
+      }
+      if (item!==owner) return
+      owner.pendingAttemptKey=null
+      if (!box) return
+    }
+    const key=owner.pending ? (owner.pendingAttemptKey ?? stableAttemptKey(owner)) : stableAttemptKey(owner)
+    if (owner.blockedAttemptKey && (key===owner.blockedAttemptKey || key===owner.blockedRestoredKey)) {
+      if (owner.pending || owner.box) {
+        owner.probing=true
+        try { suspend();draw();changed() } finally { owner.probing=false }
+      }
       return
     }
-    if (item.box) suspend()
-    if (!box) {
-      if (item.pending) suspend()
+    if (owner.blockedAttemptKey) clearAttemptBlocks(owner)
+    if (!owner.pending) {
+      const box=eligible() && geometry(true)
+      if (!box) return
+      owner.pendingAttemptKey=key
+    }
+    let final
+    owner.probing=true
+    try {
+      owner.pending=true
+      drawer.toggleAttribute('data-connecting',true)
       draw()
       changed()
+      // Reserving the native editor hides the old composer. Send only the
+      // final rectangle, after its height has been returned to the thread.
+      final=eligible() && geometry()
+    } finally {
+      owner.probing=false
+    }
+    if (item!==owner) return
+    if (!final) {
+      owner.probing=true
+      try {
+        suspend()
+        draw()
+        changed()
+      } finally {
+        owner.probing=false
+      }
+      if (item!==owner) return
+      owner.pendingAttemptKey=null
+      const restoredKey=stableAttemptKey(owner)
+      if (owner.failedAttemptCount>=1 && (owner.failedAttemptKey===key || owner.restoredAttemptKey===restoredKey)) {
+        owner.failedAttemptCount=2
+        owner.blockedAttemptKey=key
+        owner.blockedRestoredKey=restoredKey
+        clearFinalRetry()
+      } else {
+        owner.failedAttemptKey=key
+        owner.restoredAttemptKey=restoredKey
+        owner.failedAttemptCount=1
+        clearFinalRetry()
+        finalRetry=setTimeout(()=>{
+          finalRetry=null
+          if (item===owner && !owner.ready && !owner.paused && !owner.reason && !retry) measure()
+        },80)
+      }
       return
     }
-    item.pending=true
-    drawer.toggleAttribute('data-connecting',true)
-    draw()
-    changed()
-    // Reserving the native editor hides the old composer. Send only the
-    // final rectangle, after its height has been returned to the thread.
-    const final=eligible() && geometry()
-    if (!final) return fail('unavailable')
+    clearFinalRetry()
+    clearAttemptBlocks(owner)
+    clearMountTimer(owner)
     signal(final)
-    const owner=item,cycle=item.cycle
-    timer=setTimeout(()=>{
+    const cycle=owner.cycle
+    owner.mountTimer=timer=setTimeout(()=>{
+      if (item===owner && item.cycle===cycle) owner.mountTimer=timer=null
       if (item===owner && item.cycle===cycle && !item.ready) fail('unavailable')
     },8000)
   }
   function schedule() {
-    if (!item?.ticket || item.reason || item.paused || retry) return
-    if (item.box && (!eligible() || !geometry())) {
-      suspend()
-      draw()
-      changed()
+    if (!item?.ticket || item.reason || item.paused || retry || item.probing) return
+    if (item.box) {
+      const box=eligible() && geometry(true)
+      if (!box) {
+        suspend()
+        draw()
+        changed()
+      } else if (!item.ready && box.every((n,i)=>Math.abs(n-item.box[i])<.5)) {
+        // Waiting for slow ready with identical box: do not queue a re-probe.
+        clearLayoutTimer()
+        return
+      }
     }
-    clearTimeout(layout)
-    const wait=item.ready?Math.max(0,(item.nextLayout || 0)-performance.now()):80
-    layout=setTimeout(measure,wait)
+    if (!item.ready && !item.pending) {
+      const curKey=stableAttemptKey(item)
+      if (item.blockedAttemptKey && (curKey===item.blockedAttemptKey || curKey===item.blockedRestoredKey)) return
+      if (item.blockedAttemptKey) clearAttemptBlocks(item)
+      // Do not allow ordinary Observer notifications for the same stable input
+      // to push back or duplicate the single controlled final-geometry retry.
+      if (finalRetry && (curKey===item.failedAttemptKey || curKey===item.restoredAttemptKey)) return
+      if (finalRetry) {
+        clearFinalRetry()
+        clearAttemptBlocks(item)
+      }
+      // When unmounted, non-pending and currently ineligible or out-of-bounds
+      // (disabled, task details view, narrow viewport, modal, draft, etc.),
+      // stop without scheduling a no-op 80ms loop.
+      if (!item.box && (!eligible() || !geometry(true))) {
+        clearLayoutTimer()
+        return
+      }
+    }
+    if (!item.ready) {
+      // Coalesce < 80ms same-value schedule notifications before first probe or while pending.
+      const nextKey=scheduleKey(item)
+      if (layout && layoutKey===nextKey) return
+      clearLayoutTimer()
+      layoutKey=nextKey
+      layout=setTimeout(()=>{
+        layout=null
+        layoutKey=null
+        measure()
+      },80)
+      return
+    }
+    clearLayoutTimer()
+    const wait=Math.max(0,(item.nextLayout || 0)-performance.now())
+    layout=setTimeout(()=>{
+      layout=null
+      layoutKey=null
+      measure()
+    },wait)
+  }
+  // Fast coalesced layoutId update exclusively for discrete Dock collapse/expand clicks.
+  function relayout() {
+    if (!item?.ready || !item.box || item.paused || retry || item.probing) return
+    const owner=item,cycle=owner.cycle
+    const run=()=>{
+      relayoutFrame=null
+      if (item!==owner || owner.cycle!==cycle || !owner.ready || !owner.box || owner.paused || retry) return
+      clearLayoutTimer()
+      const box=eligible() && geometry()
+      if (!box) {
+        suspend()
+        draw()
+        changed()
+        return
+      }
+      if (box.every((n,i)=>Math.abs(n-owner.box[i])<.5)) return
+      sendReadyLayout(owner,box,48)
+    }
+    const wait=Math.max(0,(owner.nextDiscreteLayout || 0)-performance.now())
+    clearRelayout()
+    if (wait>0) {
+      relayoutTimer=setTimeout(()=>{
+        relayoutTimer=null
+        if (item===owner && owner.cycle===cycle) relayoutFrame=scheduleFrame(run)
+      },wait)
+    } else {
+      relayoutFrame=scheduleFrame(run)
+    }
   }
   function close() {
     if (!item) return
-    clearTimeout(layout)
+    clearLayoutTimer()
     clearTimeout(retry)
+    clearFinalRetry()
+    clearRelayout()
     retry=null
     suspend(true)
     if (!item.ticket && item.data.access)
@@ -215,8 +442,8 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     item=null
     thread.replaceChildren()
     bar.hidden=slot.hidden=true
+    if (stage) stage.hidden=true
     drawer.removeAttribute('data-chat')
-    drawer.removeAttribute('data-approval')
     $('jump').classList.remove('history-jump')
     state.textContent=''
   }
@@ -224,7 +451,6 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     if (item?.data===data) return
     if (item?.ticket && item.ticket===data.ticket && item.data.conversationKey===data.conversationKey) {
       Object.assign(item,{data,history:data.history,rendered:false})
-      drawer.toggleAttribute('data-approval',!!data.choices?.length || !!data.images)
       draw()
       schedule()
       return
@@ -232,7 +458,6 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     close()
     if (!data.history && !data.ticket && !data.verification) return
     item={data,ticket:api.document && data.ticket,history:data.history,chat:true,readOnly:!!data.readOnly,layoutId:0}
-    drawer.toggleAttribute('data-approval',!!data.choices?.length || !!data.images)
     item.issue=data.verification || (data.history?.error==='identity'?'identity':null)
     if (item.issue) {
       item.readOnly=true
@@ -245,13 +470,23 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     if (!item) return
     if (item.enabled!==enabled) {
       item.enabled=enabled
-      if (!enabled) { suspend();draw() }
-      else {
+      if (!enabled) {
+        clearLayoutTimer()
+        clearFinalRetry()
+        clearAttemptBlocks(item)
+        suspend()
+        draw()
+      } else {
         // Reserve the slot in the first synchronous render. This also
         // avoids starting an unnecessary model read for a hidden editor.
         if (item.ticket && !item.reason && !item.paused && eligible() && geometry(true)) {
-          item.pending=true
-          draw()
+          const key=stableAttemptKey(item)
+          if (item.blockedAttemptKey!==key && item.blockedRestoredKey!==key) {
+            if (item.blockedAttemptKey) clearAttemptBlocks(item)
+            item.pendingAttemptKey=key
+            item.pending=true
+            draw()
+          }
         }
         schedule()
       }
@@ -262,6 +497,9 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
   function keepReading() {
     if (!item?.pending || item.ready || thread.scrollHeight<=thread.clientHeight) return
     item.reading=true
+    clearLayoutTimer()
+    clearFinalRetry()
+    clearAttemptBlocks(item)
     suspend()
     draw()
     changed()
@@ -270,10 +508,24 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
   thread.addEventListener('keydown',e=>{
     if (!e.isComposing && ['Home','PageUp','ArrowUp'].includes(e.key)) keepReading()
   })
+  function showDetails() {
+    if (!item || !item.chat) return
+    item.reading=false
+    item.chat=false
+    clearLayoutTimer()
+    clearFinalRetry()
+    clearAttemptBlocks(item)
+    suspend()
+    draw()
+    changed()
+  }
   toggle.onclick=()=>{
     if (!item) return
     item.reading=false
     item.chat=!item.chat
+    clearLayoutTimer()
+    clearFinalRetry()
+    clearAttemptBlocks(item)
     if (!item.chat) suspend()
     draw()
     changed()
@@ -284,8 +536,14 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     const {phase}=event
     if (phase==='ready' || phase==='renew') {
       if (phase==='renew' && !item.ready) return
-      clearTimeout(timer)
-      timer=setTimeout(()=>fail('unavailable'),7000)
+      const owner=item,cycle=owner.cycle
+      clearMountTimer(owner)
+      owner.mountTimer=timer=setTimeout(()=>{
+        if (item===owner && item.cycle===cycle) {
+          owner.mountTimer=timer=null
+          fail('unavailable')
+        }
+      },7000)
       if (phase==='renew') return
       if (!eligible()) return schedule()
       item.ready=true
@@ -303,8 +561,9 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
       if (item.suspensions>3) return fail('unavailable')
       const owner=item,wait=item.suspended?920:320
       item.suspended=true
-      clearTimeout(layout)
+      clearLayoutTimer()
       clearTimeout(retry)
+      clearFinalRetry()
       retry=setTimeout(()=>{
         retry=null
         if (owner===item && !item.box && eligible()) schedule()
@@ -319,19 +578,36 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
     if (item) item.paused=false
     schedule()
   }
-  window.addEventListener('pagehide',()=>{if (item) {item.paused=true;suspend();draw();changed()}})
+  function slotWidth() {
+    const r=slot.getBoundingClientRect()
+    if (r.width>0) return r.width
+    const stageWidth=stage ? (stage.getBoundingClientRect().width || stage.clientWidth) : 0
+    return Math.max(0,stageWidth-11)
+  }
+  window.addEventListener('pagehide',()=>{if (item) {item.paused=true;clearLayoutTimer();clearFinalRetry();suspend();draw();changed()}})
   window.addEventListener('pageshow',resume)
   document.addEventListener('visibilitychange',resume)
   window.addEventListener('resize',schedule)
   $('reply').addEventListener('blur',schedule)
   $('reply').addEventListener('input',schedule)
-  if (window.ResizeObserver) new window.ResizeObserver(schedule).observe(slot)
-  if (window.MutationObserver) {
-    const observer=new window.MutationObserver(schedule)
-    for (const id of ['issues','viewer','railOffer','drawerGrip','sidebarGrip','modelOptions'])
-      observer.observe($(id),{attributes:true,attributeFilter:['open','hidden','class']})
+  const view=document.defaultView || globalThis.window
+  if (view?.ResizeObserver) {
+    const resizeObserver=new view.ResizeObserver(()=>schedule())
+    for (const node of [slot,stage,drawer,bar,drawer?.querySelector('.drawer-top'),drawer?.querySelector('.sheet')]) {
+      if (node) resizeObserver.observe(node)
+    }
   }
-  return {open,close,sync,resume:()=>{if (!item?.box) resume()},
+  if (view?.MutationObserver) {
+    const observer=new view.MutationObserver(()=>schedule())
+    for (const id of ['issues','viewer','railOffer','railResult','drawerGrip','sidebarGrip','modelOptions']) {
+      const node=$(id)
+      if (node) observer.observe(node,{attributes:true,attributeFilter:['open','hidden','class']})
+    }
+    if (drawer) observer.observe(drawer,{attributes:true,attributeFilter:['style','hidden']})
+    const fb=$('feedback')
+    if (fb) observer.observe(fb,{childList:true,characterData:true,subtree:true})
+  }
+  return {open,close,sync,relayout,showDetails,resume:()=>{if (!item?.box) resume()},
     readable:()=>!item || !!(item.chat && !item.paused && (item.ready || !item.pending && !item.suspended &&
       !item.issue && !item.history?.error && (!item.reason || ['missing','unowned'].includes(item.reason)))),
     failed:()=>!!item?.issue,
@@ -342,5 +618,8 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
       draw()
     },
     ready:()=>!!item?.ready,
+    connecting:()=>!!(item?.pending && !item?.ready),
+    willUseNative:()=>!!(item?.chat && item.ticket && !item.reason && !item.readOnly && item.enabled &&
+      window.innerWidth>=556 && slotWidth()>=380),
     native:()=>!!(item?.ready || item?.pending),readOnly:()=>!!item?.readOnly}
 }

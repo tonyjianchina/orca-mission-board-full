@@ -1,6 +1,9 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
+import {readFileSync,cpSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {pathToFileURL} from 'node:url'
 import {setTimeout as delay} from 'node:timers/promises'
 import {JSDOM} from 'jsdom'
 import {summary,conversationKey} from '../model.mjs'
@@ -8,11 +11,29 @@ import {summary,conversationKey} from '../model.mjs'
 function setupPanel(t) {
   const {window} = new JSDOM(readFileSync(new URL('./index.html',import.meta.url),'utf8'),{pretendToBeVisual:true})
   const {document,Option} = window
+  const frames = new Set()
+  const origRaf = window.requestAnimationFrame?.bind(window)
+  const origCaf = window.cancelAnimationFrame?.bind(window)
+  if (origRaf && origCaf) {
+    window.requestAnimationFrame = fn=>{
+      const id = origRaf(ts=>{ frames.delete(id); fn(ts) })
+      frames.add(id)
+      return id
+    }
+    window.cancelAnimationFrame = id=>{
+      frames.delete(id)
+      origCaf(id)
+    }
+  }
   const matchMedia = ()=>({matches:false,addEventListener(){}})
-  class ResizeObserver { observe() {} }
+  class ResizeObserver { observe() {} disconnect() {} }
+  window.ResizeObserver = ResizeObserver
+  // Intentionally do NOT attach requestAnimationFrame/cancelAnimationFrame to globalThis.
   Object.assign(globalThis,{window,document,Option,matchMedia,ResizeObserver})
   t.mock.method(globalThis,'setInterval',fn=>{if(fn.name==='probeBridge') window.probe=fn})
   t.after(()=>{
+    for (const id of [...frames]) window.cancelAnimationFrame(id)
+    frames.clear()
     window.close()
     for (const key of ['window','document','Option','matchMedia','ResizeObserver']) delete globalThis[key]
   })
@@ -25,7 +46,7 @@ test('刷新时保留未变的卡片与焦点，详情过期后仍按最新目�
   const host = {id:'10000000-0000-4000-8000-000000000001',name:'公司'}
   const row = {id:host.id+'/agent/a',host:host.id,lane:'done',at:Date.now(),title:'已完成',
     source:'project',owner:'看板',canReply:true,jump:{kind:'session',session:'a'}}
-  const detail = {at:row.at,revision:null,lane:row.lane,target:'session',choices:[],receipts:{},
+  const detail = {at:row.at,revision:null,lane:row.lane,target:'session',access:'mock-access',choices:[],receipts:{},
     original:'原话\n<b>纯文本</b>',detail:'完整回复\n\n'+ '正文\n\n'.repeat(8)+'结尾',
     children:[{title:'子任务',jump:true}]}
   const events = new Map()
@@ -255,7 +276,12 @@ test('连续阅读按任务保留顺序，更新、重读、加载失败和移�
   assert.notEqual(seen[b.id],b.at)
   const review=$('feedback').querySelector('.review')
   review.focus()
+  const mutations=[]
+  const observer=new window.MutationObserver(records=>mutations.push(...records))
+  observer.observe($('feedback'),{childList:true,characterData:true,subtree:true})
   await refresh()
+  observer.disconnect()
+  assert.equal(mutations.length,0,'same stale notice and review label must not rewrite feedback')
   assert.ok(document.activeElement===review)
   review.click()
   await delay(0)
@@ -372,7 +398,7 @@ test('任务更新后可继续写自由回复，重读前禁止发送，草稿�
       if (name==='detail') {
         if (loading) await loading.promise
         return {at:row.at,conversationKey:input.conversationKey,revision:row.question.revision,lane:row.lane,available:true,
-          choices:[{question:'有效期？',replies:[]}],receipts:{}}
+          access:'mock-access',choices:[{question:'有效期？',replies:[]}],receipts:{}}
       }
       if (name==='reply') sends.push(input)
     }
@@ -441,7 +467,7 @@ test('model writes block every submission path, Escape closes the selector first
     async request(name,input) {
       if (name==='snapshot') return {...summary({hosts:[host],rows:[row],at:Date.now(),problems:[]},{}),modelBridge:true}
       if (name==='detail') return {at:row.at,revision:null,version:null,lane:row.lane,target:'session',
-        choices,available:true,receipts:{}}
+        access:'mock-access',choices,available:true,receipts:{}}
       if (name==='modelState') {stateReads++;return value}
       if (name==='pickModel') return writing?{agent:'codex',model:value.model==='a'?'b':'a'}:null
       if (name==='switchModel') {
@@ -1271,5 +1297,921 @@ test('点击设置条与诊断信息标题不会关闭右栏、清空草稿或�
   document.hasFocus=()=>true
   await $('reloadWindow').onclick({isTrusted:true})
   assert.match($('reloadHint').textContent,/未发送的回复或选项/)
+  $('close').click()
+})
+
+test('缺少授权 access 时所有提交入口均禁用且零发送',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const session='10000000-0000-4000-8000-000000000010'
+  const row={id:'local/item/no-access',host:host.id,lane:'needs',at:Date.now(),title:'缺授权事项',number:10,
+    source:'bot',botId:'bot-a',owner:'看板 Bot',canReply:true,session,jump:{kind:'chat',bot:'bot-a',session},
+    question:{revision:'rev-1',event:'evt-1'}}
+  const events=new Map(),sends=[]
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows:[row],at:Date.now(),problems:[]},{})
+      if (name==='detail') return {at:row.at,conversationKey:input.conversationKey,lane:row.lane,revision:'rev-1',event:'evt-1',available:true,
+        access:null,history:{messages:[{role:'assistant',text:'请确认'}]},
+        choices:[{question:'继续？',multi:false,replies:[{label:'继续'},{label:'取消'}]}],receipts:{}}
+      if (name==='reply') { sends.push(input); return '原会话已接收' }
+    }
+  }}
+  await import('./board.js?no-access-guard')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:540,right:460,bottom:540})
+  document.querySelector('.card .title').click()
+  for (let i=0;i<200 && !$('choices').querySelector('.option');i++) await delay(5)
+  const opt=$('choices').querySelector('.option')
+  assert.equal(opt.disabled,true)
+  assert.equal($('approvalTitle').textContent,'事项 #10 · 仅查看核对')
+  assert.equal($('approvalHint').textContent,'只读核对，请在原会话处理')
+  opt.onclick({isTrusted:true})
+  $('reply').value='尝试发送'
+  $('reply').oninput()
+  assert.equal($('send').disabled,true)
+  $('send').onclick({isTrusted:true})
+  $('reply').onkeydown({isTrusted:true,key:'Enter',preventDefault(){}})
+  assert.deepEqual(sends,[])
+  $('close').click()
+})
+
+test('会话底部停靠批复卡：展开、收起胶囊、切卡重置、保留 owner、详情归位与混合题多选语义',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[
+    {id:'local/item/a',host:host.id,lane:'needs',at:now,title:'事项 A',number:42,source:'bot',botId:'b1',owner:'大管家',
+      canReply:true,session:'s-a',jump:{kind:'chat',bot:'b1',session:'s-a'},question:{revision:'ra',event:'ea'}},
+    {id:'local/item/b',host:host.id,lane:'needs',at:now-1,title:'事项 B',number:43,source:'bot',botId:'b1',owner:'大管家',
+      canReply:true,session:'s-b',jump:{kind:'chat',bot:'b1',session:'s-b'},question:{revision:'rb',event:'eb'}}
+  ]
+  const details={
+    'local/item/a':{
+      at:now,lane:'needs',revision:'ra',event:'ea',available:true,access:'acc-a',
+      history:{messages:[{role:'assistant',text:'背景说明'}]},
+      choices:[
+        {question:'补充文字原因',multi:false,replies:[]},
+        {question:'选择处理项',multi:true,replies:[{label:'关模拟器'},{label:'留网关'}]}
+      ],
+      receipts:{}
+    },
+    'local/item/b':{
+      at:now-1,lane:'needs',revision:'rb',event:'eb',available:true,access:'acc-b',
+      history:{messages:[{role:'assistant',text:'另一事项'}]},
+      choices:[{question:'是否发布？',multi:false,replies:[{label:'发布'},{label:'暂缓'}]}],
+      receipts:{}
+    }
+  }
+  const events=new Map(),sends=[]
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+      if (name==='detail') return {...details[input.id],conversationKey:input.conversationKey,receipts:{...details[input.id].receipts}}
+      if (name==='reply') { sends.push(input); return '原会话已接收' }
+    }
+  }}
+  await import('./board.js?dock-lifecycle-d')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+  const openById=async id=>{
+    document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+    for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+    await delay(10)
+  }
+
+  // Open A: mixed [text-only Q0 + multi Q1] -> header must say 勾选后提交 (NOT 选项直接发送!)
+  await openById('local/item/a')
+  assert.equal($('askCard').parentElement,$('approvalBody'))
+  assert.equal($('approvalCard').hidden,false)
+  assert.equal($('approvalTitle').textContent,'事项 #42 · 勾选后提交')
+  assert.equal($('meta').textContent,'本机 · 大管家 · #42')
+  // Clicking Q1 option toggles check mark without sending
+  const q1Opt=$('choices').querySelectorAll('.decision')[1].querySelector('.option')
+  q1Opt.onclick({isTrusted:true})
+  assert.equal(sends.length,0)
+  assert.equal(q1Opt.getAttribute('aria-pressed'),'true')
+  assert.equal(q1Opt.querySelector('b').textContent,'✓')
+
+  // Collapse A -> switch to Task Details -> Back to chat: stays collapsed
+  $('approvalCollapse').click()
+  assert.equal($('approvalCard').hidden,true)
+  assert.equal($('approvalPill').hidden,false)
+  $('chatToggle').click()
+  assert.equal($('askCard').parentElement,$('askSlot'))
+  assert.equal($('approvalDock').hidden,true)
+  $('chatToggle').click()
+  assert.equal($('approvalCard').hidden,true)
+  assert.equal($('approvalPill').hidden,false)
+
+  // Switch A -> B -> A: resets collapse preference so A opens expanded again
+  await openById('local/item/b')
+  assert.equal($('approvalCard').hidden,false)
+  assert.equal($('approvalTitle').textContent,'事项 #43 · 选项直接发送')
+  await openById('local/item/a')
+  assert.equal($('approvalCard').hidden,false)
+
+  // Submit Q1 explicitly -> 1 reply with choice.index===1, then Q0 text-only remains -> light-text header
+  const q1Opt2=$('choices').querySelectorAll('.decision')[1].querySelector('.option')
+  q1Opt2.onclick({isTrusted:true})
+  const q1Submit=$('choices').querySelectorAll('.decision')[1].querySelector('.submit-picks')
+  q1Submit.onclick({isTrusted:true})
+  await delay(20)
+  assert.equal(sends.length,1)
+  assert.deepEqual(sends[0].choice,{index:1,picks:[0]})
+  assert.equal($('approvalTitle').textContent,'事项 #42 · 请文字回复')
+  $('close').click()
+})
+
+test('P1-2 真实双并发两种完成顺序、A→B→A 先读后结算再回包、关闭重开、仅详情 accepted、占位空对象与延迟推送交叉',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[
+    {id:'local/item/f1',host:host.id,lane:'needs',at:now,title:'并发一',number:51,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf1',jump:{kind:'chat',bot:'b1',session:'sf1'},question:{revision:'rf1',event:'ef1'}},
+    {id:'local/item/f2',host:host.id,lane:'needs',at:now-1,title:'并发二',number:52,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf2',jump:{kind:'chat',bot:'b1',session:'sf2'},question:{revision:'rf2',event:'ef2'}},
+    {id:'local/item/f3',host:host.id,lane:'needs',at:now-2,title:'撤回测试',number:53,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf3',jump:{kind:'chat',bot:'b1',session:'sf3'},question:{revision:'rf3',event:'ef3'}},
+    {id:'local/item/f4',host:host.id,lane:'needs',at:now-3,title:'详情确认',number:54,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf4',jump:{kind:'chat',bot:'b1',session:'sf4'},question:{revision:'rf4',event:'ef4'}},
+    {id:'local/item/f5',host:host.id,lane:'needs',at:now-4,title:'分组推送',number:55,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf5',jump:{kind:'chat',bot:'b1',session:'sf5'},question:{revision:'rf5',event:'ef5'}}
+  ]
+  const gates={
+    f1:Promise.withResolvers(),
+    f2:Promise.withResolvers(),
+    f3:Promise.withResolvers(),
+    f5:Promise.withResolvers()
+  }
+  let detailOverrides={}
+  let detailGate=null
+  const serverReceipts={f1:{},f2:{},f3:{},f4:{'0':'accepted'},f5:{}}
+  const events=new Map(),sends=[]
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+      if (name==='detail') {
+        const k=input.id.split('/').pop()
+        const r=rows.find(row=>row.id===input.id)
+        if (detailGate && k==='f3') {
+          const g=detailGate
+          detailGate=null
+          await g.promise
+        }
+        const choices = k==='f5'
+          ? [{question:'题一',multi:false,replies:[{label:'甲'},{label:'乙'}]},{question:'题二',multi:false,replies:[{label:'丙'},{label:'丁'}]}]
+          : [{question:'选哪个？',multi:false,replies:[{label:'一'},{label:'二'}]}]
+        const base={at:r.at,conversationKey:input.conversationKey,lane:'needs',revision:'r'+k,event:'e'+k,available:true,access:'acc-'+k,
+          history:{messages:[{role:'assistant',text:'msg '+k}]},choices,receipts:{...serverReceipts[k]}}
+        return {...base,...(detailOverrides[k] || {})}
+      }
+      if (name==='reply') {
+        const k=input.id.split('/').pop()
+        sends.push({k,input})
+        return gates[k].promise
+      }
+    }
+  }}
+  await import('./board.js?concurrent-receipts-f-v2')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+  const openById=async id=>{
+    document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+    for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+    await delay(10)
+  }
+
+  // 1. True two-in-flight concurrency: start F1, then start F2 BEFORE F1 finishes!
+  // Order A: F2 finishes FIRST while F1 is still in flight -> F1 stays locked & F2 confirmed; then complete F1.
+  await openById('local/item/f1')
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal($('choices').querySelector('.option').disabled,true)
+
+  await openById('local/item/f2')
+  assert.equal($('choices').querySelector('.option').disabled,false,'F2 is not blocked by F1')
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal($('choices').querySelector('.option').disabled,true)
+  assert.equal(sends.length,2,'both F1 and F2 are simultaneously in flight')
+
+  gates.f2.resolve('原会话已接收')
+  await delay(20)
+  assert.equal($('approvalDock').hidden,true,'F2 confirmed hides F2 dock')
+  await openById('local/item/f1')
+  assert.equal($('choices').querySelector('.option').disabled,true,'F1 MUST stay disabled while still in flight')
+  gates.f1.resolve('原会话已接收')
+  await delay(20)
+  assert.equal($('approvalDock').hidden,true,'F1 confirmed after F2 hides F1 dock')
+
+  // Order B: Re-verify stale empty reload & late unknown push cannot downgrade F1 or F2,
+  // and verify opposite completion order (F1b finishes FIRST while F2b is still in flight) with draft isolation!
+  await openById('local/item/f1')
+  assert.equal($('approvalDock').hidden,true)
+  events.get('reply-state')({id:'local/item/f1',at:now,roundId:null,conversationKey:conversationKey(rows[0]),revision:'rf1',key:'0',status:'unknown'})
+  assert.equal($('approvalDock').hidden,true)
+
+  // Start Order B pair on fresh revisions of f1 & f2: F1 finishes BEFORE F2 while F2 stays in flight
+  rows[0].at = now + 10
+  rows[0].question = {revision:'rf1b',event:'ef1b'}
+  rows[1].at = now + 11
+  rows[1].question = {revision:'rf2b',event:'ef2b'}
+  detailOverrides.f1 = {revision:'rf1b',event:'ef1b'}
+  detailOverrides.f2 = {revision:'rf2b',event:'ef2b'}
+  gates.f1 = Promise.withResolvers()
+  gates.f2 = Promise.withResolvers()
+  await events.get('updated')()
+  await openById('local/item/f1')
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  await openById('local/item/f2')
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  $('reply').value='F2b 草稿'
+  $('reply').oninput()
+  gates.f1.resolve('原会话已接收')
+  await delay(20)
+  assert.equal($('reply').value,'F2b 草稿','F1b completing first must not touch F2b draft')
+  assert.equal($('choices').querySelector('.option').disabled,true,'F2b stays locked while still in flight')
+  gates.f2.resolve('原会话已接收')
+  await delay(20)
+  assert.equal($('approvalDock').hidden,true,'F2b confirmed after F1b')
+  delete detailOverrides.f1
+  delete detailOverrides.f2
+
+  // 2. A -> B -> A + read-before-settle-returns-after-settle + close/reopen + non-authoritative placeholder reads
+  await openById('local/item/f3')
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  // Mid-flight unknown arrives for F3
+  events.get('reply-state')({id:'local/item/f3',at:now-2,roundId:null,conversationKey:conversationKey(rows[2]),revision:'rf3',key:'0',status:'unknown'})
+  // Switch A(f3) -> B(f2) -> A(f3), starting detail reload BEFORE f3 settles!
+  await openById('local/item/f2')
+  const staleReadGate=Promise.withResolvers()
+  detailGate=staleReadGate
+  document.querySelector('.card[data-row-id="local/item/f3"] .title').click()
+  await delay(10)
+  // Now f3 rejects with pre-send authorize revocation while staleReadGate is still pending
+  gates.f3.reject(new Error('会话标识已变化，请刷新'))
+  await delay(20)
+  // Resolve stale empty read initiated BEFORE settlement -> MUST NOT clear unknown lock!
+  staleReadGate.resolve()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  await delay(10)
+  assert.equal($('choices').querySelector('.option').disabled,true,'pre-settlement empty read must NOT unlock after A->B->A')
+
+  // Close & reopen with non-authoritative placeholder empty reads (readOnly, missing access, missing receipts, canReply=false)
+  $('close').click()
+  for (const bad of [
+    {readOnly:true,access:'acc-f3',receipts:{}},
+    {readOnly:false,access:null,receipts:{}},
+    {readOnly:false,access:'acc-f3',receipts:undefined}
+  ]) {
+    detailOverrides.f3=bad
+    await openById('local/item/f3')
+    assert.equal($('choices').querySelector('.option').disabled,true,'non-authoritative read must NOT clear revocation')
+    $('close').click()
+  }
+  // Worker placeholder empty object when row.canReply=false must NOT consume the revocation
+  detailOverrides.f3={}
+  rows[2].canReply=false
+  await events.get('updated')()
+  await openById('local/item/f3')
+  assert.equal($('choices').querySelector('.option').disabled,true,'canReply=false placeholder {} must NOT clear revocation')
+  assert.match($('approvalTitle').textContent,/送达待核对/,'unknown lock remains intact after canReply=false placeholder read')
+  $('close').click()
+
+  // Fresh authoritative read after settlement with canReply=true -> consumes revocation and unlocks!
+  rows[2].canReply=true
+  await events.get('updated')()
+  await openById('local/item/f3')
+  assert.equal($('choices').querySelector('.option').disabled,false,'fresh authoritative empty read unlocks revoked pre-reservation')
+
+  // 3. Detail-only accepted survives A -> B -> A even when subsequent detail returns stale empty receipts
+  await openById('local/item/f4')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted hides dock')
+  serverReceipts.f4={}
+  await openById('local/item/f3')
+  await openById('local/item/f4')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted must survive switch and stale empty reload')
+
+  // 4. Grouped + manual & delayed reply-state push arriving while viewing another card
+  await openById('local/item/f5')
+  const f5Decisions=$('choices').querySelectorAll('.decision')
+  f5Decisions[0].querySelector('.option').onclick({isTrusted:true})
+  f5Decisions[1].querySelector('.option').onclick({isTrusted:true})
+  $('submitAll').onclick({isTrusted:true})
+  // Switch away to F3 while F5 is in flight; delayed reply-state push for F5 arrives while viewing F3!
+  await openById('local/item/f3')
+  events.get('reply-state')({id:'local/item/f5',at:now-4,roundId:null,conversationKey:conversationKey(rows[4]),revision:'rf5',receipts:{'0':'accepted','1':'accepted'}})
+  gates.f5.resolve('原会话已接收 2 项答复')
+  await delay(20)
+  await openById('local/item/f5')
+  assert.equal($('approvalDock').hidden,true,'grouped confirmation persisted across switch')
+  // Delayed manual unknown push on F5 cannot reopen or override accepted
+  events.get('reply-state')({id:'local/item/f5',at:now-4,roundId:null,conversationKey:conversationKey(rows[4]),revision:'rf5',key:'manual',status:'accepted'})
+  assert.equal($('approvalDock').hidden,true)
+  $('close').click()
+})
+
+test('P1-3 中英文发送前目的地校验拒绝恢复、同会话忙碌不锁他卡、超时仍保守锁定',async t=>{
+  for (const lang of ['zh-CN','en-US']) {
+    const dir=mkdtempSync(join(tmpdir(),'mb-p13-'+lang+'-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    cpSync(new URL('.',import.meta.url),dir,{recursive:true,filter:src=>!src.endsWith('.test.mjs')})
+    writeFileSync(join(dir,'package.json'),'{"type":"module"}\n')
+    const window=setupPanel(t)
+    const host={id:'local',name:lang==='en-US'?'Local':'本机'}
+    const now=Date.now()
+    const rows=[
+      {id:'local/item/c1',host:host.id,lane:'needs',at:now,title:'Card 1',number:81,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'shared-sess',jump:{kind:'chat',bot:'b1',session:'shared-sess'},question:{revision:'rc1',event:'ec1'}},
+      {id:'local/item/c2',host:host.id,lane:'needs',at:now-1,title:'Card 2',number:82,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'shared-sess',jump:{kind:'chat',bot:'b1',session:'shared-sess'},question:{revision:'rc2',event:'ec2'}}
+    ]
+    let nextReplyErr=null
+    const events=new Map()
+    window.orca={locale:lang,plugin:{
+      on:(name,fn)=>events.set(name,fn),
+      async request(name,input) {
+        if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+        if (name==='detail') {
+          const r=rows.find(x=>x.id===input.id)
+          return {at:r.at,conversationKey:input.conversationKey,lane:'needs',revision:r.question.revision,event:r.question.event,
+            available:true,access:'acc-'+r.number,history:{messages:[{role:'assistant',text:'hello'}]},
+            choices:[{question:'Proceed?',multi:false,replies:[{label:'Yes'},{label:'No'}]}],receipts:{}}
+        }
+        if (name==='reply') {
+          if (nextReplyErr) throw new Error(nextReplyErr)
+          return '原会话已接收'
+        }
+      }
+    }}
+    await import(pathToFileURL(join(dir,'board.js')).href)
+    await delay(0)
+    const $=id=>document.getElementById(id)
+    $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+    const openById=async id=>{
+      document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+      for (let i=0;i<200 && (['正在读取…','Loading…'].includes($('context').textContent) || !$('choices').querySelector('.option'));i++) await delay(5)
+      await delay(10)
+    }
+
+    // 1. checkDestination ambiguous pre-send rejection -> recovers on fresh authoritative reload!
+    await openById('local/item/c1')
+    nextReplyErr = lang==='en-US'
+      ? 'More than one matching chat. Check the original conversation.'
+      : '会话不唯一，送达待核对，请查看原会话'
+    $('choices').querySelector('.option').onclick({isTrusted:true})
+    await delay(20)
+    assert.equal($('choices').querySelector('.option').disabled,true,lang+': temporarily disabled after pre-send rejection')
+    // Destination recovers -> fresh authoritative reload unlocks manual action!
+    nextReplyErr=null
+    await openById('local/item/c1')
+    assert.equal($('choices').querySelector('.option').disabled,false,lang+': unlocked after destination recovery & authoritative reload')
+
+    // 2. Same-session busy rejection -> feedback only, NO synthetic failed receipt, does NOT lock C2 or sibling C1!
+    await openById('local/item/c2')
+    nextReplyErr = lang==='en-US'
+      ? 'A reply or model change is in progress. Try again shortly.'
+      : '当前会话正在发送或切换模型，请稍后重试'
+    $('choices').querySelector('.option').onclick({isTrusted:true})
+    await delay(20)
+    assert.equal($('choices').querySelector('.option').disabled,false,lang+': same-session busy must NOT lock unsent card with local failed')
+    assert.match($('feedback').textContent,lang==='en-US'?/in progress/i:/正在发送或切换模型/)
+    await openById('local/item/c1')
+    assert.equal($('choices').querySelector('.option').disabled,false,lang+': sibling unsent card on same session remains unlocked')
+    await openById('local/item/c2')
+
+    // 3. Timeout / delivery-unconfirmed -> stays conservatively locked even after authoritative empty reload
+    nextReplyErr='Request timed out'
+    $('choices').querySelector('.option').onclick({isTrusted:true})
+    await delay(20)
+    nextReplyErr=null
+    await openById('local/item/c2')
+    assert.equal($('choices').querySelector('.option').disabled,true,lang+': timeout MUST stay locked even after authoritative reload')
+    assert.match($('approvalTitle').textContent,lang==='en-US'?/Check delivery/:/送达待核对/)
+    $('close').click()
+  }
+})
+
+test('P2-H 同题同版显式重读保留折叠偏好与有效勾选，换题重读清理',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const row={id:'local/item/h1',host:host.id,lane:'needs',at:now,title:'重读测试',number:91,source:'bot',botId:'b1',owner:'Bot',
+    canReply:true,session:'sh1',jump:{kind:'chat',bot:'b1',session:'sh1'},question:{revision:'rh1',event:'eh1'}}
+  let curEvent='eh1',curRev='rh1'
+  const events=new Map()
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows:[row],at:Date.now(),problems:[]},{})
+      if (name==='detail') return {at:row.at,conversationKey:input.conversationKey,lane:'needs',revision:curRev,event:curEvent,
+        available:true,access:'acc-'+row.at,history:{messages:[{role:'assistant',text:'选一下'}]},
+        choices:[{question:'多选题',multi:true,replies:[{label:'甲'},{label:'乙'}]}],receipts:{}}
+    }
+  }}
+  await import('./board.js?p2-h-reload-preserve')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+  document.querySelector('.card .title').click()
+  for (let i=0;i<200 && !$('choices').querySelector('.option');i++) await delay(5)
+
+  // Check option 0 and collapse Dock
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal($('choices').querySelector('.option').getAttribute('aria-pressed'),'true')
+  $('approvalCollapse').click()
+  assert.equal($('approvalPill').hidden,false)
+
+  // Same question, same revision, only row.at bumps -> explicit .review reload preserves collapse AND picks!
+  row.at++
+  await events.get('updated')()
+  const reviewBtn=$('feedback').querySelector('.review')
+  assert.ok(reviewBtn)
+  reviewBtn.click()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  await delay(15)
+  assert.equal($('approvalPill').hidden,false,'same-question same-revision explicit reload preserves collapse preference')
+  assert.equal($('choices').querySelector('.option').getAttribute('aria-pressed'),'true','same-question same-revision explicit reload preserves valid picks')
+
+  // Question / revision changes -> explicit .review reload clears collapse preference AND picks!
+  row.at++
+  curRev='rh2'
+  curEvent='eh2'
+  row.question={revision:curRev,event:curEvent}
+  await events.get('updated')()
+  const reviewBtn2=$('feedback').querySelector('.review')
+  assert.ok(reviewBtn2)
+  reviewBtn2.click()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  await delay(15)
+  assert.equal($('approvalCard').hidden,false,'changed question clears collapse preference')
+  assert.equal($('choices').querySelector('.option').getAttribute('aria-pressed'),'false','changed question clears previous picks')
+  $('close').click()
+})
+
+test('分组题首题已答后遇到同对象重绘不退化为单击直发，仅 at 变化的无选项待处理展示手动重读',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[
+    {id:'local/item/g1',host:host.id,lane:'needs',at:now,title:'分组题',number:61,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sg1',jump:{kind:'chat',bot:'b1',session:'sg1'},question:{revision:'rg1',event:'eg1'}},
+    {id:'local/item/at1',host:host.id,lane:'needs',at:now-1,title:'纯文字题',number:62,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sat1',jump:{kind:'chat',bot:'b1',session:'sat1'},question:{revision:'rat1',event:'eat1'}}
+  ]
+  const events=new Map(),sends=[]
+  window.orca={document:{get:async()=>{}},plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+      if (name==='drawerPrepare' || name==='drawerSignal') return true
+      if (name==='detail') {
+        if (input.id==='local/item/g1') {
+          return {at:rows[0].at,conversationKey:input.conversationKey,lane:'needs',revision:'rg1',event:'eg1',available:true,access:'acc-g1',
+            history:{messages:[{role:'assistant',text:'两题'}]},
+            choices:[
+              {question:'第一题',multi:false,replies:[{label:'A1'},{label:'A2'}]},
+              {question:'第二题',multi:false,replies:[{label:'B1'},{label:'B2'}]}
+            ],receipts:{}}
+        }
+        return {at:rows[1].at,conversationKey:input.conversationKey,lane:'needs',revision:'rat1',event:'eat1',available:true,access:'acc-at1',
+          ticket:'ticket-at1',history:{messages:[{role:'assistant',text:'仅背景'}]},
+          context:'需要你文字回复',choices:[],receipts:{}}
+      }
+      if (name==='reply') { sends.push(input); return '原会话已接收' }
+    }
+  }}
+  await import('./board.js?grouped-and-at-stale')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+  $('conversation').getBoundingClientRect=()=>({left:440,top:105,width:480,height:400,right:920,bottom:505})
+
+  // Open grouped 2-question task
+  document.querySelector('.card[data-row-id="local/item/g1"] .title').click()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  assert.equal($('combined').hidden,false)
+  // Q0 receives external accepted -> Q1 remains single-choice, MUST still require #submitAll
+  events.get('reply-state')({id:'local/item/g1',at:rows[0].at,roundId:null,conversationKey:conversationKey(rows[0]),revision:'rg1',key:'0',status:'accepted'})
+  assert.equal($('combined').hidden,false)
+  assert.equal($('submitAll').textContent,'提交所选')
+  const q1Opt=$('choices').querySelectorAll('.decision')[1].querySelector('.option')
+  q1Opt.onclick({isTrusted:true})
+  assert.equal(sends.length,0)
+  assert.equal($('submitAll').disabled,false)
+  $('submitAll').onclick({isTrusted:true})
+  await delay(20)
+  assert.equal(sends.length,1)
+  assert.deepEqual(sends[0].answers,[{index:1,picks:[0]}])
+
+  // Open no-option Bot needs item with native chat -> bump only row.at -> must show manual .review button
+  document.querySelector('.card[data-row-id="local/item/at1"] .title').click()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  await delay(120)
+  assert.equal($('approvalTitle').textContent,'事项 #62 · 请文字回复')
+  rows[1].at++
+  await events.get('updated')()
+  assert.equal($('approvalDock').hidden,true)
+  assert.ok($('feedback').querySelector('.review'))
+  $('close').click()
+})
+
+test('React Card onError 回退保留分组不退化为单击直发，且混合题多选在 React 路径正确显示勾选后提交',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'mb-react-fallback-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  cpSync(new URL('.',import.meta.url),dir,{recursive:true,filter:src=>!src.endsWith('.test.mjs')})
+  writeFileSync(join(dir,'package.json'),'{"type":"module"}\n')
+  writeFileSync(join(dir,'native-detail.js'),`
+export function mount(node, props) {
+  globalThis.__lastReactCard = { node, props, updates: [] }
+  node.innerHTML = '<div data-item-activity-card><div class="bot-options"><button type="button" class="code-copy">Copy</button></div></div>'
+  return {
+    update(u) { globalThis.__lastReactCard.updates.push(u) },
+    image() {},
+    destroy() { node.replaceChildren() }
+  }
+}
+`)
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[
+    {id:'local/item/rg',host:host.id,lane:'needs',at:now,title:'React 分组',number:71,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'srg',jump:{kind:'chat',bot:'b1',session:'srg'},question:{revision:'rrg',event:'erg'}},
+    {id:'local/item/rm',host:host.id,lane:'needs',at:now-1,title:'React 混合多选',number:72,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'srm',jump:{kind:'chat',bot:'b1',session:'srm'},question:{revision:'rrm',event:'erm'}}
+  ]
+  const events=new Map(),sends=[]
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+      if (name==='detail') {
+        if (input.id==='local/item/rg') {
+          return {at:rows[0].at,conversationKey:input.conversationKey,lane:'needs',revision:'rrg',event:'erg',available:true,access:'acc-rg',
+            history:{messages:[{role:'assistant',text:'分组问题'}]},
+            choices:[
+              {question:'题一',multi:false,replies:[{label:'甲'},{label:'乙'}]},
+              {question:'题二',multi:false,replies:[{label:'丙'},{label:'丁'}]}
+            ],receipts:{}}
+        }
+        return {at:rows[1].at,conversationKey:input.conversationKey,lane:'needs',revision:'rrm',event:'erm',available:true,access:'acc-rm',
+          history:{messages:[{role:'assistant',text:'混合问题'}]},
+          choices:[
+            {question:'文字说明',multi:false,replies:[]},
+            {question:'多选题',multi:true,replies:[{label:'一'},{label:'二'}]}
+          ],receipts:{}}
+      }
+      if (name==='reply') { sends.push(input); return '原会话已接收' }
+    }
+  }}
+  t.after(()=>{ delete globalThis.__lastReactCard })
+  await import(pathToFileURL(join(dir,'board.js')).href)
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+
+  // B: 2-question grouped -> Q0 external accepted -> React onError fallback -> click remaining single choice -> reply===0 -> explicit submit sends only Q1
+  document.querySelector('.card[data-row-id="local/item/rg"] .title').click()
+  for (let i=0;i<200 && !globalThis.__lastReactCard;i++) await delay(5)
+  assert.ok(globalThis.__lastReactCard)
+  events.get('reply-state')({id:'local/item/rg',at:rows[0].at,roundId:null,conversationKey:conversationKey(rows[0]),revision:'rrg',key:'0',status:'accepted'})
+  globalThis.__lastReactCard.props.onError(new Error('render crash'))
+  await delay(20)
+  assert.equal($('combined').hidden,false)
+  const q1Opt=$('choices').querySelectorAll('.decision')[1].querySelector('.option')
+  q1Opt.onclick({isTrusted:true})
+  assert.equal(sends.length,0,'grouped must NOT degrade to click-to-send after React onError')
+  assert.equal($('submitAll').disabled,false)
+  $('submitAll').onclick({isTrusted:true})
+  await delay(20)
+  assert.equal(sends.length,1)
+  assert.deepEqual(sends[0].answers,[{index:1,picks:[0]}])
+
+  // D (React path): mixed [text Q0 + multi Q1] -> header 勾选后提交, onPick toggles with 0 sends, onSubmit sends choice.index===1
+  globalThis.__lastReactCard=null
+  document.querySelector('.card[data-row-id="local/item/rm"] .title').click()
+  for (let i=0;i<200 && !globalThis.__lastReactCard;i++) await delay(5)
+  assert.equal($('approvalTitle').textContent,'事项 #72 · 勾选后提交')
+  const latestUpdate=globalThis.__lastReactCard.updates.at(-1)
+  latestUpdate.onPick(1,0)
+  assert.equal(sends.length,1,'React multi option click must not send immediately')
+  latestUpdate.onSubmit(1)
+  await delay(20)
+  assert.equal(sends.length,2)
+  assert.deepEqual(sends[1].choice,{index:1,picks:[0]})
+  assert.equal($('approvalTitle').textContent,'事项 #72 · 请文字回复')
+  $('close').click()
+})
+
+test('P2-D 双渲染器集成：首题已答剩多选、混合单选及混合题数字键零发送',async t=>{
+  for (const useReact of [false,true]) {
+    const dir=mkdtempSync(join(tmpdir(),'mb-p2d-'+(useReact?'react':'dom')+'-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    cpSync(new URL('.',import.meta.url),dir,{recursive:true,filter:src=>!src.endsWith('.test.mjs')})
+    writeFileSync(join(dir,'package.json'),'{"type":"module"}\n')
+    if (useReact) {
+      writeFileSync(join(dir,'native-detail.js'),`
+export function mount(node, props) {
+  globalThis.__p2dReact = { node, props, updates: [] }
+  node.innerHTML = '<div data-item-activity-card><div class="bot-options"></div></div>'
+  return { update(u) { globalThis.__p2dReact.updates.push(u) }, image() {}, destroy() { node.replaceChildren() } }
+}
+`)
+    }
+    const window=setupPanel(t)
+    const host={id:'local',name:'本机'}
+    const now=Date.now()
+    const rows=[
+      {id:'local/item/d1',host:host.id,lane:'needs',at:now,title:'首题已答剩多选',number:95,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'sd1',jump:{kind:'chat',bot:'b1',session:'sd1'},question:{revision:'rd1',event:'ed1'}},
+      {id:'local/item/d2',host:host.id,lane:'needs',at:now-1,title:'混合单选',number:96,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'sd2',jump:{kind:'chat',bot:'b1',session:'sd2'},question:{revision:'rd2',event:'ed2'}}
+    ]
+    const events=new Map(),sends=[]
+    window.orca={plugin:{
+      on:(name,fn)=>events.set(name,fn),
+      async request(name,input) {
+        if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+        if (name==='detail') {
+          if (input.id==='local/item/d1') {
+            return {at:rows[0].at,conversationKey:input.conversationKey,lane:'needs',revision:'rd1',event:'ed1',available:true,access:'acc-d1',
+              history:{messages:[{role:'assistant',text:'部分已答'}]},
+              choices:[
+                {question:'第一题',multi:false,replies:[{label:'好'}]},
+                {question:'第二题多选',multi:true,replies:[{label:'A'},{label:'B'}]}
+              ],receipts:{'0':'accepted'}}
+          }
+          return {at:rows[1].at,conversationKey:input.conversationKey,lane:'needs',revision:'rd2',event:'ed2',available:true,access:'acc-d2',
+            history:{messages:[{role:'assistant',text:'混合单选'}]},
+            choices:[
+              {question:'文字说明',multi:false,replies:[]},
+              {question:'是否继续',multi:false,replies:[{label:'继续'},{label:'暂缓'}]}
+            ],receipts:{}}
+        }
+        if (name==='reply') { sends.push(input); return '原会话已接收' }
+      }
+    }}
+    t.after(()=>{ delete globalThis.__p2dReact })
+    await import(pathToFileURL(join(dir,'board.js')).href)
+    await delay(0)
+    const $=id=>document.getElementById(id)
+    $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+    const openById=async id=>{
+      globalThis.__p2dReact=null
+      document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+      for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+      await delay(10)
+    }
+
+    // 1. Q0 already accepted + Q1 multi-select -> header 勾选后提交, picking does not send, submit sends choice.index===1
+    await openById('local/item/d1')
+    assert.equal($('approvalTitle').textContent,'事项 #95 · 勾选后提交')
+    if (useReact) {
+      const u=globalThis.__p2dReact.updates.at(-1)
+      u.onPick(1,0)
+      assert.equal(sends.length,0)
+      u.onSubmit(1)
+    } else {
+      const q1=$('choices').querySelectorAll('.decision')[1]
+      q1.querySelector('.option').onclick({isTrusted:true})
+      assert.equal(sends.length,0)
+      q1.querySelector('.submit-picks').onclick({isTrusted:true})
+    }
+    await delay(20)
+    assert.equal(sends.length,1)
+    assert.deepEqual(sends[0].choice,{index:1,picks:[0]})
+
+    // 2. Mixed [text Q0 + single-choice Q1] -> header 选项直接发送, direct evaluateAskCardKeydown rejects mixed & React with valid geometry, click sends choice.index===1
+    await openById('local/item/d2')
+    assert.equal($('approvalTitle').textContent,'事项 #96 · 选项直接发送')
+    const {evaluateAskCardKeydown} = await import(pathToFileURL(join(dir,'approval-dock.js')).href)
+    if (!useReact) {
+      const q1Opt=$('choices').querySelectorAll('.decision')[1].querySelector('.option')
+      q1Opt.focus()
+      q1Opt.dispatchEvent(new window.KeyboardEvent('keydown',{key:'1',bubbles:true}))
+      assert.equal(sends.length,1,'untrusted keydown must not send')
+      // Direct trusted evaluator check with valid geometry: 1-choice plain DOM allows key '1';
+      // flipping ONLY choiceCount to 2 (mixed) or ONLY isReactCard to true MUST return null!
+      const rect=(l,t,w,h)=>({left:l,top:t,width:w,height:h,right:l+w,bottom:t+h})
+      const setBox=(el,r)=>{
+        el.getBoundingClientRect=()=>r
+        Object.defineProperty(el,'clientWidth',{configurable:true,get:()=>r.width})
+        Object.defineProperty(el,'clientHeight',{configurable:true,get:()=>r.height})
+      }
+      setBox(document.body,rect(0,0,1024,768))
+      setBox($('drawer'),rect(564,0,460,768))
+      setBox($('approvalCard'),rect(576,200,412,260))
+      setBox($('approvalBody'),rect(580,240,400,180))
+      const firstDecision=$('choices').querySelector(':scope > .decision')
+      const tempRow=document.createElement('div')
+      tempRow.className='options'
+      tempRow.innerHTML='<div class="option-row"><button class="option" aria-labelledby="mix-l0"><b>1</b></button><span id="mix-l0">继续</span></div>'
+      firstDecision.append(tempRow)
+      const btn=tempRow.querySelector('.option'),badge=tempRow.querySelector('b'),lbl=tempRow.querySelector('span')
+      setBox(btn,rect(588,260,360,35))
+      setBox(badge,rect(596,268,18,18))
+      setBox(lbl,rect(624,267,120,20))
+      document.hasFocus=()=>true
+      btn.focus()
+      const trustedEv={isTrusted:true,defaultPrevented:false,repeat:false,isComposing:false,keyCode:49,
+        shiftKey:false,ctrlKey:false,metaKey:false,altKey:false,key:'1',target:btn,composedPath:()=>[btn,$('askCard')]}
+      const baseEvalCtx={
+        inChatView:true,
+        selected:{id:'local/item/d2',number:96,canReply:true},
+        detail:{grouped:false,choices:[{question:'单题',multi:false,replies:[{label:'继续'}]}]},
+        isReactCard:false,
+        canActOnDecision:()=>true
+      }
+      assert.equal(evaluateAskCardKeydown(trustedEv,baseEvalCtx,{currentMode:'EXPANDED',layoutPending:false}),0,'baseline valid 1-choice plain DOM allows trusted key')
+      assert.equal(evaluateAskCardKeydown(trustedEv,{...baseEvalCtx,detail:{grouped:false,choices:[{question:'文字',replies:[]},{question:'单选',replies:[{label:'继续'}]}]}},{currentMode:'EXPANDED',layoutPending:false}),null,'mixed choices.length===2 MUST return null even with valid geometry and trusted key')
+      assert.equal(evaluateAskCardKeydown(trustedEv,{...baseEvalCtx,isReactCard:true},{currentMode:'EXPANDED',layoutPending:false}),null,'React flag MUST return null even with valid geometry and trusted key')
+      tempRow.remove()
+
+      q1Opt.onclick({isTrusted:true})
+    } else {
+      globalThis.__p2dReact.updates.at(-1).onPick(1,0)
+    }
+    await delay(20)
+    assert.equal(sends.length,2)
+    assert.deepEqual(sends[1].choice,{index:1,picks:[0]})
+    assert.equal($('approvalTitle').textContent,'事项 #96 · 请文字回复')
+    $('close').click()
+  }
+})
+
+test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确认锁，及独立 manual 成功与延迟 unknown+空读保护',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[
+    {id:'local/item/cap-unc',host:host.id,lane:'needs',at:now,title:'超时卡',number:101,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s101',jump:{kind:'chat',bot:'b1',session:'s101'},question:{revision:'r101',event:'e101'}},
+    {id:'local/item/cap-rev',host:host.id,lane:'needs',at:now-1,title:'撤回卡',number:102,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s102',jump:{kind:'chat',bot:'b1',session:'s102'},question:{revision:'r102',event:'e102'}},
+    {id:'local/item/cap-acc',host:host.id,lane:'needs',at:now-2,title:'详情确认卡',number:103,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s103',jump:{kind:'chat',bot:'b1',session:'s103'},question:{revision:'r103',event:'e103'}},
+    {id:'local/item/cap-fill',host:host.id,lane:'needs',at:now-3,title:'压容卡',number:104,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s104',jump:{kind:'chat',bot:'b1',session:'s104'},question:{revision:'r104',event:'e104'}},
+    {id:'local/item/man-solo',host:host.id,lane:'needs',at:now-4,title:'手动回复卡',number:105,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s105',jump:{kind:'chat',bot:'b1',session:'s105'},question:{revision:'r105',event:'e105'}}
+  ]
+  const serverReceipts={'local/item/cap-acc':{'0':'accepted'}}
+  let detailOverride={}
+  let nextErrById={}
+  let snapFail=false,partial=false
+  const events=new Map(),sends=[]
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') {
+        if (snapFail) throw new Error('offline')
+        return summary({hosts:[host],rows:partial ? rows.filter(r=>r.number!==103) : rows,
+          at:Date.now(),problems:partial ? [{host:host.id,message:'partial'}] : []},{})
+      }
+      if (name==='detail') {
+        const r=rows.find(x=>x.id===input.id)
+        const base={at:r.at,conversationKey:input.conversationKey,lane:'needs',revision:r.question.revision,event:r.question.event,
+          available:true,access:'acc-'+r.number,history:{messages:[{role:'assistant',text:'msg'}]},
+          choices:[{question:'确认吗？',multi:false,replies:[{label:'好'},{label:'否'}]}],
+          receipts:{...(serverReceipts[r.id] || {})}}
+        return {...base,...(detailOverride[r.id] || {})}
+      }
+      if (name==='reply') {
+        sends.push(input)
+        if (nextErrById[input.id]) throw new Error(nextErrById[input.id])
+        return '原会话已接收'
+      }
+    }
+  }}
+  // Exercise the production handlers with a test-only two-scope cache.
+  const dir=mkdtempSync(join(tmpdir(),'mb-capacity-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  cpSync(new URL('.',import.meta.url),dir,{recursive:true,filter:src=>!src.endsWith('.test.mjs')})
+  writeFileSync(join(dir,'package.json'),'{"type":"module"}\n')
+  const file=join(dir,'board.js')
+  const source=readFileSync(file,'utf8')
+  assert.match(source,/const receiptStore = createReceiptStore\(\)/)
+  writeFileSync(file,source.replace('const receiptStore = createReceiptStore()',
+    'export const receiptStore = createReceiptStore({maxScopes:2})'))
+  const {receiptStore}=await import(pathToFileURL(file).href)
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+  const openById=async id=>{
+    document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+    for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+    await delay(10)
+  }
+
+  // 1. Put cap-unc into uncertain (timeout), cap-rev into revocable pre-send rejection, cap-acc into detail-only accepted
+  await openById('local/item/cap-unc')
+  nextErrById['local/item/cap-unc']='Request timed out'
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  await delay(20)
+  assert.equal(sends.length,1)
+
+  await openById('local/item/cap-rev')
+  nextErrById['local/item/cap-rev']='会话不唯一，送达待核对，请查看原会话'
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  await delay(20)
+
+  await openById('local/item/cap-acc')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted hides dock')
+  serverReceipts['local/item/cap-acc']={}
+
+  // While the snapshot omits 103, protect both 103 and a newly observed accepted 106.
+  // The ineligible host must not retire either scope during capacity pressure.
+  await openById('local/item/cap-fill')
+  snapFail=true
+  await events.get('updated')()
+  assert.match($('feedback').textContent,/数据不完整/)
+  const mutations=[]
+  const observer=new window.MutationObserver(records=>mutations.push(...records))
+  observer.observe($('feedback'),{childList:true,characterData:true,subtree:true})
+  await events.get('updated')()
+  observer.disconnect()
+  assert.equal(mutations.length,0,'same failure feedback must not rewrite the DOM')
+  snapFail=false
+  await events.get('updated')()
+  const extra={...rows[2],id:'local/item/partial',number:106,title:'部分数据卡',at:now-6,
+    question:{revision:'r106',event:'e106'}}
+  rows.push(extra)
+  partial=true
+  await events.get('updated')()
+  events.get('reply-state')({id:extra.id,at:extra.at,roundId:null,
+    conversationKey:conversationKey(extra),revision:'r106',key:'0',status:'accepted'})
+  for (let i=1;i<=3;i++) {
+    rows[3].at=now+100+i
+    rows[3].question={revision:'rf-'+i,event:'ef-'+i}
+    await events.get('updated')()
+    events.get('reply-state')({
+      id:rows[3].id,at:rows[3].at,roundId:null,
+      conversationKey:conversationKey(rows[3]),revision:'rf-'+i,key:'0',status:'accepted'
+    })
+  }
+  assert.equal(receiptStore.confirmedCount(),5,'all five confirmed scopes protected under partial snapshot')
+  partial=false
+  await events.get('updated')()
+  assert.ok(document.querySelector('.card[data-row-id="local/item/cap-acc"]'),'complete snapshot restores 103')
+  await openById(extra.id)
+  assert.equal($('choices').querySelector('.guide').textContent,'已回复','106 remains accepted after recovery')
+  assert.equal($('choices').querySelector('.option').disabled,true,'new partial-snapshot confirmation persists')
+  assert.equal(receiptStore.confirmedCount(),3,'complete snapshot allows obsolete history to be pruned')
+
+  // Verify cap-unc STILL locked as unknown and zero new sends on click
+  await openById('local/item/cap-unc')
+  assert.equal($('choices').querySelector('.option').disabled,true,'uncertain survives capacity pressure')
+  assert.match($('approvalTitle').textContent,/送达待核对/)
+  const sendsBeforeClick=sends.length
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal(sends.length,sendsBeforeClick,'must NOT resend locked uncertain item')
+  assert.equal(sendsBeforeClick,2)
+
+  // Verify cap-rev STILL locked on non-authoritative placeholder after overflow, then unlocks ONLY on fresh authoritative empty read
+  detailOverride['local/item/cap-rev']={readOnly:true,receipts:{}}
+  await openById('local/item/cap-rev')
+  assert.equal($('choices').querySelector('.option').disabled,true,'revocable lock survives capacity pressure + readOnly placeholder')
+  assert.match($('approvalTitle').textContent,/提交失败/,'revocable failed lock remains active after readOnly placeholder')
+  detailOverride['local/item/cap-rev']={}
+  await openById('local/item/cap-rev')
+  assert.equal($('choices').querySelector('.option').disabled,false,'fresh authoritative empty read unlocks revocable lock')
+
+  // Verify cap-acc (detail-only accepted on live board) STILL accepted on stale empty read after capacity pressure
+  await openById('local/item/cap-acc')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted on live board survives capacity pressure + stale empty read')
+
+  // 2. P2: Independent manual reply success -> delayed manual unknown push -> subsequent empty reload
+  await openById('local/item/man-solo')
+  assert.equal($('approvalCard').hidden,false,'manual card starts with visible expanded dock')
+  const sendsBeforeManual=sends.length
+  $('reply').value='手动文字答复'
+  $('reply').oninput()
+  $('send').onclick({isTrusted:true})
+  await delay(20)
+  assert.equal(sends.length,sendsBeforeManual+1,'manual reply sent once')
+  assert.equal($('approvalDock').hidden,true,'manual accepted hides dock')
+  assert.equal($('choices').querySelector('.option').disabled,true,'options disabled after manual accepted')
+
+  // Delayed manual unknown push cannot downgrade accepted
+  events.get('reply-state')({
+    id:'local/item/man-solo',at:rows[4].at,roundId:null,
+    conversationKey:conversationKey(rows[4]),revision:'r105',key:'manual',status:'unknown'
+  })
+  assert.equal($('approvalDock').hidden,true,'delayed manual unknown cannot reopen dock')
+  assert.equal($('choices').querySelector('.option').disabled,true)
+
+  // Subsequent empty detail reload still preserves manual accepted, options disabled, zero extra sends
+  await openById('local/item/man-solo')
+  assert.equal($('approvalDock').hidden,true,'subsequent empty read preserves manual accepted')
+  assert.equal($('choices').querySelector('.option').disabled,true)
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal(sends.length,sendsBeforeManual+1,'zero extra sends after manual accepted + empty read')
   $('close').click()
 })
