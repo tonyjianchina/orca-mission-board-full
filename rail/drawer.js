@@ -36,7 +36,8 @@ function drawerTab(state,job) {
   if (id!==worktree || tab.worktreeId!==worktree || !tab.id || !tab.groupId ||
       !tab.agentSessionAgent || __mbTabHost(state,tab)!==execution ||
       tab.paneKey && tab.paneKey!==paneKey) throw 'invalid'
-  if (tab.agentSessionAgent!==agent) throw 'recheck'
+  // An in-place switch can leave the tab naming the previous agent.
+  // The worker grant and live feed must agree before mount and on input.
   const draft=__mbDraft('agent-session:'+sessionId)
   if (draft.text || draft.unsavedText || draft.images?.length || draft.targetSelection ||
       draft.document || draft.skillOrigin || Object.keys(draft.pastedTextFiles || {}).length) {
@@ -129,7 +130,7 @@ function drawerRead(state,job,at,view,capture) {
     state.acknowledgeAgents([key],[read])
 }
 
-async function drawerView(React,jsx,tab,owner,target) {
+async function drawerView(React,jsx,tab,owner,target,agent) {
   const [{__MB_LAZY__:Lazy},{__MB_CARD__:Card},{__MB_MEMORY__:Memory},
     {__MB_LIFETIME__:Lifetime},{__MB_OUTAGE__:Outage},{__MB_EDITOR__:Editor},{__MB_PORTAL__:Portal},{__MB_SCOPE__:Scope},
     {__MB_PREPARE__:useSession},{__MB_OBSERVE__:observe},{__MB_CAPTURE__:capture}]=
@@ -139,7 +140,7 @@ async function drawerView(React,jsx,tab,owner,target) {
       import('./__MB_OBSERVE__.js'),import('./__MB_CAPTURE__.js')])
   if (!Lazy?.WithFallback || !Card || !Memory || !Lifetime || !Outage || !Editor || !Portal || !Scope ||
       [useSession,observe,capture].some(f=>typeof f!=='function')) throw 'unavailable'
-  const {id:tabId,worktreeId,groupId,entityId:sessionId,agentSessionAgent:agent}=tab
+  const {id:tabId,worktreeId,groupId,entityId:sessionId}=tab
   const conversation=__mbTabHost(__mbStore.getState(),tab)+':'+sessionId
   // Do not activate the source group or run the tab's onShown callback.
   // The editor takes input when clicked without requesting desktop focus.
@@ -234,7 +235,7 @@ function EmbeddedChat({React,jsx,pluginKey}) {
           if (value.agent!==agent) throw 'recheck'
           return true
         }
-        const view=await drawerView(React,jsx,tab,owner,target)
+        const view=await drawerView(React,jsx,tab,owner,target,agent)
         for (let i=0;active() && !live() && i<30;i++) await new Promise(r=>setTimeout(r,50))
         if (!active()) return
         if (!live()) throw 'unavailable'

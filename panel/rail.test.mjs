@@ -110,7 +110,7 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
   const count=calls.length
   for(const patch of [{nativeChatQualified:false},{nativeChatQualified:undefined},{nativeChatQualified:'yes'},{disabled:true},{qualified:false},
     {backoff:true},{capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:false}},
-    {capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true}}]){
+    {capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true,nativeLiveAgent:true}}]){
     display({...checked,...patch})
     assert($('railOnce').hidden)
   }
@@ -121,6 +121,8 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
     assert.equal(calls.length,count)
   }
   display({...checked,capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true}})
+  assert(!$('railOnce').hidden)
+  display({...checked,capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true}})
   assert(!$('railOnce').hidden)
   display(checked)
   assert(!$('railOnce').hidden)

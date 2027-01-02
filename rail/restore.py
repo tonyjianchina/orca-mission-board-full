@@ -197,8 +197,9 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
         missing_reads=b.version!='1.4.324' and not (caps.get('readSync') or caps.get('readSyncReason'))
         # A legacy false meant the host was not on a list. Only an explicit
         # result from this discovery protocol records a completed probe.
-        missing_question=checked_chat(caps) and caps.get('nativeChatEmbed') is True and 'nativeQuestionCard' not in caps
-        missing_drawer=drawer_build(b) and ('nativeChatProbe' not in caps or missing_question)
+        legacy_embed=checked_chat(caps) and caps.get('nativeChatEmbed') is True and (
+            'nativeQuestionCard' not in caps or 'nativeLiveAgent' not in caps)
+        missing_drawer=drawer_build(b) and ('nativeChatProbe' not in caps or legacy_embed)
         require(not audit(control,b).get('backoff') and caps.get('navigationBridge') and (missing_owner or missing_picker or missing_reads or missing_drawer) and
                 type(o.get('generation')) is int and generation==o['generation'] and
                 not o.get('clearDisabled') and not combined,'bridge upgrade unavailable')
@@ -253,7 +254,8 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                      features.get('nativePicker') is False and features.get('nativePickerReason')) and
                     (not caps.get('readSync') or features.get('readSync')) and
                     (not caps.get('nativeChatEmbed') or features.get('nativeChatEmbed')) and
-                    (not missing_question or features.get('nativeQuestionCard') is True) and
+                    (not legacy_embed or features.get('nativeQuestionCard') is True and
+                     features.get('nativeLiveAgent') is True) and
                     (not missing_drawer or type(features.get('nativeChatEmbed')) is bool and
                      checked_chat(features)) and
                     (not missing_reads or features.get('readSync') or features.get('readSyncReason')) and

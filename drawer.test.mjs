@@ -439,9 +439,14 @@ test('same-pane agent change requires reauthorization, but no draft identity mig
   h.bridge.reconcile()
   assert.equal(h.events.at(-1).data.phase,'recheck')
   assert.throws(()=>h.bridge.authorize(row,prior,panel))
+  assert.equal(await h.exec('claimDrawer',{...input,phase:'mount'}),null)
   assert.equal(await h.exec('claimDrawer',{...input,phase:'renew'}),null)
   const next=await h.load(row)
   assert.notEqual(next.ticket,prior.ticket)
+  const fresh={...input,ticket:next.ticket}
+  assert(h.exec('drawerPrepare',fresh))
+  assert.equal(await h.exec('claimDrawer',{...input,phase:'mount'}),null)
+  assert.equal((await h.exec('claimDrawer',{...fresh,phase:'mount'})).agent,'claude')
   h.bridge.authorize(row,next,panel)
   row.conversation.paneKey+='-replacement'
   assert.notEqual(conversationKey(row),prior.conversationKey)

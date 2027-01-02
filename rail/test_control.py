@@ -276,12 +276,22 @@ class CombinedGrant(Fixture):
             # a candidate that also handles the question-only composer.
             with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
                 upgrade(nativeChatEmbed=True,nativeChatProbe=1)
-            result=upgrade(nativeChatEmbed=True,nativeChatProbe=1,nativeQuestionCard=True)
+            question=dict(nativeChatEmbed=True,nativeChatProbe=1,nativeQuestionCard=True)
+            with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
+                upgrade(**question)
+            # Simulate the question-capable bridge already installed in 1.7.20.
+            action(self.ctrl,'enable',old['hash'],dict(confirm=True),check=checked(dict(caps,**question)))
+            for partial in (question,dict(question,nativeLiveAgent=False),dict(question,nativeLiveAgent=1),
+                            dict(question,nativeLiveAgent=True,nativeQuestionCard=False)):
+                with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
+                    upgrade(**partial)
+            result=upgrade(**question,nativeLiveAgent=True)
+            self.assertTrue(result['capabilities']['nativeLiveAgent'])
             self.assertTrue(result['capabilities']['nativeQuestionCard'])
             self.assertTrue(result['capabilities']['nativeChatEmbed'])
             self.assertEqual(prior,self.ctrl.consent())
             with self.assertRaisesRegex(Incompatible,'upgrade unavailable'):
-                upgrade(nativeChatEmbed=True,nativeChatProbe=1)
+                upgrade(**question,nativeLiveAgent=True)
             # Even if the version and active renderer match, a replaced
             # dependency invalidates the old receipt without blocking restore.
             self.b.status().write_bytes(b'changed')

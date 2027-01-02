@@ -9,7 +9,7 @@ const tab={worktreeId:job.worktree,entityId:job.sessionId,agentSessionAgent:job.
   id:'tab-A',groupId:'group',executionHostId:'local',contentType:'agent-session'}
 const guest={url:'fixture://wide',partition:'board'}
 const box=[1200,800,650,110,550,690]
-function setup() {
+function setup(code=source,context={}) {
   const registration=[],panels=[]
   const fixture={draft:{text:'',images:[]},others:[],snapshot:{ownerByWorkspace:{'local|folder:W':'main'}}}
   const api={ownership:{
@@ -26,12 +26,12 @@ function setup() {
     getActiveTab:()=>({contentType:'editor',entityId:'id',worktreeId:'board'}),
     unifiedTabsByWorktree:{[job.worktree]:[tab]}}
   panels.push(frame)
-  const impl=runInNewContext(source+'\n;({drawerTab,drawerWindow,drawerRect,drawerKey,EmbeddedChat})',{
-    window:{api},document,__mbDOM:{createPortal(){}},__mbTabHost:(_,item)=>item.executionHostId,
+  const impl=runInNewContext(code+'\n;({drawerTab,drawerWindow,drawerRect,drawerKey,EmbeddedChat})',{
+    window:{api,...context.window},document,__mbDOM:{createPortal:layer=>layer},__mbTabHost:(_,item)=>item.executionHostId,
     __mbPane:key=>key==='verified'?job.sessionId:null,__mbDraft:key=>{
       assert.equal(key,'agent-session:'+job.sessionId)
       return fixture.draft
-    }
+    },...context.globals
   })
   return Object.assign(fixture,{impl,registration,panels,api,document,state,frame})
 }
@@ -43,7 +43,7 @@ test('only the unique, decoded session in this workspace and host may mount, eve
   for (const bad of [{paneKey:'unchecked'},{host:'paired'},{sessionId:'session-B'},
       {worktree:'other'},{agent:''},{host:''}])
     assert.throws(()=>match({...job,...bad}),e=>e==='invalid')
-  assert.throws(()=>match({...job,agent:'claude'}),e=>e==='recheck')
+  assert.equal(match({...job,agent:'antigravity'}),tab)
   const list=x.state.unifiedTabsByWorktree[job.worktree]
   list.push({...tab,id:'duplicate',executionHostId:'runtime:other'})
   assert.throws(match,e=>e==='ambiguous')
@@ -54,6 +54,103 @@ test('only the unique, decoded session in this workspace and host may mount, eve
   list[0].paneKey='other'
   assert.throws(()=>match({...job,host:'peer/home'}),e=>e==='invalid')
 })
+
+// Drive the real IPC listener through mount and admission. Only Orca's lazy
+// imports, React/DOM, the worker reply and the live feed are fixtures.
+async function openDrawer(code,grant,snapshot,observation='live') {
+  const phases=[],frames=[],views=[],listeners=new Map()
+  const noop=()=>{}
+  let now=1000,changed,layer,cleanup
+  const feed={activate:()=>noop,getSnapshot:()=>new Map([[job.sessionId,snapshot]]),
+    getSessionObservation:()=>observation,subscribeSession:(_,fn)=>{changed=fn;return noop}}
+  const x=setup(code.replace(/\bimport\(/g,'loadModule('),{
+    window:{crypto:{randomUUID:()=>'chat'},addEventListener:(key,fn)=>listeners.set(key,fn),
+      removeEventListener:key=>listeners.delete(key)},
+    globals:{generation:'123456abcdef',Date:{now:()=>now},setInterval:noop,clearInterval:noop,
+      requestAnimationFrame:fn=>frames.push(fn),cancelAnimationFrame:noop,
+      setTimeout:fn=>fn(),__mbStore:{getState:()=>x.state,subscribe:()=>noop},__mbFeed:()=>feed,
+      loadModule:path=>({[path.slice(2,-3)]:path.includes('LAZY')?{WithFallback:'chat'}:noop})}
+  })
+  const root={inert:true,style:{},contains:el=>el===root,querySelector:()=>true}
+  Object.assign(x.frame,{addEventListener:noop,removeEventListener:noop})
+  x.document.querySelectorAll=selector=>selector==='webview'?[x.frame]:[]
+  x.document.elementFromPoint=()=>root.inert?x.frame:root
+  x.api.plugins={readCustomEditorEntry:async()=>({sessionToken:'token',guest}),
+    panelAction:async({params:{input:{phase}}})=>{
+      phases.push(phase)
+      return {ok:true,value:{output:phase==='mount'?grant:true}}
+    }}
+  const React={Activity:Symbol(),Component:class{},useContext:()=>null,
+    useLayoutEffect:fn=>{cleanup=fn() || cleanup},useState:init=>[init,el=>{if(init===null)layer=el}]}
+  const jsx=(type,props)=>({type,props})
+  x.impl.EmbeddedChat({React,jsx,pluginKey:'tonyjianchina.mission-board'})
+  const input={box,ticket:'t'.repeat(36),cycle:1}
+  x.registration[0][1]({target:x.frame,channel:'orca-plugin-frame',args:[
+    {orca:1,kind:'req',method:'plugin.request',params:{name:'drawerSignal',input}}]})
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  await flush()
+  if (layer) {
+    layer.props.ref(root)
+    const boundary=layer.props.children
+    let node=new boundary.type().render()
+    while (node.props.children) node=node.props.children
+    const chat=node.type()
+    assert.equal(chat.type,'chat')
+    views.push(chat.props)
+    for (let i=0;i<3;i++) {
+      now+=250
+      frames.shift()()
+      await flush()
+    }
+  }
+  return {phases,views,root,cleanup,update:next=>{snapshot=next;changed()},input:next=>{
+    snapshot=next
+    const blocked=[]
+    listeners.get('beforeinput')({target:root,preventDefault:()=>blocked.push('default'),
+      stopImmediatePropagation:()=>blocked.push('propagation')})
+    return blocked
+  }}
+}
+
+for (const file of ['drawer.js','vendor/drawer.js']) {
+  const code=readFileSync(new URL('./'+file,import.meta.url),'utf8')
+  const switched={...job,agent:'antigravity'}
+  const live={sessionId:job.sessionId,agent:switched.agent,workspaceId:job.worktree}
+  test(file+' mounts with the authorized live agent even when the tab still names codex',async t=>{
+    for (const grant of [job,switched]) {
+      const x=await openDrawer(code,grant,{...live,agent:grant.agent})
+      t.after(x.cleanup)
+      assert.deepEqual(x.phases,['mount','ready','visible'])
+      assert.equal(x.views[0].agent,grant.agent)
+      assert.equal(x.views[0].sessionId,grant.sessionId)
+      assert.equal(tab.agentSessionAgent,'codex')
+      assert.equal(x.root.inert,false)
+      assert.deepEqual(x.input({...live,agent:grant.agent}),[])
+      const mismatch={...live,agent:'claude'}
+      if (grant===job) x.update(mismatch)
+      // Input must fail closed even before the subscription delivers the change.
+      else assert.deepEqual(x.input(mismatch),['default','propagation'])
+      assert.equal(x.root.inert,true)
+      assert.equal(x.phases.at(-1),'recheck')
+    }
+  })
+  test(file+' refuses mismatched or unconfirmed sessions before rendering',async t=>{
+    for (const [grant,value,phase,observation] of [
+      [switched,{...live,agent:'codex'},'recheck'],
+      [switched,{...live,sessionId:'other'},'invalid'],
+      [switched,{...live,workspaceId:'other'},'invalid'],
+      [switched,{...live,worktreeId:'other'},'invalid'],
+      [switched,{...live,agent:''},'invalid'],
+      [switched,live,'unavailable','cached'],
+      [null,live,'invalid']
+    ]) {
+      const x=await openDrawer(code,grant,value,observation)
+      t.after(x.cleanup)
+      assert.deepEqual(x.views,[])
+      assert.deepEqual(x.phases,['mount',phase])
+    }
+  })
+}
 
 test('non-empty drafts, images and target selections must be owned by the matching execution host',()=>{
   const x=setup()
