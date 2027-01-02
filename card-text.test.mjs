@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {collector} from './sources.mjs'
 import {build,summary} from './model.mjs'
+import {agentText} from './card-text.mjs'
+import {homeChatTitle,formatHomeTitle,rowTitle} from './panel/locale.js'
 import {completionState} from './read-state.mjs'
 import {initial,select} from './panel/filter.js'
 
@@ -130,7 +132,7 @@ test('原始消息、系统输出、路径、联系方式和凭据不进入列�
   }
 })
 
-test('旧完成事项不再遮蔽主对话会话，标题显示为主对话',async()=>{
+test('旧完成事项不再遮蔽主对话会话，标题带 Bot 前缀且自定义标题不受影响',async()=>{
   const oldDone = {...item,uid:'old',number:81,status:'done',closedAt:now-86400000-1,
     chat:{id:'aaaaaaaa',kind:'home',title:'Home'}}
   const agents = [{...agent('aaaaaaaa'),state:'done'}]
@@ -146,11 +148,90 @@ test('旧完成事项不再遮蔽主对话会话，标题显示为主对话',asy
   })
   const b = summary(build(await read(),now),{})
   assert.equal(chatCalls,1)
-  assert.deepEqual(b.rows.map(r=>[r.lane,r.title]),[['done','主对话']])
+  assert.deepEqual(b.rows.map(r=>[r.lane,r.title,r.home]),[['done','【【家】大管家】-主对话',true]])
   agents[0].title = 'Home'
-  assert.equal(build(await read(),now).rows[0].title,'主对话')
+  assert.equal(build(await read(),now).rows[0].title,'【【家】大管家】-主对话')
+  agents[0].title = '主对话'
+  assert.equal(build(await read(),now).rows[0].title,'【【家】大管家】-主对话')
+  agents[0].title = '【【家】大管家】-主对话'
+  assert.equal(build(await read(),now).rows[0].title,'【【家】大管家】-主对话')
   agents[0].title = '自定义标题'
-  assert.equal(build(await read(),now).rows[0].title,'自定义标题')
+  const custom = build(await read(),now).rows[0]
+  assert.equal(custom.title,'自定义标题')
+  assert.equal(custom.home,undefined)
+})
+
+test('主对话标题按 Bot 名格式化，覆盖中英文、空 Bot 名回退、防重复前缀、跨主机与归档兼容',async()=>{
+  const yuguang = {name:'余光',id:'yuguang'}
+  const opc = {name:'OPC 经营看板',id:'opc'}
+  const remoteHost = {id:'peer',name:'家里的Mac Air'}
+  const read = collector({host:{call:async()=>({workspaces:[]})}},async (host,args)=>{
+    if (args[0]==='host') return {hosts:[{kind:'local',id:'local'},{kind:'environment',id:remoteHost.id,name:remoteHost.name}]}
+    if (args[1]==='name') return {machineName:remoteHost.name}
+    if (args[1]==='chats') {
+      const botId = args[3]
+      return {chats:[
+        {id:host+'-'+botId+'-home',title:'Home',home:true,homeOf:'owner',lastActivityAt:now},
+        {id:host+'-'+botId+'-normal',title:'普通会话',home:false,lastActivityAt:now}
+      ]}
+    }
+    if (args[1]==='item') return {items:[]}
+    const bots = [yuguang,opc]
+    const agents = [
+      {...agent(host+'-yuguang-home',yuguang),title:yuguang.name,state:'done'},
+      {...agent(host+'-opc-home',opc),title:'Home',state:'done'},
+      {...agent(host+'-opc-normal',opc),title:'发版核对清单',state:'working'},
+      {workspace:'任务看板',repo:'任务看板',worktreeId:'repo::/board',kind:'chat',agent:'codex',
+        title:'主对话',orcaSessionId:host+'-project',state:'done',updatedAt:now}
+    ]
+    return {hosts:[],bots,agents,worktrees:[],workers:[],projects:[]}
+  })
+  const feed = await read()
+  const archivedLegacy = {
+    'local/agent/legacy-home':{id:'local/agent/legacy-home',host:'local',lane:'done',at:now-90000000,
+      title:'主对话',source:'bot',owner:'OPC 经营看板',botId:'opc',note:'',number:null}
+  }
+  const board = build(feed,now,archivedLegacy)
+  const view = summary(board,{})
+  const byId = id => view.rows.find(r=>r.id===id)
+  assert.equal(byId('local/agent/local-yuguang-home').title,'【余光】-主对话')
+  assert.equal(byId('local/agent/local-yuguang-home').owner,'余光')
+  assert.equal(byId('local/agent/local-opc-home').title,'【OPC 经营看板】-主对话')
+  assert.equal(byId('local/agent/local-opc-home').owner,'OPC 经营看板')
+  assert.equal(byId('peer/agent/peer-yuguang-home').title,'【余光】-主对话')
+  assert.equal(byId('peer/agent/peer-opc-home').title,'【OPC 经营看板】-主对话')
+  assert.equal(byId('local/agent/local-opc-normal').title,'发版核对清单')
+  assert.equal(byId('local/agent/local-project').title,'主对话')
+  assert.equal(byId('local/agent/legacy-home').title,'【OPC 经营看板】-主对话')
+  assert.equal(byId('local/agent/legacy-home').home,true)
+
+  // Unread archive preserves home flag and formatted title.
+  const state = completionState(board,{seen:{},inbox:{},since:now-1})
+  assert.equal(state.inbox['local/agent/local-opc-home'].title,'【OPC 经营看板】-主对话')
+  assert.equal(state.inbox['local/agent/local-opc-home'].home,true)
+
+  // Empty or whitespace Bot names fall back cleanly without empty brackets.
+  assert.equal(agentText({title:'Home'},'',{home:true}).title,'主对话')
+  assert.equal(agentText({title:'Home'},'   ',{home:true}).title,'主对话')
+  assert.equal(agentText({title:'Home'},'  余光  ',{home:true}).title,'【余光】-主对话')
+  assert.equal(agentText({title:'【余光】-主对话'},'余光',{home:true}).title,'【余光】-主对话')
+  assert.equal(agentText({title:'明确标题'},'余光',{home:true}).title,'明确标题')
+
+  // English formatting & idempotency.
+  assert.equal(homeChatTitle('余光',true),'余光 · Home chat')
+  assert.equal(homeChatTitle('OPC 经营看板',true),'OPC 经营看板 · Home chat')
+  assert.equal(homeChatTitle('',true),'Home chat')
+  assert.equal(homeChatTitle('   ',true),'Home chat')
+  assert.equal(formatHomeTitle('【余光】-主对话','余光',{english:false}),'【余光】-主对话')
+  assert.equal(formatHomeTitle('【余光】-主对话','余光',{english:true}),'余光 · Home chat')
+  assert.equal(formatHomeTitle('余光 · Home chat','余光',{english:true}),'余光 · Home chat')
+  assert.equal(formatHomeTitle('余光 · Home chat','余光',{english:false}),'【余光】-主对话')
+  assert.equal(formatHomeTitle('普通任务','余光',{english:true}),'普通任务')
+  assert.equal(rowTitle({source:'bot',owner:'OPC 经营看板',title:'主对话'},false),'【OPC 经营看板】-主对话')
+  assert.equal(rowTitle({source:'bot',owner:'OPC 经营看板',title:'主对话'},true),'OPC 经营看板 · Home chat')
+  assert.equal(rowTitle({source:'bot',owner:'OPC 经营看板',title:'主对话',number:7},false),'主对话')
+  assert.equal(rowTitle({source:'project',owner:'看板',title:'主对话'},false),'主对话')
+  assert.equal(rowTitle({source:'project',owner:'看板',title:'主对话'},true),'主对话')
 })
 
 test('项目标签页标题原样展示，缺失时不使用进展、项目名或会话编号',()=>{

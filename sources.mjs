@@ -2,6 +2,7 @@ import {localWorkers,resolveCreators} from './worker-groups.mjs'
 import {execFile,execFileSync} from 'node:child_process'
 import {performance} from 'node:perf_hooks'
 import {requestSubject,specificTitle} from './card-text.mjs'
+import {homeChatTitle} from './panel/locale.js'
 
 const binary = '/Applications/Orca.app/Contents/Resources/bin/orca'
 function localName() {
@@ -90,7 +91,9 @@ async function chatSubjects(query,bots,agents,items,workers) {
     const botId = botIds.get(a.workspace)
     if (!botId || a.kind!=='chat' || !a.worktreeId?.startsWith('folder:')) continue
     if (!a.orcaSessionId || linked.has(a.orcaSessionId)) continue
-    if (a.title!=='Home' && specificTitle(a.title,a.workspace,a.agent)) continue
+    if (a.title!=='Home' && a.title!=='主对话' && a.title!=='Home chat' &&
+        a.title!==homeChatTitle(a.workspace,false) && a.title!==homeChatTitle(a.workspace,true) &&
+        specificTitle(a.title,a.workspace,a.agent)) continue
     if (a.state==='done' && (completed.has(a.orcaSessionId) || a.updatedAt < Date.now()-day)) continue
     if (!pending.has(botId)) pending.set(botId,new Map())
     const sessions = pending.get(botId)

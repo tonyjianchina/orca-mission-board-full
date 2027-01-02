@@ -1,3 +1,5 @@
+import {homeChatTitle} from './panel/locale.js'
+
 // Filter message excerpts separately from Orca tab titles.
 const excluded = [
   /密码|口令|验证码|密钥|机密|私密|隐私|身份证|护照|卡号|手机号|住址|私钥|密文|凭据|原话|聊天记录|收件人/,
@@ -77,12 +79,22 @@ export function itemText(item,lane,owner) {
   return {title,context,note:distinct(note,title,context,owner)}
 }
 
+function isHomeChatTitle(title, owner) {
+  if (!title) return true
+  const trimmed = typeof title === 'string' ? title.trim() : ''
+  const name = typeof owner === 'string' ? owner.trim() : ''
+  if (!trimmed || title === owner || trimmed === name ||
+      trimmed === 'Home' || trimmed === '主对话' || trimmed === 'Home chat') return true
+  if (name && (trimmed === '【' + name + '】-主对话' || trimmed === name + ' · Home chat')) return true
+  return false
+}
+
 export function agentText(agent,owner,chat) {
   // Only a confirmed Bot home tab gets a label in place of its default name.
-  const home = chat?.home && (!agent.title || agent.title===owner || agent.title==='Home')
-  const title = home ? '主对话' : agent.title ?? ''
+  const home = Boolean(chat?.home && isHomeChatTitle(agent.title, owner))
+  const title = home ? homeChatTitle(owner, false) : agent.title ?? ''
   const subject = distinct(chat?.subject || '',title,owner)
   const context = subject ? '近期请求 · ' + subject : ''
   const note = distinct(progress(agent.lastAssistantMessage),title,subject,owner)
-  return {title,context,note}
+  return {title,context,note,...(home ? {home:true} : {})}
 }

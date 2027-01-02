@@ -1,5 +1,5 @@
 import {progress,workerList} from './workers.js'
-import {t,english,locale,translateShell} from './locale.js'
+import {t,english,locale,translateShell,rowTitle} from './locale.js'
 import {taskDataReady,taskDataIssue} from './health.js'
 import {railControls} from './rail.js'
 import {reloadControls} from './reload.js'
@@ -483,6 +483,10 @@ async function fetchBoard(refresh=false,reset=refresh,wait=false) {
     if (english) for (const host of snapshot.hosts) {
       if (host.id==='local') host.name = host.name.replace(/^本机(?= |$)/,'Local')
     }
+    snapshot = {...snapshot,rows:snapshot.rows.map(row=>{
+      const title = rowTitle(row)
+      return title===row.title ? row : {...row,title}
+    })}
     if(snapshot.rail && !snapshot.rail.active) displayReload(null)
     displayRail(snapshot.rail)
     lastError = ''

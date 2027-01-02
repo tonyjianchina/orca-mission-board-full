@@ -1035,3 +1035,47 @@ test('等待后台快照结束再强刷，强刷失败不读取旧快照授权',
   assert($('send').disabled && $('reply').readOnly)
   $('close').click()
 })
+
+test('中文界面主对话卡片与右栏标题统一带 Bot 前缀，底部元数据不变且不误改非主对话',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[
+    {id:'local/agent/opc',host:'local',lane:'done',at:now,source:'bot',botId:'opc',owner:'OPC 经营看板',title:'主对话',home:true},
+    {id:'local/agent/yg',host:'local',lane:'done',at:now-1,source:'bot',botId:'yg',owner:'余光',title:'【余光】-主对话',home:true},
+    {id:'local/agent/empty',host:'local',lane:'done',at:now-2,source:'bot',botId:'empty',owner:'   ',title:'主对话',home:true},
+    {id:'local/agent/normal',host:'local',lane:'done',at:now-3,source:'bot',botId:'opc',owner:'OPC 经营看板',title:'整理周报'},
+    {id:'local/agent/proj',host:'local',lane:'done',at:now-4,source:'project',owner:'看板项目',title:'主对话'}
+  ]
+  const events=new Map()
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows,at:now,problems:[]},{})
+      if (name==='detail') {
+        const row=rows.find(r=>r.id===input.id)
+        return {at:row.at,lane:row.lane,roundId:row.roundId??null,revision:null,choices:[],receipts:{}}
+      }
+      if (name==='mark') return true
+    }
+  }}
+  await import('./board.js?zh-home-title')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  const cardById=id=>document.querySelector(`.card[data-row-id="${id}"]`)
+  assert.equal(cardById('local/agent/opc').querySelector('.title').textContent,'【OPC 经营看板】-主对话')
+  assert.equal(cardById('local/agent/opc').querySelector('.host').textContent,'本机')
+  assert.equal(cardById('local/agent/opc').querySelector('.owner').textContent,'OPC 经营看板')
+  assert.equal(cardById('local/agent/yg').querySelector('.title').textContent,'【余光】-主对话')
+  assert.equal(cardById('local/agent/empty').querySelector('.title').textContent,'主对话')
+  assert.equal(cardById('local/agent/normal').querySelector('.title').textContent,'整理周报')
+  assert.equal(cardById('local/agent/proj').querySelector('.title').textContent,'主对话')
+
+  cardById('local/agent/opc').querySelector('.title').click()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  assert.equal($('title').textContent,'【OPC 经营看板】-主对话')
+  assert.equal($('meta').textContent,'本机 · OPC 经营看板')
+  await events.get('updated')()
+  assert.equal($('title').textContent,'【OPC 经营看板】-主对话')
+  $('close').click()
+})

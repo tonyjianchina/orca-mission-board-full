@@ -152,6 +152,7 @@ export function completionState(board, previous, changes = []) {
       delete seen[id]
       inbox[id] = {id,host,lane,at,title,source,owner:owner || '',
         ...(row.botId ? {botId:row.botId} : {}),
+        ...(row.home ? {home:true} : {}),
         note:note?.slice(0,500) || '',number:number ?? null}
     }
   }
