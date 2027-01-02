@@ -523,9 +523,14 @@ def action(control,mode,expected=None,options=None,check=preflight,notify=progre
                 control.idle()
                 b.check()
                 if retry_revert:
-                    require(control.consent().get('scope')=='revoked','authorization changed')
+                    # A synthesized generation after consent loss is not a durable revocation.
+                    doc=control.read_raw('consent')
+                    c=doc['data'] if doc['status']=='ok' else {}
+                    require(c.get('scope')=='revoked' and _is_int(c.get('generation')) and
+                            c['generation']>0 and c['generation']==c.get('lastRevokedGeneration'),
+                            'authorization changed')
                     assert_target_matches(control,b,retry_expect,require_no_active=True,label='retry target changed')
-                    generation=control.consent()['generation']
+                    generation=c['generation']
                 elif interactive_revert:
                     assert_target_matches(control,b,revert_expect,require_no_active=True)
                     generation=control.consent()['generation']

@@ -1122,6 +1122,31 @@ class SettingsSimplifyProtocol(Fixture):
         self.assertNotEqual(ctx7.exception.retry_of['lastTxId'],exp_a5['lastTxId'])
         self.assertEqual(ctx7.exception.file_outcome,'rolled_back')
 
+        # Reject the old transaction even when hash, event, G and R still match.
+        binding=ctx7.exception.retry_of
+        retry_opts=dict(confirm=True,interactive=True,retryRevert=True,
+                        version=a5['version'],appAsarHash=a5['appAsarHash'])
+        with self.assertRaisesRegex(Incompatible,'retry target changed'):
+            action(self.ctrl,'revert',a5['hash'],
+                   dict(retry_opts,retryOf=dict(binding,lastTxId=exp_a5['lastTxId'])))
+        self.assertEqual(self.b.target.read_bytes(),self.data)
+        self.assertEqual(self.ctrl.read('transaction')['txId'],binding['lastTxId'])
+        consent_file=self.ctrl.root/'consent.json'
+        saved_consent=consent_file.read_bytes()
+        consent_file.unlink()
+        with self.assertRaisesRegex(Incompatible,'authorization changed'):
+            action(self.ctrl,'revert',a5['hash'],dict(retry_opts,retryOf=binding))
+        self.assertFalse(consent_file.exists())
+        self.assertEqual(self.ctrl.read('transaction')['txId'],binding['lastTxId'])
+        consent_file.write_bytes(saved_consent)
+        with patch('sys.stdin',io.StringIO('{"panels":[]}\n')):
+            retried=action(self.ctrl,'revert',a5['hash'],dict(retry_opts,retryOf=binding))
+        self.assertEqual(retried['fileOutcome'],'reverted')
+        self.assertEqual(retried['state'],'factory')
+        self.assertNotEqual(retried['lastTxId'],binding['lastTxId'])
+        self.assertEqual(retried['generation'],binding['generation'])
+        self.assertEqual(self.b.target.read_bytes(),self.b.base)
+
         # Target replaced with a DIFFERENT patched hash before failure audit -> retryOf MUST be None!
         action(self.ctrl,'revoke-revert')
         a6=action(self.ctrl,'enable-auto',audit(self.ctrl)['hash'],
@@ -1247,6 +1272,68 @@ class SettingsSimplifyProtocol(Fixture):
             self.assertEqual((self.ctrl.root/'ledger.json').read_bytes(),led_b)
             self.assertEqual((self.ctrl.root/'transaction.json').read_bytes(),tx_raw)
             self.assertEqual(self.backups(),bak_b)
+
+    def assert_inconsistent_transaction_blocked(self,bad):
+        root=self.ctrl.root
+        (root/'transaction.json').write_text(json.dumps(bad))
+        def originals():
+            paths=[self.b.target,root/'transaction.json',root/'consent.json',root/'ledger.json']
+            paths.extend(sorted((root/'backups').iterdir()))
+            return {p:(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes()) for p in paths}
+        before=originals()
+        st=self.ctrl.consent_integrity()
+        self.assertTrue(st['manual_only'] and st['tx_corrupt'])
+        self.assertFalse(st['offline_revert_allowed'])
+        info=audit(self.ctrl)
+        self.assertTrue(info['manualOnly'] and info['consentCorrupt'])
+        self.assertFalse(info['active'])
+        self.assertEqual(originals(),before)
+        for mode in ('revert','recover'):
+            with self.assertRaisesRegex(Incompatible,'manual recovery required'):
+                action(self.ctrl,mode)
+            self.assertEqual(originals(),before)
+        with self.ctrl.lock():
+            with self.assertRaisesRegex(Incompatible,'manual recovery required'):
+                self.ctrl.recover()
+            self.assertEqual(originals(),before)
+            b=Build(self.app)
+            token=Token(b,'revert',b.base,self.ctrl.consent()['generation'],GENERATOR)
+            with self.assertRaisesRegex(Incompatible,'manual recovery required'):
+                self.ctrl.commit(b,'revert',b.base,token,GENERATOR,allow_legacy_revert=True)
+            self.assertEqual(originals(),before)
+
+    def test_r3_verified_install_proof_conflicts_block_even_missing_r(self):
+        self.install()
+        valid=self.ctrl.read('transaction')
+        self.assertEqual(valid['state'],'verified')
+        proof=valid['authorizedCommit']
+        consent=self.ctrl.consent()
+        for missing_r in (False,True):
+            if missing_r:
+                consent.pop('lastRevokedGeneration')
+                with self.ctrl.lock():
+                    self.ctrl.save('consent',consent)
+            for field,other in (('action','revert'),('observedRawHash',valid['afterHash']),
+                                ('candidateDigest',valid['beforeHash']),('orcaVersion','99.9.9'),
+                                ('appAsarHash','f'*64),('targetFile','other.js'),
+                                ('generatorVersion','alternate')):
+                with self.subTest(missing_r=missing_r,field=field):
+                    self.assertNotEqual(proof[field],other)
+                    bad=dict(valid,authorizedCommit=dict(proof,**{field:other}))
+                    self.assert_inconsistent_transaction_blocked(bad)
+
+    def test_r3_revert_proof_requires_user_base_and_tolerates_later_revocation(self):
+        self.install()
+        action(self.ctrl,'revert')
+        tx=self.ctrl.read('transaction')
+        self.assertEqual((tx['direction'],tx['state']),('revert','verified'))
+        with self.ctrl.lock():
+            self.ctrl.revoke()
+            self.assertGreater(self.ctrl.consent()['generation'],tx['authorizedCommit']['consentGeneration'])
+            self.assertEqual(self.ctrl.recover(),'verified')
+        self.assertTrue(self.ctrl.consent_integrity()['ok'])
+        self.assertNotEqual(tx['beforeHash'],tx['afterHash'])
+        self.assert_inconsistent_transaction_blocked(dict(tx,userBaseHash=tx['beforeHash']))
 
     def backups(self):
         return {p.name:p.read_bytes() for p in (self.ctrl.root/'backups').iterdir()}

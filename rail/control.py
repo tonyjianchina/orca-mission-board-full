@@ -137,15 +137,24 @@ class Token:
         return value
 
 
+def consistent_commit(t):
+    # Immutable evidence belongs to the transaction, independent of later grants.
+    a=t.get('authorizedCommit')
+    direction=t.get('direction')
+    return (isinstance(a,dict) and bool(a.get('requestId')) and direction in ('install','revert') and
+            a.get('action')==('enable' if direction=='install' else 'revert') and
+            a.get('observedRawHash')==t['beforeHash'] and a.get('candidateDigest')==t['afterHash'] and
+            (direction!='revert' or t['afterHash']==t['userBaseHash']) and
+            all(a.get(k)==t[k] for k in ('orcaVersion','appAsarHash','targetFile','generatorVersion')))
+
+
 def authorized(t,c):
-    a=t.get('authorizedCommit') or {}
-    n=a.get('consentGeneration')
-    valid=(valid_generation(c,n) if t['direction']=='install' else
-           t['direction']=='revert' and _is_int(n) and isinstance(c,dict) and n==c.get('generation'))
-    return (valid and bool(a.get('requestId')) and
-            a.get('action')==('enable' if t['direction']=='install' else 'revert') and
-            a.get('observedRawHash')==t['beforeHash'] and a.get('candidateDigest')==t['afterHash']
-            and all(a.get(k)==t[k] for k in ('orcaVersion','appAsarHash','targetFile','generatorVersion')))
+    if not consistent_commit(t):
+        return False
+    n=t['authorizedCommit'].get('consentGeneration')
+    if t['direction']=='install':
+        return valid_generation(c,n)
+    return _is_int(n) and isinstance(c,dict) and n==c.get('generation')
 
 
 class Control:
@@ -239,6 +248,7 @@ class Control:
                 not all(isinstance(proof.get(k),str) and proof[k] for k in
                         ('requestId','action','observedRawHash','candidateDigest','orcaVersion',
                          'appAsarHash','targetFile','generatorVersion')) or
+                not consistent_commit(tx) or
                 (direction=='install' and not (isinstance(tx.get('bridgeGen'),str) and tx['bridgeGen'])) or
                 tx['stagedName']!='.mission-board-'+tx_id or tx['rollbackStagedName']!='.mission-board-rb-'+tx_id or
                 not Path(tx['targetPath']).is_absolute() or not Path(tx['backupPath']).is_absolute() or

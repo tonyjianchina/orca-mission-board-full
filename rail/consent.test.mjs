@@ -1,6 +1,8 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {railController,attachRailWatchdog} from './lifecycle.mjs'
+import {PassThrough} from 'node:stream'
+import {spawn} from 'node:child_process'
+import {railController,attachRailWatchdog,runRail} from './lifecycle.mjs'
 import {standardTarget,navigate} from '../actions.mjs'
 import {setImmediate as settle} from 'node:timers/promises'
 
@@ -732,4 +734,115 @@ test('Item 09: only explicit buildFailure===true enters cache; active memory bac
   await settle()
   assert.equal(calls.filter(c=>c==='coordinate').length,coordsBefore+1)
   assert.equal(calls.filter(c=>c==='auto').length,autosBefore)
+})
+
+test('R3-2: failed starts release their own slot, launched commits retain it until exit',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const base={state:'factory',hash:'H',scope:'revoked',generation:1,lastRevokedGeneration:0,
+    qualified:true,active:false,consentPersisted:true}
+  for (const failure of ['host','arguments','launch']) {
+    let fault=failure,launches=0,kills=0,audits=0
+    const started=Promise.withResolvers()
+    const deps={
+      check(){},
+      resolveHost(){
+        if (fault==='host') throw Error('ENOENT')
+        return '/Applications/Orca.app/Contents/MacOS/Orca'
+      },
+      find:async()=>'/fixture/python3',
+      launch(file,args,opts,callback){
+        launches++
+        if (fault==='launch') throw Error('spawn failed')
+        const mode=args[2]
+        const child={stdin:new PassThrough(),stderr:new PassThrough(),kill(){kills++}}
+        const finish=result=>{
+          child.stderr.end()
+          callback(null,JSON.stringify(result))
+        }
+        if (mode==='enable') {
+          queueMicrotask(()=>{
+            child.stderr.write('{"stage":"commit"}\n')
+            started.resolve(finish)
+          })
+        } else queueMicrotask(()=>finish(mode==='revoke'?confirmedRevoke(2):base))
+        return child
+      }
+    }
+    const rail=railController(async(mode,hash,opts,job)=>{
+      if (mode==='audit') {audits++;return base}
+      return runRail(mode,hash,fault==='arguments'?{bad:1n}:opts,job,deps)
+    },()=>{},()=>null)
+    t.after(()=>rail.dispose())
+    await rail.status()
+    const failed=await rail.change({action:'retry'})
+    assert.equal(failed.outcome,'error')
+    assert.match(failed.reason,failure==='host'?/ENOENT/:failure==='launch'?/spawn failed/:/BigInt/i)
+    assert.equal(launches,failure==='launch'?1:0)
+    fault=null
+    await settle()
+    assert.equal((await rail.change({action:'retry'})).outcome,'ok')
+    await settle()
+    const committing=rail.change({action:'enable',hash:'H',confirm:true})
+    const finish=await started.promise
+    assert.equal((await rail.status()).stage,'commit')
+    t.mock.timers.tick(90000)
+    assert.equal((await committing).outcome,'error')
+    assert.equal(kills,0)
+    await settle()
+    await assert.rejects(rail.change({action:'retry'}),/操作正在进行中/)
+    const beforeExit=audits
+    finish(base)
+    await settle()
+    assert.equal(audits,beforeExit+1)
+    assert.equal((await rail.change({action:'revoke',confirm:true})).outcome,'ok')
+    rail.dispose()
+  }
+})
+
+test('R3-2: a live child owns the slot after commit timeout until its close callback', {timeout:15000},async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const base={state:'factory',active:false,qualified:true,scope:'revoked',hash:'H',generation:1}
+  const commit=Promise.withResolvers(),closed=Promise.withResolvers(),audited=Promise.withResolvers()
+  let child,exited=false
+  const deps={
+    check(){},resolveHost:()=>'/Applications/Orca.app/Contents/MacOS/Orca',find:async()=>process.execPath,
+    launch(file,args,opts,callback){
+      // Only the parent clock is mocked. The fixture process stays alive on
+      // its private IPC channel after reading the normal commit handshake.
+      child=spawn(file,['-e',`
+        process.on('disconnect',()=>process.exit(0))
+        process.on('message',()=>process.disconnect())
+        process.stdin.resume()
+        process.stderr.write(JSON.stringify({stage:'commit'})+'\\n')
+      `],{stdio:['pipe','pipe','pipe','ipc']})
+      child.on('error',commit.reject)
+      child.once('close',(code,signal)=>{
+        exited=true
+        closed.resolve({code,signal})
+        callback(null,JSON.stringify(base))
+      })
+      return child
+    }
+  }
+  t.after(()=>{if (child?.connected) child.disconnect()})
+  const rail=railController(async(mode,hash,opts,job)=>{
+    if (mode==='enable') return runRail(mode,hash,opts,job,deps)
+    if (mode==='audit' && exited) audited.resolve()
+    return base
+  },s=>{if (s.stage==='commit') commit.resolve()},()=>null)
+  t.after(()=>rail.dispose())
+  await rail.status()
+  const work=rail.change({action:'enable',confirm:true,hash:'H'})
+  await commit.promise
+  t.mock.timers.tick(90000)
+  assert.equal((await work).outcome,'error')
+  await settle()
+  assert.equal(child.killed,false)
+  assert.equal(child.exitCode,null)
+  await assert.rejects(rail.change({action:'retry'}),/操作正在进行中/)
+  child.send('finish')
+  assert.deepEqual(await closed.promise,{code:0,signal:null})
+  await audited.promise
+  await settle()
+  assert.equal((await rail.change({action:'retry'})).outcome,'ok')
 })

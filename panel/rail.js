@@ -1,3 +1,4 @@
+import {issuedRetry,matchesRetry} from './rail-retry.js'
 import {bridgeUpgrade} from './bridge-upgrade.js'
 import {$} from './dom.js'
 import {english as defaultEnglish} from './locale.js'
@@ -66,18 +67,6 @@ function buildTargetExpect(s) {
     activeInstallClosed:s.activeInstallClosed ?? null,
     lastTxId:s.lastTxId ?? null
   }
-}
-
-function matchesBinding(s,b) {
-  if (!b || !s) return false
-  return s.version===b.version &&
-    s.appAsarHash===b.appAsarHash &&
-    s.hash===b.hash &&
-    s.generation===b.generation &&
-    s.lastRevokedGeneration===b.lastRevokedGeneration &&
-    (s.activeInstallEventId ?? null)===(b.activeInstallEventId ?? null) &&
-    (s.activeInstallClosed ?? null)===(b.activeInstallClosed ?? null) &&
-    (s.lastTxId ?? null)===(b.lastTxId ?? null)
 }
 
 function pushBounded(map,key,value) {
@@ -177,6 +166,7 @@ export function railControls(request,opts={}) {
     if (notice.controllerId && s.controllerId && notice.controllerId!==s.controllerId) return false
     if (s.manualOnly || s.consentIoError || s.consentCorrupt ||
         s.state==='pending-recovery' || s.transaction==='conflict-manual-recovery') return false
+    if (notice.retryOf && !matchesRetry(s,notice.retryOf)) return false
     if (notice.active!==Boolean(s.active)) return false
     if (notice.scope!==(s.scope ?? null)) return false
     if (notice.generation!==(s.generation ?? null)) return false
@@ -190,7 +180,7 @@ export function railControls(request,opts={}) {
   function setNotice(text,s,action=null) {
     outcomeNotice=text ? {
       text,
-      action,
+      action,retryOf,
       controllerId:s.controllerId ?? lastControllerId,
       generation:s.generation ?? null,
       lastRevokedGeneration:s.lastRevokedGeneration ?? null,
@@ -251,14 +241,18 @@ export function railControls(request,opts={}) {
       if (resultBanner) resultBanner.hidden=true
     }
     // Update retryOf strictly from backend-issued binding on revoke-revert failure (B2).
-    if (act==='revoke-revert' && outcome==='error' && term.retryOf && matchesBinding(term,term.retryOf)) {
-      retryOf=term.retryOf
-    } else if (outcome==='ok' || (retryOf && !matchesBinding(term,retryOf))) {
+    if (act==='revoke-revert') {
+      const binding=issuedRetry(term,outcome,term.revocationReceipt)
+      retryOf=matchesRetry(status,binding) ? binding : null
+    } else if (retryOf && !matchesRetry(term,retryOf)) {
       retryOf=null
     }
     // Outcome-specific honest notices (B3 & Item 08).
     let noticeText=null
-    if (outcome==='rolled_back') {
+    if (outcome==='rolled_back' && act==='revoke-revert' && retryOf) {
+      noticeText=tr('左侧入口与自动恢复已停用。还原事务已回滚，Orca.app 仍待还原，请点击「重试还原」。',
+        'The sidebar button and automatic recovery are off. The restore was rolled back. Click Retry restore to restore Orca.app.')
+    } else if (outcome==='rolled_back') {
       const stateName=labels[term.state]?tr(...labels[term.state]):(term.state||'')
       noticeText=tr('原事务已回滚，当前文件状态：'+stateName+'。','Transaction rolled back. Current file state: '+stateName+'.')
     } else if (outcome==='cancelled') {
@@ -376,7 +370,7 @@ export function railControls(request,opts={}) {
         clearWindowTimer()
         windowState=null
       }
-      if (retryOf && !matchesBinding(status,retryOf)) retryOf=null
+      if (retryOf && !matchesRetry(status,retryOf)) retryOf=null
       if (outcomeNotice && !noticeStillValid(outcomeNotice,status)) outcomeNotice=null
     }
     // Item 07: Mark request as superseded whenever a newer actionId has been observed on this controller.
@@ -422,6 +416,7 @@ export function railControls(request,opts={}) {
   async function change(action,extra={}) {
     if (action==='cancel') return sendCancel()
     if (sending || !shown) return
+    if (action==='retry-revert' && (!retryOf || !matchesRetry(status,retryOf))) return
     sending=true
     outcomeNotice=null
     const req={
@@ -457,7 +452,7 @@ export function railControls(request,opts={}) {
         input.hash=status.hash
         input.generation=status.generation
       } else if (action==='retry-revert') {
-        input.hash=retryOf?.hash ?? status.hash
+        input.hash=retryOf.hash
         input.retryOf=retryOf
       } else if (action==='revert' || action==='revoke-revert') {
         input.hash=status.hash
@@ -555,7 +550,7 @@ export function railControls(request,opts={}) {
     const canGrant=Boolean(s.active) && !recovering && Boolean(s.qualified) && Boolean(s.hash) &&
       !pending && !s.disabled && !corrupt && !ioError && hasValidGen
     const canRetryRestore=Boolean(retryOf && !s.active && !pending && !corrupt && !ioError &&
-      restore && s.scope==='revoked' && matchesBinding(s,retryOf))
+      restore && s.scope==='revoked' && matchesRetry(s,retryOf))
     const depComboRestore=Boolean(!s.active && restore && !enable && s.dependencyInvalidated &&
       s.activeInstallEventId && s.activeInstallClosed===false)
 

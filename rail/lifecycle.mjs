@@ -1,3 +1,4 @@
+import {issuedRetry,matchesRetry} from '../panel/rail-retry.js'
 import {bridgeUpgrade} from '../panel/bridge-upgrade.js'
 import {createInterface} from 'node:readline'
 import {createHash,randomUUID} from 'node:crypto'
@@ -83,64 +84,73 @@ export function attachRailWatchdog(child,mode,job,onTimeout) {
   },90000)
 }
 
-async function runRail(mode,expected,options={},job={}) {
+function checkInstallation(mode) {
+  if (!pluginKey && root && mode==='audit') pluginKey=installationKey(root)
+  if (!pluginKey || installationKey(root)!==pluginKey) throw Error('inactive')
+}
+
+function interpreter(job) {
+  return findPython(async file=>{
+    if (job.cancelled) throw Error('cancelled')
+    if (file==='/usr/bin/python3') await run('/usr/bin/xcode-select',['-p'])
+    await probePython(file)
+  },'')
+}
+
+export async function runRail(mode,expected,options={},job={},{
+  check=checkInstallation,resolveHost=realpathSync,find=interpreter,launch=execFile
+}={}) {
+  // Expose one operation-local exit promise before the first await. Once
+  // launch returns a child, only its completion callback may release it.
   const exited=Promise.withResolvers()
   job.exitPromise=exited.promise
-  if (job.cancelled) {exited.resolve(); throw Error('cancelled')}
-  if (!pluginKey && root && mode==='audit') pluginKey=installationKey(root)
-  if (!pluginKey || installationKey(root)!==pluginKey) {exited.resolve(); throw Error('inactive')}
-  // restore.py explicitly targets /Applications/Orca.app. A second copy of
-  // Orca must neither inspect that installation as its own nor change it.
-  if (!realpathSync(process.execPath).startsWith('/Applications/Orca.app/Contents/')) {exited.resolve(); throw Error('different_host')}
-  let python
+  let child
   try {
-    python=await findPython(async file=>{
-      if (job.cancelled) throw Error('cancelled')
-      if (file==='/usr/bin/python3') await run('/usr/bin/xcode-select',['-p'])
-      await probePython(file)
-    },'')
-  } catch (err) {
-    exited.resolve()
-    throw job.cancelled ? Error('cancelled') : err
-  }
-  if (job.cancelled) {exited.resolve(); throw Error('cancelled')}
-  if (!python) {exited.resolve(); throw Error('Python 3.9+ unavailable')}
-  const args=['-IB',join(root,'rail/restore.py'),mode,'--options',JSON.stringify({...options,interactive:true})]
-  if(expected) args.push('--expected',expected)
-  return new Promise((resolve,reject)=>{
-    if(job.cancelled) {exited.resolve(); return reject(Error('cancelled'))}
-    let settled=false
-    const finish=(fn,val)=>{ if (!settled) {settled=true; fn(val)} }
-    const child=execFile(python,args,{maxBuffer:65536,
-      env:{HOME:homedir(),PATH:'/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin'}},(err,out)=>{
-      clearTimeout(timer)
-      exited.resolve()
-      try {
-        const parsed=parseRail(out)
-        // Item 04: Non-zero exit without explicit error flag MUST never be treated as success.
-        if (err && !parsed.error) {
-          finish(resolve,{...parsed,error:true,reason:parsed.reason || err.message || 'non-zero exit'})
-        } else {
-          finish(resolve,parsed)
+    if (job.cancelled) throw Error('cancelled')
+    check(mode)
+    if (!resolveHost(process.execPath).startsWith('/Applications/Orca.app/Contents/')) throw Error('different_host')
+    const python=await find(job)
+    if (job.cancelled) throw Error('cancelled')
+    if (!python) throw Error('Python 3.9+ unavailable')
+    const args=['-IB',join(root,'rail/restore.py'),mode,'--options',JSON.stringify({...options,interactive:true})]
+    if(expected) args.push('--expected',expected)
+    return await new Promise((resolve,reject)=>{
+      let settled=false
+      const finish=(fn,val)=>{ if (!settled) {settled=true; fn(val)} }
+      let timer
+      child=launch(python,args,{maxBuffer:65536,
+        env:{HOME:homedir(),PATH:'/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin'}},(err,out)=>{
+        clearTimeout(timer)
+        exited.resolve()
+        try {
+          const parsed=parseRail(out)
+          // Item 04: Non-zero exit without explicit error flag MUST never be treated as success.
+          if (err && !parsed.error) {
+            finish(resolve,{...parsed,error:true,reason:parsed.reason || err.message || 'non-zero exit'})
+          } else {
+            finish(resolve,parsed)
+          }
+        } catch {
+          const msg=job.userCancelled?'cancelled':job.timedOut?(NON_CANCELLABLE_MODES.has(mode)||job.committing?'timeout':'preflight-timeout'):err?.message||'Invalid diagnostics'
+          finish(reject,Error(msg))
         }
-      } catch {
-        const msg=job.userCancelled?'cancelled':job.timedOut?(NON_CANCELLABLE_MODES.has(mode)||job.committing?'timeout':'preflight-timeout'):err?.message||'Invalid diagnostics'
-        finish(reject,Error(msg))
-      }
+      })
+      timer=attachRailWatchdog(child,mode,job,err=>finish(reject,err))
+      child.stdin.on('error',()=>{})
+      createInterface({input:child.stderr}).on('line',line=>{
+        let stage
+        try { stage=JSON.parse(line).stage } catch {return}
+        if(stage==='commit') {
+          if(job.cancelled) return
+          job.committing=true
+          child.stdin.end(JSON.stringify({panels:job.panels?.()||[]})+'\n')
+        }
+        job.progress?.(stage)
+      })
     })
-    const timer=attachRailWatchdog(child,mode,job,err=>finish(reject,err))
-    child.stdin.on('error',()=>{})
-    createInterface({input:child.stderr}).on('line',line=>{
-      let stage
-      try { stage=JSON.parse(line).stage } catch {return}
-      if(stage==='commit') {
-        if(job.cancelled) return
-        job.committing=true
-        child.stdin.end(JSON.stringify({panels:job.panels?.()||[]})+'\n')
-      }
-      job.progress?.(stage)
-    })
-  })
+  } finally {
+    if (!child) exited.resolve()
+  }
 }
 
 export function bridgeStatus(counts,status,probe=0) {
@@ -312,6 +322,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   let seq=0,nextActionId=0
   let current=Object.freeze({active:false,state:'checking',controllerId,seq:++seq,busy:false,metaBusy:false,cancellable:false})
   let activeOp=null,childExit=null,preempting=false,revision=0
+  let pendingRetry=null
   let disposed=false,timer
   let observed,installedStamp,retries=0
   let startupTimer,startupAttempts=0
@@ -337,6 +348,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   function set(info,extra={}) {
     const merged=withMemoryBackoff({...info,...extra,busy:false,metaBusy:false,
       cancellable:Boolean(extra.retrying)})
+    if (pendingRetry && !matchesRetry(merged,pendingRetry)) pendingRetry=null
     const snap=publish(merged)
     installedStamp=snap.active ? snap.runtimeStamp || stamp() : null
     const watch=snap.scope==='auto-heal-mac' && !snap.pausedReason && !snap.disabled &&
@@ -518,6 +530,12 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     } else if (mode==='retry' && outcome==='ok' && !info.manualOnly && !info.consentIoError) {
       failures.delete(ctx.key)
     }
+    if (mode==='revoke-revert') {
+      const binding=issuedRetry(info,outcome,revocation)
+      pendingRetry=binding && binding.hash===ctx.beforeHash && binding.version===ctx.beforeVersion &&
+        binding.appAsarHash===ctx.beforeAsar && binding.activeInstallEventId===ctx.beforeEvent &&
+        (outcome==='rolled_back' ? binding.lastTxId!==ctx.beforeTx : binding.lastTxId===ctx.beforeTx) ? binding : null
+    }
     const extra={
       actionId:ctx.actionId,
       settled:true,
@@ -529,7 +547,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
       currentConsent:consentFacts(info),
       fileOutcome,
       commitTxId:raw?.commitTxId ?? null,
-      retryOf:mode==='revoke-revert' && outcome==='error' ? (raw?.retryOf ?? null) : null,
+      retryOf:mode==='revoke-revert' ? pendingRetry : null,
       installedAtStartup:mode==='install-default' && outcome==='ok' ? true : info.installedAtStartup
     }
     return set(info,extra)
@@ -542,6 +560,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     const cancellable=!NON_CANCELLABLE_MODES.has(mode) && kind!=='retry'
     const ctx={
       actionId,key,
+      beforeVersion:current.version,beforeAsar:current.appAsarHash,beforeEvent:current.activeInstallEventId,
       beforeState:current.state,beforeHash:current.hash,beforeTx:current.lastTxId,
       beforeGeneration:current.generation,
       beforeRevokedGeneration:current.lastRevokedGeneration,
@@ -792,8 +811,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
         if ((mode==='enable-once' || (mode==='enable-auto' && input.targetExpect)) &&
             input.targetExpect && !targetMatchesExpect(current,input.targetExpect))
           throw Error('活动栏状态已变化，请刷新')
-        if (retryRevert && (current.active || current.scope==='auto-heal-mac' ||
-            current.state==='pending-recovery' || !targetMatchesExpect(current,input.retryOf)))
+        if (retryRevert && (!matchesRetry(current,pendingRetry) || !matchesRetry(current,input.retryOf)))
           throw Error('活动栏状态已变化，请刷新')
         if (mode==='revert' && input.targetExpect && (current.active || !targetMatchesExpect(current,input.targetExpect)))
           throw Error('活动栏状态已变化，请刷新')

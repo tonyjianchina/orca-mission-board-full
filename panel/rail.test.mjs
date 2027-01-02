@@ -462,3 +462,77 @@ test('Item 11 & 14: 4-state window diag, 6s/15s TTL, IPC rejection, lost-termina
   assert.equal(calls.at(-1)[1].action,'revoke-revert')
   assert.equal(calls.at(-1)[1].targetExpect.activeInstallEventId,EV1)
 })
+
+test('R3-1: a rolled-back restore reaches the primary retry button with the new transaction',async t=>{
+  const {railController}=await import('../rail/lifecycle.mjs')
+  const {railControls}=await import('./rail.js')
+  for (const scenario of ['retry','replacement','unconfirmed','stale binding','no binding']) {
+    await t.test(scenario,async st=>{
+      const {$}=mountDom(st)
+      const tx='a'.repeat(32),nextTx='b'.repeat(32)
+      const initial=baseActive({scope:'revoked',lastTxId:EV1})
+      const binding={version:initial.version,appAsarHash:initial.appAsarHash,hash:initial.hash,
+        generation:4,lastRevokedGeneration:4,activeInstallEventId:EV1,activeInstallClosed:true,lastTxId:tx}
+      const residual={...binding,active:false,qualified:true,state:'recorded-installed',scope:'revoked',
+        transaction:'rolled-back',consentPersisted:true}
+      const failed={...residual,error:true,reason:'rolled-back',fileOutcome:'rolled_back',commitTxId:tx,
+        revocationReceipt:{status:'confirmed',ledgerClosed:true,revokedGeneration:4},retryOf:binding}
+      if (scenario==='unconfirmed') failed.revocationReceipt.ledgerClosed=false
+      if (scenario==='stale binding') failed.retryOf={...binding,lastTxId:EV1}
+      if (scenario==='no binding') delete failed.retryOf
+      const calls=[],inputs=[]
+      let rail
+      const display=railControls(async(name,input)=>{
+        inputs.push(input)
+        return rail.change(input)
+      },{english:false})
+      rail=railController(async(mode,hash,options)=>{
+        calls.push({mode,hash,options})
+        if (mode==='audit') return initial
+        if (mode==='revoke-revert') return failed
+        if (mode==='retry') return {...residual,lastTxId:nextTx}
+        if (mode==='revert') return {...residual,state:'factory',hash:'base',transaction:'verified',
+          activeInstallEventId:null,activeInstallClosed:null,commitTxId:nextTx,lastTxId:nextTx,fileOutcome:'reverted'}
+        throw Error(mode)
+      },display,()=>null)
+      st.after(()=>rail.dispose())
+      display(await rail.status())
+      $('railToggle').click()
+      await $('railUndo').onclick()
+      const done=await rail.status()
+      assert.equal(done.outcome,'rolled_back')
+      assert.equal(done.changed,false)
+      assert.equal($('railOffer').hidden,false)
+      if (!['retry','replacement'].includes(scenario)) {
+        assert.equal(done.retryOf,null)
+        assert.notEqual($('railRestore').textContent,'重试还原')
+        await assert.rejects(rail.change({action:'retry-revert',confirm:true,hash:'H1',retryOf:binding}))
+        assert.equal(calls.some(c=>c.mode==='revert'),false)
+        return
+      }
+      assert.deepEqual(done.retryOf,binding)
+      assert.match($('railSummary').textContent,/已停用.*已回滚.*重试还原/)
+      assert.ok($('railConfirm').hidden && !$('railRestore').hidden && !$('railRestore').disabled)
+      assert.ok($('railRestore').classList.contains('primary'))
+      assert.equal($('railRestore').textContent,'重试还原')
+      const clickRetry=$('railRestore').onclick
+      if (scenario==='replacement') {
+        await rail.change({action:'retry'})
+        assert.notEqual($('railRestore').textContent,'重试还原')
+        assert.doesNotMatch($('railSummary').textContent,/重试还原/)
+        await clickRetry()
+        assert.equal(inputs.length,1)
+        await assert.rejects(rail.change({action:'retry-revert',confirm:true,hash:'H1',retryOf:binding}))
+        assert.equal(calls.some(c=>c.mode==='revert'),false)
+        return
+      }
+      await clickRetry()
+      assert.deepEqual(inputs.at(-1),{action:'retry-revert',confirm:true,hash:'H1',retryOf:binding})
+      assert.equal(calls.at(-1).mode,'revert')
+      assert.equal(calls.at(-1).options.retryRevert,true)
+      assert.deepEqual(calls.at(-1).options.retryOf,binding)
+      assert.equal((await rail.status()).outcome,'ok')
+      assert.equal($('railOffer').hidden,true)
+    })
+  }
+})
