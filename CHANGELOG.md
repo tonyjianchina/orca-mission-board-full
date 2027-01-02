@@ -1,3 +1,19 @@
+# v1.7.22
+
+- 在看板顶部点「开启左侧入口」或「左侧入口已开启」，即可在同一栏管理入口和升级自动恢复。原生会话与已读同步分别检测，保留失败回滚、重试还原和「关闭并还原」。
+- 默认主对话标题继续显示「【Bot 名】-主对话」，自定义标题保持原样。
+- 能确认归属的跨主机派生会话归入主任务卡，可在详情查看工作者进度。无法安全跳转的待处理问题仍单独保留。
+- 「待我处理」右栏底部的批复卡可收起为小条，查看会话时可随时展开继续处理。
+
+本版不增加权限。启用或更新原生入口会备份并修改 Orca.app，严格签名校验会失败。卸载前请先选择「关闭并还原」。
+
+- Select **Enable sidebar button** or **Sidebar button enabled** at the top of the board to manage the button and automatic recovery in one bar. Native chat and read sync are checked separately. Failed changes can roll back, and you can retry a restore or use **Disable and restore**.
+- Default Home chat titles still include the Bot name. Custom titles stay unchanged.
+- Verified cross-host worker chats appear under their parent task. Expand the task details to see progress. Requests without a safe route remain separate.
+- Collapse the approval card at the bottom of the **Needs review** drawer to read the conversation, then expand it to respond.
+
+No new permissions are required. Enabling or updating the native integration backs up and modifies Orca.app, which invalidates strict signature verification. Choose **Disable and restore** before uninstalling.
+
 # v1.7.21
 
 - 修复同一会话切换 Agent 后，右栏误报「会话已变更」、回复框获得焦点却不能输入的问题。

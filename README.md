@@ -6,11 +6,12 @@ Find the tasks that need you across paired Macs. Review a bot question, reply in
 
 ![Mission Board with sample projects and tasks across three Macs](assets/cover.png)
 
-## What’s new in v1.7.21
+## What’s new in v1.7.22
 
-- Fixed a false conversation change warning that left the reply box focused but read-only after switching agents in the same chat.
-- The drawer uses the authorized agent after checking the live session. It still blocks input or sending when the target changes, authorization expires or the session ID is ambiguous.
-- If you already use native chat, choose **Update and check native chat** in **More settings**, then reload the board window.
+- Select **Enable sidebar button** or **Sidebar button enabled** at the top of the board to manage the button and automatic recovery in one bar. Native chat and read sync are checked separately. Failed changes can roll back, and you can retry a restore or use **Disable and restore**.
+- Default Home chat titles still include the Bot name. Custom titles stay unchanged.
+- Verified cross-host worker chats appear under their parent task. Expand the task details to see progress. Requests without a safe route remain separate.
+- Collapse the approval card at the bottom of the **Needs review** drawer to read the conversation, then expand it to respond.
 
 ## Get started
 
