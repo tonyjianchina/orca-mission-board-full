@@ -6,12 +6,11 @@ Find the tasks that need you across paired Macs. Review a bot question, reply in
 
 ![Mission Board with sample projects and tasks across three Macs](assets/cover.png)
 
-## What’s new in v1.7.19
+## What’s new in v1.7.20
 
-- Choose **Enable sidebar button** at the top of the board and confirm. You can authorize automatic recovery after upgrades separately in **More settings**.
-- Fixed a missing question, options and custom answer field in the **Needs review** drawer. The board checks again when the window connects and prompts you to reload an outdated integration.
-- If the board cannot verify a unique chat, it refreshes and retries verification once. If that fails, it explains why and what to do in English or Chinese. A change of chat or question blocks sending. Messages are never resent automatically.
-- When automatic recovery is off, settings explain what it does without repeating its status. The on and paused states remain visible.
+- Default Bot Home chat cards now include the Bot name: `【<Bot>】-主对话` in Chinese and `<Bot> · Home chat` in English, falling back to `主对话` or `Home chat` when the Bot name is empty.
+- Custom chat titles remain unchanged, and already-prefixed default Home chat titles are not prefixed twice.
+- Board cards, the detail drawer and unread or archived entries keep consistent Home chat titles and follow the active interface language.
 
 ## Get started
 

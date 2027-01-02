@@ -1,3 +1,17 @@
+# v1.7.20
+
+- Bot 主对话卡片使用默认标题时，中文界面显示「【Bot 名】-主对话」，英文界面显示 `<Bot 名> · Home chat`；Bot 名为空时回退为「主对话」或 `Home chat`。
+- 自定义标题保持原样，不会改写；已带 Bot 名前缀的默认主对话标题不会重复拼接。
+- 卡片列表、右侧详情抽屉以及未读/归档记录保持一致的主对话标题格式，并在中英文界面下同步切换。
+
+本版不增加权限。启用或更新原生入口会备份并修改 Orca.app，严格签名校验会失败。卸载前请先选择「撤销并还原」。
+
+- Default Bot Home chat cards now include the Bot name: `【<Bot>】-主对话` in Chinese and `<Bot> · Home chat` in English, falling back to `主对话` or `Home chat` when the Bot name is empty.
+- Custom chat titles remain unchanged, and already-prefixed default Home chat titles are not prefixed twice.
+- Board cards, the detail drawer and unread or archived entries keep consistent Home chat titles and follow the active interface language.
+
+No new permissions are required. Enabling or updating the native integration backs up and modifies Orca.app, which invalidates strict signature verification. Choose **Revoke and restore** before uninstalling.
+
 # v1.7.19
 
 - 在看板顶部点「开启左侧入口」并确认，即可添加入口。升级后自动恢复可在「更多设置」中单独授权。
