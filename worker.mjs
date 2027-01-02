@@ -302,7 +302,7 @@ export default function activate(orca) {
     const ready=input.tickets && status.active && status.capabilities?.navigationBridge
     const task = fromLink ? linkTarget(board,input.link) : find(input)
     const child=workerIndex(task,input)
-    if (child!=null && (!ready || !taskDataReady(board,task.host))) throw Error('工作者已变化，请刷新后重试')
+    if (child!=null && (!ready || !taskDataReady(board,task.host) || !taskDataReady(board,task.children[child].host || task.host))) throw Error('工作者已变化，请刷新后重试')
     const dest=resolveNavigationTarget(task,child,ready)
     if(!ready) {
       return navigate(orca,task,child,undefined,undefined,status)

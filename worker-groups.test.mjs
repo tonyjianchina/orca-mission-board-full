@@ -194,3 +194,114 @@ test('同终端的新派单不能继承旧派单的父项，缺少工作区的�
   assert.equal(fallback.rows.length,1)
   assert.equal(fallback.rows[0].children[0].jump,null)
 })
+
+function pairedFixture() {
+  const remote={dispatchId:'ctx_pair',taskId:'task_pair',runId:'air-run',workerState:'failed',
+    dispatchStatus:'failed',coordinatedFrom:'same',projection:{role:'worker',host:{kind:'local',id:'local'}},
+    resource:{endpointIncarnation:'structured:child',ownerDispatchId:'ctx_pair',worktreeId:'repo::child',
+      releaseCompletedAt:new Date(now+30000).toISOString()}}
+  const owner={environment_id:'air',dispatch_id:'ctx_pair',task_id:'task_pair',creator_orca_session_id:'root'}
+  const state={local:[agent('root','done')],air:[agent('child','done')],remote:[remote],owners:[owner]}
+  const collect=collector({host:{call:async()=>({workspaces:[]})}},async(host,args)=>{
+    if (!host) return {hosts:[{kind:'environment',id:'air',name:'same'}]}
+    if (args[1]==='worker-list') return {workers:host==='air'?state.remote:[]}
+    return {agents:state[host],worktrees:[],projects:[],bots:[],machineName:'same'}
+  },async()=>state.owners)
+  return {state,remote,read:async(retained={},quick=false)=>build(await collect({quick}),now,retained)}
+}
+
+test('跨机派发：执行机失败退出，未读摘要和主对话同时恢复时只计一张',async()=>{
+  const {state,read}=pairedFixture()
+  const id='air/agent/child'
+  const inbox={[id]:{id,host:'air',lane:'done',at:now,source:'project',title:'回查'}}
+  const live=await read()
+  assert.deepEqual(live.rows.map(r=>r.session),['root'])
+  assert.equal(live.rows[0].children[0].lane,'failed')
+  state.air=[]
+  const view=await read(inbox,true)
+  assert.equal(view.counts.done,1)
+  assert.equal(view.rows[0].children[0].jump,null)
+  assert.equal(view.rows[0].children[0].title,'回查')
+  state.local=[]
+  const parent='local/agent/root'
+  assert.equal((await read({...inbox,[parent]:{id:parent,host:'local',lane:'done',at:now,source:'bot'}})).rows.length,1)
+})
+
+test('跨机派发：父子先后到达、父机缺失和同名异会话',async()=>{
+  const {state,read,remote}=pairedFixture()
+  state.local=[]
+  assert.equal((await read()).rows.length,0)
+  state.local=[agent('root'),agent('child')]
+  state.air.push(agent('other','working',{title:'原文 child'}))
+  assert.equal((await read()).rows.length,3)
+  state.remote=[]
+  assert.equal((await read()).rows.length,4)
+  state.remote=[remote]
+  assert.equal((await read()).rows.length,3)
+  state.owners[0].environment_id='wrong'
+  assert.ok((await read()).rows.every(r=>!r.children?.length))
+})
+
+test('跨机待批复只提升父卡，直达执行机，缺父卡时不能吞掉问题',async()=>{
+  const {state,read,remote}=pairedFixture()
+  Object.assign(remote,{workerState:'working',dispatchStatus:'dispatched'})
+  state.air=[agent('child','waiting',{lastAssistantMessage:'确认吗？'})]
+  const view=await read()
+  assert.equal(view.rows.length,1)
+  const parent=view.rows[0]
+  assert.equal(parent.lane,'needs')
+  assert.equal(parent.canReply,false)
+  const index=workerIndex(parent,{workerKey:parent.children[0].key})
+  await navigate({},parent,index,null,(host,dest)=>{
+    assert.equal(host,'air')
+    assert.equal(dest.session,'child')
+  })
+  state.local=[]
+  assert.equal((await read()).rows[0].session,'child')
+})
+
+test('跨机校验：已复用、冲突、错误资源和非派发记录均不折叠',async()=>{
+  for (const change of [
+    ({state})=>state.air[0].state='working',
+    ({state})=>state.air[0].updatedAt=now+60000,
+    ({state})=>state.air[0].worktreeId='other',
+    ({remote})=>remote.resource.ownerDispatchId='other',
+    ({remote})=>remote.coordinatedFrom=null,
+    ({remote})=>remote.server={environmentId:'other'},
+    ({remote})=>remote.projection.role='coordinator',
+    ({state})=>state.air.push(agent('child','done'))
+  ]) {
+    const fixture=pairedFixture()
+    change(fixture)
+    assert.equal((await fixture.read()).rows.length,2)
+  }
+})
+
+test('派发记录过期不恢复旧副卡，原会话有新的独立回合时照常展示',async()=>{
+  const {state,read}=pairedFixture()
+  state.air=[]
+  const id='air/agent/child'
+  const inbox={[id]:{id,host:'air',lane:'done',at:now,source:'project',title:'旧摘要'}}
+  const board=await read(inbox)
+  const saved=completionState(board,{since:now-1,seen:{},rounds:{},inbox})
+  assert.equal(saved.inbox[id].title,'旧摘要')
+  state.remote=[]
+  assert.equal((await read(saved.inbox)).rows.length,1)
+  state.air=[agent('child','working')]
+  assert.equal((await read(saved.inbox)).rows.length,2)
+})
+
+test('同一 Bot 对话的多个事项只按明确的派发关联归入原项，保留主卡待批复',()=>{
+  const parent={...item,status:'needs_you',links:[link('ctx_pair')]}
+  const local=source({agents:[agent('main')],workers:[],items:[parent,{...item,uid:'other',number:6}]})
+  const air=source({host:{id:'air'},agents:[agent('child','waiting')],workers:[],
+    remoteWorkers:[worker('ctx_pair','child',{creator:'main',state:'working'})]})
+  const {rows}=build({data:[local,air],problems:[]},now)
+  assert.equal(rows.length,2)
+  const root=rows.find(r=>r.uid==='item')
+  assert.equal(root.children.length,1)
+  assert.equal(root.children[0].host,'air')
+  assert.equal(root.canReply,true)
+  assert.equal(root.lane,'needs')
+  assert.equal(rows.find(r=>r.uid==='other').children.length,0)
+})
