@@ -160,7 +160,7 @@ test('English UI (en-GB & en-US): single-layer controls, full legacy bridge + re
     for (const patch of [{nativeChatQualified:false},{nativeChatQualified:undefined},{nativeChatQualified:'yes'},
       {disabled:true},{qualified:false},{backoff:true},
       {capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:false}},
-      {capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true}}]) {
+      {capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true,nativeLiveAgent:true}}]) {
       display({...checked,...patch,seq:++seq})
       assert.ok($('railOnce').hidden)
     }
@@ -171,6 +171,8 @@ test('English UI (en-GB & en-US): single-layer controls, full legacy bridge + re
       assert.equal(calls.length,beforeCalls)
     }
     display({...checked,capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true},seq:++seq})
+    assert.ok(!$('railOnce').hidden)
+    display({...checked,capabilities:{...caps,nativeChatProbe:1,nativeChatEmbed:true,nativeQuestionCard:true},seq:++seq})
     assert.ok(!$('railOnce').hidden)
     display({...checked,seq:++seq})
     assert.equal($('railOnce').textContent,'Update and check native chat')

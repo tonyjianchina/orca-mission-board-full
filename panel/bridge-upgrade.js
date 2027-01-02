@@ -12,6 +12,7 @@ export function bridgeUpgrade(status) {
   // Old bridges wrote false for unlisted builds. Only the capability probe
   // is conclusive, including when it selected recent messages.
   const drawer=status.nativeChatQualified===true && (!Object.hasOwn(caps,'nativeChatProbe') ||
-    caps.nativeChatProbe===1 && caps.nativeChatEmbed===true && !Object.hasOwn(caps,'nativeQuestionCard'))
+    caps.nativeChatProbe===1 && caps.nativeChatEmbed===true &&
+      (!Object.hasOwn(caps,'nativeQuestionCard') || !Object.hasOwn(caps,'nativeLiveAgent')))
   return navigation || picker || reads || drawer ? {navigation,picker,reads,...drawer && {drawer}} : null
 }

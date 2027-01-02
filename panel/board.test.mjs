@@ -927,6 +927,75 @@ test('待处理会话在握手迟到后重新取票一次，保留草稿，不�
   $('close').click()
 })
 
+test('连续校验失败后，回复框可聚焦但保持只读且禁止发送',async t=>{
+  const {hooks,events,$,click,rows,update}=await historyPanel(t,'stale-tab-readonly',true)
+  rows[1].conversation.agent='antigravity'
+  await update()
+  const history=hooks.detail
+  hooks.signals=[]
+  let count=0,sends=0
+  hooks.detail=row=>({...history(row),ticket:'t'+ ++count,access:'a'+count})
+  hooks.call=name=>{if(name==='reply') sends++}
+  $('conversation').getBoundingClientRect=()=>({left:440,top:105,width:480,height:480,right:920,bottom:585})
+  await click('A')
+  for (const ticket of ['t1','t2']) {
+    for (let i=0;i<150 && !hooks.signals.find(s=>s.ticket===ticket && s.box);i++) await delay(10)
+    const signal=hooks.signals.find(s=>s.ticket===ticket && s.box)
+    assert(signal)
+    events.get('drawer-state')({...signal,phase:'recheck'})
+    assert($('reply').readOnly && $('send').disabled && !$('compose').hidden)
+  }
+  assert.match($('chatState').textContent,/会话已变更，请重新打开详情/)
+  $('reply').focus()
+  assert.equal(document.activeElement,$('reply'))
+  assert($('reply').matches(':focus') && $('reply').readOnly)
+  await delay(400)
+  assert.equal(count,2)
+  assert.equal(sends,0)
+  $('close').click()
+})
+
+test('同一会话切换 Agent 并重新授权后可编辑，刷新保留草稿，换窗格不带入',async t=>{
+  const {hooks,$,click,rows,update,window}=await historyPanel(t,'switched-draft')
+  const row=rows[1],history=hooks.detail
+  let sends=0
+  const grants=[]
+  hooks.call=name=>{if(name==='reply') sends++}
+  hooks.detail=r=>{grants.push(r.conversation.agent);return {...history(r),access:'access'+grants.length}}
+  row.conversation.agent='codex'
+  await update()
+  await click('A')
+  const original=conversationKey(row)
+  row.conversation.agent='antigravity'
+  assert.equal(conversationKey(row),original)
+  await update()
+  await delay(25)
+  assert.deepEqual(grants,['codex','antigravity'])
+  const editor=$('reply')
+  assert(!editor.readOnly && !editor.disabled && !$('compose').hidden)
+  editor.focus()
+  editor.setRangeText('只在测试内保留的草稿',0,0,'end')
+  editor.dispatchEvent(new window.Event('input'))
+  assert(!$('send').disabled)
+  await update()
+  await $('refresh').onclick()
+  assert.equal(editor.value,'只在测试内保留的草稿')
+  assert(!editor.readOnly && !$('send').disabled)
+  $('close').click()
+  await click('A')
+  assert.equal(editor.value,'只在测试内保留的草稿')
+  assert(!editor.readOnly && !$('send').disabled)
+  row.conversation.paneKey='new-pane'
+  assert.notEqual(conversationKey(row),original)
+  await update()
+  assert.equal(editor.value,'')
+  assert(editor.readOnly && $('send').disabled && $('compose').hidden)
+  await click('A')
+  assert.equal(editor.value,'')
+  assert.equal(sends,0)
+  $('close').click()
+})
+
 const refusedChat={history:{error:'identity',messages:[]},readOnly:true,verification:'ambiguous'}
 
 test('校验失败只强刷一次，同版授权恢复后不代发，持续失败保留原因',async t=>{

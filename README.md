@@ -6,11 +6,11 @@ Find the tasks that need you across paired Macs. Review a bot question, reply in
 
 ![Mission Board with sample projects and tasks across three Macs](assets/cover.png)
 
-## What’s new in v1.7.20
+## What’s new in v1.7.21
 
-- Default Bot Home chat cards now include the Bot name: `【<Bot>】-主对话` in Chinese and `<Bot> · Home chat` in English, falling back to `主对话` or `Home chat` when the Bot name is empty.
-- Custom chat titles remain unchanged, and already-prefixed default Home chat titles are not prefixed twice.
-- Board cards, the detail drawer and unread or archived entries keep consistent Home chat titles and follow the active interface language.
+- Fixed a false conversation change warning that left the reply box focused but read-only after switching agents in the same chat.
+- The drawer uses the authorized agent after checking the live session. It still blocks input or sending when the target changes, authorization expires or the session ID is ambiguous.
+- If you already use native chat, choose **Update and check native chat** in **More settings**, then reload the board window.
 
 ## Get started
 
