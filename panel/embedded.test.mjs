@@ -60,7 +60,8 @@ test('已有跳转且可更新模型时，自动恢复收进更多设置，正�
   $('railToggle').click()
   const actions=()=>[...$('railMain').querySelectorAll('button:not([hidden])')].map(b=>b.textContent)
   assert.deepEqual(actions(),[])
-  assert.match($('railRecovery').textContent,/自动恢复未开启/)
+  assert.equal($('railRecovery').textContent,'开启后，本机 Orca 升级时会自动恢复兼容的左侧入口。')
+  assert.equal($('railAuto').textContent,'开启自动恢复')
   assert.equal($('railMore').open,false)
   assert.equal($('railOnce').textContent,'更新以启用模型切换')
   $('railMore').open=true

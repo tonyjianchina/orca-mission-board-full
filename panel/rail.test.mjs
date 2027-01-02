@@ -58,6 +58,8 @@ test('English UI, one explicit confirmation and optional undo',async t=>{
   assert.deepEqual(calls[2],['railChange',{action:'enable',confirm:true,hash:'X',clearDisabled:true}])
   $('railToggle').click()
   display({...once,active:true,state:'recorded-installed'})
+  assert.equal($('railRecovery').textContent,'When enabled, this restores the sidebar button after compatible Orca upgrades on this Mac.')
+  assert.equal($('railAuto').textContent,'Turn on automatic recovery')
   assert.ok(!$('railAuto').hidden && $('railAuto').classList.contains('primary'))
   assert.ok($('railOnce').hidden)
   $('railMore').open=true

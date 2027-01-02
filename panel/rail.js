@@ -66,9 +66,9 @@ export function railControls(request) {
     const grant=s.active && !recovering && s.qualified && s.hash && !pending && !s.disabled
     const state=conflict?s.transaction:s.state
     const description=labels[state]?tr(...labels[state]):state
-    const recovery=recovering ? tr('升级后自动恢复已开启','Automatic recovery is on')
-      : auto || s.disabled ? tr('升级后自动恢复已暂停','Automatic recovery is paused')
-      : tr('升级后自动恢复未开启','Automatic recovery is off')
+    const recoveryPrefix=recovering ? tr('升级后自动恢复已开启。','Automatic recovery is on. ')
+      : auto || s.disabled ? tr('升级后自动恢复已暂停。','Automatic recovery is paused. ')
+      : ''
     const warning=tr('会备份并修改 Orca.app，严格签名校验将失败。卸载前请还原。','Installation and recovery back up and modify Orca.app. Strict signature verification will fail. Restore before uninstalling.')
     const pause=s.pausedReason==='policy changed'
       ? tr('插件来源或权限已变更。核对后可重新授权自动恢复。','Plugin source or permissions changed. Review them before authorizing recovery again.')
@@ -77,8 +77,8 @@ export function railControls(request) {
       : enable ? tr('开启左侧入口','Enable sidebar button') : tr('左侧入口','Sidebar button')
     toggle.textContent=label+(progress || (warn?tr(' · 需处理',' · Check setup'):''))
     toggle.toggleAttribute('data-enable',!!enable && !s.busy)
-    $('railRecovery').textContent=recovery+
-      tr('。开启后，本机 Orca 升级时会自动恢复兼容的左侧入口。','. When enabled, this restores the sidebar button after compatible Orca upgrades on this Mac.')
+    $('railRecovery').textContent=recoveryPrefix+
+      tr('开启后，本机 Orca 升级时会自动恢复兼容的左侧入口。','When enabled, this restores the sidebar button after compatible Orca upgrades on this Mac.')
     $('railSummary').textContent=[
       s.busy ? tr('正在检查，请稍候…','Checking…') : !s.active && !enable && description,
       pause,s.reason==='native_chat_unavailable'
