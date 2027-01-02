@@ -1,3 +1,17 @@
+# v1.7.21
+
+- 修复同一会话切换 Agent 后，右栏误报「会话已变更」、回复框获得焦点却不能输入的问题。
+- 右栏使用已授权且与实时会话一致的 Agent。目标变化、授权失效或同一会话标识对应多个标签时，仍会拦截输入或发送。
+- 已开启原生会话的用户，请在看板「更多设置」中选择「更新并检测原生会话」，完成后重新加载看板窗口。
+
+本版不增加权限。启用或更新原生入口会备份并修改 Orca.app，严格签名校验会失败。卸载前请先选择「撤销并还原」。
+
+- Fixed a false conversation change warning that left the reply box focused but read-only after switching agents in the same chat.
+- The drawer uses the authorized agent after checking the live session. It still blocks input or sending when the target changes, authorization expires or the session ID is ambiguous.
+- If you already use native chat, choose **Update and check native chat** in **More settings**, then reload the board window.
+
+No new permissions are required. Enabling or updating the native integration backs up and modifies Orca.app, which invalidates strict signature verification. Choose **Revoke and restore** before uninstalling.
+
 # v1.7.20
 
 - Bot 主对话卡片使用默认标题时，中文界面显示「【Bot 名】-主对话」，英文界面显示 `<Bot 名> · Home chat`；Bot 名为空时回退为「主对话」或 `Home chat`。
