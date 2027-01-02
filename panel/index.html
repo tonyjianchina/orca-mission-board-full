@@ -107,6 +107,7 @@
       </div>
       <div class="bar" id="chatBar" hidden>
         <span id="chatState" role="status"></span>
+        <button id="chatApprovalJump" type="button" hidden>查看批复</button>
         <button id="chatToggle" aria-controls="conversation" hidden></button>
       </div>
       <div class="sheet">
@@ -122,13 +123,15 @@
         <div id="schedule"></div>
         <div id="children"></div>
         <div id="original" role="group" aria-label="原始问题" dir="auto" hidden></div>
-        <div id="askCard">
-          <div class="bot-native" id="nativeCard"></div>
-          <div id="askAuthor" class="bar" hidden></div>
-          <div id="context"></div>
-          <div id="media"></div>
-          <section id="progress" hidden><h3 id="noteLabel"></h3><div id="note"></div></section>
-          <div id="choices"></div>
+        <div id="askSlot">
+          <div id="askCard">
+            <div class="bot-native" id="nativeCard"></div>
+            <div id="askAuthor" class="bar" hidden></div>
+            <div id="context"></div>
+            <div id="media"></div>
+            <section id="progress" hidden><h3 id="noteLabel"></h3><div id="note"></div></section>
+            <div id="choices"></div>
+          </div>
         </div>
         <section id="result" hidden>
           <h3><i class="signal" aria-hidden="true"></i>执行结果</h3>
@@ -142,13 +145,38 @@
         <span id="position" aria-live="polite"></span>
         <button id="nextResult" title="下一个结果（→）">下一个 →</button>
       </div>
+      <div id="chatStage" hidden>
+        <section id="conversation" aria-label="会话记录" hidden>
+          <div id="thread" tabindex="0"></div>
+        </section>
+        <section id="approvalDock" aria-label="待我批复" hidden>
+          <div id="approvalCard" class="approval-card" hidden>
+            <div class="approval-head">
+              <span class="approval-badge">
+                <span class="dot" aria-hidden="true"></span>
+                <span id="approvalTitle">待我批复</span>
+                <span id="approvalMeta"></span>
+              </span>
+              <button id="approvalCollapse" type="button" aria-expanded="true" aria-controls="approvalCard" aria-label="收起批复卡">收起 ▾</button>
+            </div>
+            <div id="approvalBody" class="approval-body"></div>
+            <div id="approvalFoot" class="approval-foot">
+              <div id="approvalCombinedSlot"></div>
+              <div id="approvalHint" role="status" hidden></div>
+            </div>
+          </div>
+          <button id="approvalPill" class="approval-pill" type="button" aria-expanded="false" aria-controls="approvalCard" aria-label="展开批复卡" hidden>
+            <span class="dot" aria-hidden="true"></span>
+            <span id="approvalPillText"></span>
+            <span id="approvalPillBadge" class="approval-pill-badge" hidden></span>
+            <span class="approval-expand">展开 ▴</span>
+          </button>
+        </section>
+      </div>
       <div class="bar" id="combined" hidden>
         <span id="answerCount" role="status"></span>
         <button class="primary" id="submitAll" aria-describedby="answerCount" disabled>一起提交</button>
       </div>
-      <section id="conversation" aria-label="会话记录" hidden>
-        <div id="thread" tabindex="0"></div>
-      </section>
       <section id="compose" hidden>
         <div id="composeHead">
           <label for="reply" id="recipient">自由回复</label>

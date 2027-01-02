@@ -93,7 +93,7 @@ test('only the current ticket may replace the editor, suspend it or trigger a sh
   notify('next')
   assert.deepEqual(keys,['next'])
   open({ticket:'second',choices:[{question:'when?'}]})
-  assert($('drawer').hasAttribute('data-approval'))
+  assert(!$('chatStage').hidden && !$('drawer').hasAttribute('data-approval'))
   assert(calls.some(c=>c.input.close && c.input.ticket==='first'))
   await delay(120)
   notify('ready',first)
@@ -403,4 +403,141 @@ test('persistent sidebar status leaves the native chat connected; closing settin
   assert(calls.at(-1).input.box)
   notify('ready')
   assert(chat.native() && $('thread').hidden)
+})
+
+test('relayout sends coalesced same-cycle layoutId on discrete Dock toggles and skips identical geometry',async t=>{
+  const {state,open,chat,calls,notify}=await fixture(t,{firstHeight:350})
+  open({ticket:'dock-relayout'})
+  await delay(120)
+  const first=calls.findLast(c=>c.name==='drawerSignal' && c.input.box).input
+  notify('ready',first)
+  const before=calls.length
+  // Identical geometry sends nothing
+  chat.relayout()
+  await delay(40)
+  assert.equal(calls.length,before)
+  // Discrete collapse grows slot height -> same ticket/cycle, layoutId=1, zero extra prepare
+  state.firstHeight=460
+  chat.relayout()
+  await delay(40)
+  const update1=calls.at(-1).input
+  assert.equal(update1.ticket,'dock-relayout')
+  assert.equal(update1.cycle,first.cycle)
+  assert.equal(update1.layoutId,1)
+  assert.equal(update1.box[5],570)
+  assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
+  // Discrete expand shrinks slot height -> layoutId=2 after 48ms cooldown
+  state.firstHeight=300
+  chat.relayout()
+  await delay(80)
+  const update2=calls.at(-1).input
+  assert.equal(update2.cycle,first.cycle)
+  assert.equal(update2.layoutId,2)
+  assert.equal(update2.box[5],410)
+  assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
+  assert(chat.ready())
+})
+
+test('final geometry failure caps actual pending entries at initial plus one retry across compose observer churn and recovers on subpixel boundary crossing',async t=>{
+  for (const mode of ['null','false']) {
+    const {window}=new JSDOM(page,{pretendToBeVisual:true})
+    const {document}=window
+    const $=id=>document.getElementById(id)
+    const calls=[],events=[]
+    let observerCb=null
+    window.ResizeObserver=class { constructor(cb){ observerCb=cb } observe(){} }
+    window.orca={locale:'en-US',document:{},plugin:{on:(n,fn)=>{events[n]=fn}}}
+    Object.assign(globalThis,{window,document})
+    const {conversationPanel}=await import('./conversation.js')
+    $('drawer').hidden=false
+    let pendingEntries=0,wasPending=false,slotLeft=7.984375,slotHeight=150,composeHeight=110,blockEligibility=false
+    $('compose').getBoundingClientRect=()=>({height:composeHeight})
+    $('conversation').getBoundingClientRect=()=>{
+      // When compose hides during pending, geometry shrinks to 190 (<200) for mode='null'
+      // or left stays 7.984375 (<8) when mode='false' via modal/position boundary.
+      const h=$('compose').hidden ? (mode==='null' ? 190 : 260) : slotHeight
+      return {left:slotLeft,top:120,width:500,height:h,right:slotLeft+500,bottom:120+h}
+    }
+    const request=async(name,input)=>{calls.push({name,input});return true}
+    const chat=conversationPanel(window.orca,request,()=>{
+      const nowPending=chat.connecting()
+      if (nowPending && !wasPending) pendingEntries++
+      wasPending=nowPending
+      const prevHidden=$('compose').hidden
+      $('compose').hidden=chat.native()
+      if (mode==='false' && nowPending && blockEligibility) $('issues').hidden=false
+      else if (mode==='false' && !nowPending) $('issues').hidden=true
+      // Simulate delayed Observer callback firing after compose visibility toggles
+      if (prevHidden!==$('compose').hidden && observerCb) queueMicrotask(()=>observerCb([]))
+    },()=>{})
+    if (mode==='null') slotLeft=450
+    else { slotLeft=450; blockEligibility=true }
+    chat.open({history,choices:[],ticket:'cap-'+mode})
+    chat.sync(true)
+    if (chat.connecting() && !wasPending) { pendingEntries++; wasPending=true }
+    $('compose').hidden=chat.native()
+    // Fire repeated same-value observer notifications while failing
+    for (let i=0;i<5;i++) {
+      await delay(55)
+      observerCb?.([])
+    }
+    await delay(120)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,0,mode+': zero prepare')
+    assert.equal(pendingEntries,2,mode+': initial + exactly 1 controlled retry')
+    assert.equal(chat.connecting(),false,mode+': not stuck pending')
+    assert.equal($('compose').hidden,false,mode+': fallback composer restored')
+    // Further identical observer notifications produce zero extra pending entries
+    observerCb?.([])
+    await delay(140)
+    assert.equal(pendingEntries,2,mode+': blocked stable input ignores noise')
+
+    // Now simulate external change crossing critical boundary -> reconnects cleanly
+    if (mode==='null') {
+      slotLeft=7.984375
+      $('conversation').getBoundingClientRect=()=>({left:slotLeft,top:120,width:500,height:260,right:slotLeft+500,bottom:380})
+      window.dispatchEvent(new window.Event('resize'))
+      await delay(120)
+      assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,0,'7.984375 still invalid')
+      slotLeft=8
+      window.dispatchEvent(new window.Event('resize'))
+    } else {
+      blockEligibility=false
+      $('issues').hidden=true
+      slotHeight=155
+      window.dispatchEvent(new window.Event('resize'))
+    }
+    await delay(130)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1,mode+': recovers after real change')
+    chat.close()
+    window.close()
+    delete globalThis.window
+    delete globalThis.document
+  }
+})
+
+test('real grip dragging suspends native and willUseNative checks 555/556 viewport and 379/380 slot boundaries',async t=>{
+  const {window,$,state,open,chat,calls,notify}=await fixture(t,{width:500,firstHeight:350})
+  open({ticket:'grip-drag'})
+  await delay(120)
+  const first=calls.findLast(c=>c.name==='drawerSignal' && c.input.box).input
+  notify('ready',first)
+  assert.equal(chat.willUseNative(),true)
+  state.width=379
+  assert.equal(chat.willUseNative(),false)
+  state.width=380
+  assert.equal(chat.willUseNative(),true)
+  window.innerWidth=555
+  assert.equal(chat.willUseNative(),false)
+  window.innerWidth=556
+  assert.equal(chat.willUseNative(),true)
+  // Real grip drag adds .dragging -> suspends native; removing restores in a new cycle
+  $('drawerGrip').classList.add('dragging')
+  await delay(20)
+  assert.equal(chat.ready(),false)
+  $('drawerGrip').classList.remove('dragging')
+  await delay(130)
+  const next=calls.findLast(c=>c.name==='drawerSignal' && c.input.box).input
+  assert(next.cycle>first.cycle)
+  notify('ready',next)
+  assert.equal(chat.ready(),true)
 })

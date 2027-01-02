@@ -326,7 +326,51 @@ const messages = {
   "当前窗口未找到原会话标签页": "Chat tab not found in this window.",
   "原会话已删除或无法恢复": "Chat removed or unavailable.",
   "正在打开会话，请稍候": "Opening a chat. Please wait.",
-  "窗口或工作区已切换，已停止跳转": "Navigation cancelled after switching windows or workspaces."
+  "窗口或工作区已切换，已停止跳转": "Navigation cancelled after switching windows or workspaces.",
+  "待我批复": "Needs your reply",
+  "待你批复：": "Needs reply: ",
+  "查看批复": "View request",
+  "收起 ▾": "Collapse ▾",
+  "展开 ▴": "Expand ▴",
+  "收起批复卡": "Collapse approval card",
+  "展开批复卡": "Expand approval card",
+  "自由回复请在原会话发送，勿重复提交": "Send free-text replies in the original chat to avoid duplicates.",
+  "正在连接原会话…": "Connecting to native chat…",
+  "正在连接原会话… · 选项可直接提交": "Connecting to native chat… · Options can still be sent",
+  "正在连接原会话… · 可勾选后提交": "Connecting to native chat… · You can select and submit",
+  "已选待提交": "Unsent selection",
+  "送达待核对": "Check delivery",
+  "提交失败": "Failed",
+  "部分已回复，请在原会话核对": "Partially answered. Check the original chat.",
+  "请在原会话或详情中核对": "Review in the original chat or task details.",
+  "当前状态不可提交，请先核对": "Submission paused. Review current status first."
+}
+
+export function formatApprovalHeader(number, kind, useEnglish = english) {
+  const prefix = number ? (useEnglish ? `Item #${number} · ` : `事项 #${number} · `) : ''
+  const labels = {
+    'single-immediate': useEnglish ? 'Click to send' : '选项直接发送',
+    'single-multi': useEnglish ? 'Select, then submit' : '勾选后提交',
+    grouped: useEnglish ? 'Select all to submit' : '选好后一起提交',
+    'light-text': useEnglish ? 'Reply in text' : '请文字回复',
+    'in-flight': useEnglish ? 'Submitting…' : '正在提交…',
+    'issue-unknown': useEnglish ? 'Check delivery' : '送达待核对',
+    'issue-failed': useEnglish ? 'Submission failed' : '提交失败',
+    'audit-completed': useEnglish ? 'Check delivery' : '送达待核对',
+    'audit-completed-failed': useEnglish ? 'Submission failed' : '提交失败',
+    restricted: useEnglish ? 'Review only' : '仅查看核对'
+  }
+  return prefix + (labels[kind] || (useEnglish ? 'Needs your reply' : '待我批复'))
+}
+
+export function formatApprovalCount(remaining, total, useEnglish = english) {
+  if (!Number.isFinite(total) || total <= 0) return ''
+  const left = Math.max(0, Math.min(total, remaining))
+  if (left === total) {
+    if (useEnglish) return total === 1 ? '1 decision' : `${total} decisions`
+    return `${total} 项待确认`
+  }
+  return useEnglish ? `${left} of ${total} left` : `剩余 ${left}/${total} 项`
 }
 
 export function homeChatTitle(owner, useEnglish = english) {

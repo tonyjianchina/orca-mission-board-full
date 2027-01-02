@@ -14,6 +14,7 @@ import {clearImages,displayImages,previewImages} from './images.js'
 import {copy} from './document-tools.mjs'
 import {detailDocuments,linkTaskFiles} from './documents.js'
 import {conversationPanel,verificationMessage} from './conversation.js'
+import {createApprovalDock,mergeScopedReceipts,normalizeReceiptKey,normalizeReceipts,questionIdentity} from './approval-dock.js'
 
 translateShell()
 const views = {status:{...initial,mode:'status'},group:{...initial}}
@@ -48,6 +49,97 @@ let snapshot
 const nav = navigation({changeScope,showGroups})
 const drawerSize = setupSidebars(request,message)
 let readTimer,readOrigin,verificationTimer
+let approvalDock
+const inFlight = new Map()
+const confirmedReceipts = new Map()
+const revocableUnknowns = new Map()
+const uncertainDeliveries = new Map()
+let settleSequence = 0
+const isInFlight = key => (inFlight.get(key)?.size || 0) > 0
+const hasAnyInFlight = () => inFlight.size > 0
+function addInFlight(key, token) {
+  let set = inFlight.get(key)
+  if (!set) { set = new Set(); inFlight.set(key, set) }
+  set.add(token)
+}
+function removeInFlight(key, token) {
+  const set = inFlight.get(key)
+  if (!set) return
+  set.delete(token)
+  if (!set.size) inFlight.delete(key)
+}
+function receiptScopeFor(row, revision) {
+  if (!row) return null
+  return JSON.stringify([row.host ?? null, row.id ?? null, draftSession(row) ?? null,
+    row.roundId ?? null, row.at ?? null, revision ?? null])
+}
+function confirmedSetFor(scope) {
+  return scope ? confirmedReceipts.get(scope) || null : null
+}
+function recordConfirmed(scope, keys) {
+  if (!scope) return
+  let set = confirmedReceipts.get(scope)
+  if (!set) { set = new Set(); confirmedReceipts.set(scope, set) }
+  for (const k of keys) set.add(normalizeReceiptKey(k))
+  const unc = uncertainDeliveries.get(scope)
+  if (unc) {
+    for (const k of keys) unc.delete(normalizeReceiptKey(k))
+    if (!unc.size) uncertainDeliveries.delete(scope)
+  }
+  const rev = revocableUnknowns.get(scope)
+  if (rev) {
+    for (const k of keys) rev.delete(normalizeReceiptKey(k))
+    if (!rev.size) revocableUnknowns.delete(scope)
+  }
+}
+function recordUncertain(scope, keys) {
+  if (!scope) return
+  let set = uncertainDeliveries.get(scope)
+  if (!set) { set = new Set(); uncertainDeliveries.set(scope, set) }
+  for (const k of keys) set.add(normalizeReceiptKey(k))
+}
+function recordRevocable(scope, keys, seq) {
+  if (!scope) return
+  let map = revocableUnknowns.get(scope)
+  if (!map) { map = new Map(); revocableUnknowns.set(scope, map) }
+  const unc = uncertainDeliveries.get(scope)
+  for (const k of keys) {
+    const nk = normalizeReceiptKey(k)
+    if (!unc?.has(nk)) map.set(nk, seq)
+  }
+}
+function clearableUnknownKeysFor(scope, detailSeq, key) {
+  if (!scope || isInFlight(key)) return null
+  const map = revocableUnknowns.get(scope)
+  if (!map?.size) return null
+  const unc = uncertainDeliveries.get(scope)
+  const out = new Set()
+  for (const [k, seq] of map.entries()) {
+    if (!unc?.has(k) && typeof detailSeq === 'number' && detailSeq >= seq) out.add(k)
+  }
+  return out.size ? out : null
+}
+function uncertainSetFor(scope) {
+  return scope ? uncertainDeliveries.get(scope) || null : null
+}
+const PRE_SEND_REJECTIONS = [
+  '会话标识已变化，请刷新',
+  '任务已变化，请刷新',
+  '任务已变化，请重新打开详情',
+  '数据不完整，请先刷新',
+  '请核对回复内容',
+  '问题或选项已变化，请在原会话核对',
+  '同一问题只能提交一次',
+  '请先打开原会话',
+  '会话状态已变化，请在原会话中核对',
+  '事项或问题已变化，请重新打开详情',
+  '当前会话正在发送或切换模型，请稍后重试',
+  '请选完所有待答项后一起提交'
+]
+function isConfirmedPreSendRejection(messageText) {
+  if (!messageText) return false
+  return PRE_SEND_REJECTIONS.some(code=>messageText === code || messageText === t(code))
+}
 const chat = conversationPanel(api,request,syncDetail,phase=>{
   if (phase==='close') return closeDetail()
   if (phase==='previous' || phase==='next') {
@@ -56,15 +148,16 @@ const chat = conversationPanel(api,request,syncDetail,phase=>{
   }
   if (phase==='search') return nav.search()
   if (phase==='previousGroup' || phase==='nextGroup') nav.step(phase==='previousGroup'?-1:1)
-},retryVerification)
+},retryVerification,()=>approvalDock?.mode() || '')
 
 // One fresh snapshot and one read-only detail request per opening. A
 // replaced selection (even the same card reopened) owns a different grant.
 function retryVerification() {
   const origin=selected,original=detail
-  if (!origin?.conversationKey || origin.checked || sending || modelControls.busy()) return false
+  if (!origin?.conversationKey || origin.checked || approvalDock.isVerified() || isInFlight(draftKey(origin)) || modelControls.busy()) return false
   if (!origin.canReply && original?.verification!=='ambiguous') return false
   origin.checked=true
+  approvalDock.markVerified()
   const current=()=>selected===origin && detail===original
   function failed(code) {
     if (!current()) return
@@ -91,7 +184,7 @@ function retryVerification() {
           original && data.version!==original.version) return failed('question')
       if (lastError || !taskDataReady(board,row.host)) return failed(lastError?'refresh':taskDataIssue(board,row.host))
       if (data.readOnly || !data.access) return failed(data.verification || (data.history?.error==='identity'?'identity':'grant'))
-      await openDetail(row,null,{...data,retriedDrawer:true},true)
+      await openDetail(row,null,{...data,retriedDrawer:true},true,true)
     } catch (error) {
       failed(detailIssue(error))
     }
@@ -104,7 +197,6 @@ function detailIssue(error) {
   return [t('任务已变化，请刷新'),t('任务已变化，请重新打开'),t('任务已变化，请重新打开详情')].includes(error.message)?'question':'lookup'
 }
 api.plugin.on('drawer-width',drawerSize.sync)
-let sending = false
 let lastError = ''
 handleLinks($('drawer'),api,message)
 const time = at => new Date(at).toLocaleTimeString(locale,{hour12:false})
@@ -534,17 +626,92 @@ function pendingAnswers() {
   }))
 }
 
-function syncCombined(locked,hidden) {
+function prepareCombinedControls(locked,hidden,inFlightCurrent) {
   const answers = detail.grouped && !hidden ? pendingAnswers() : []
-  $('combined').hidden = !answers.length
-  $('compose').classList.toggle('separate',answers.length>0)
-  $('recipient').textContent = answers.length ? t('自由回复（单独发送）') : t('自由回复')
-  if (!answers.length) return
+  if (!answers.length) return false
   const count = answers.filter(answer=>answer.picks.length).length
-  $('answerCount').textContent = t('已选 ')+count+'/'+answers.length+t(' 项')+(count && !sending ? t(' · 未发送') : '')
+  $('answerCount').textContent = t('已选 ')+count+'/'+answers.length+t(' 项')+(count && !inFlightCurrent ? t(' · 未发送') : '')
   $('submitAll').disabled = locked || count!==answers.length
   $('submitAll').textContent = answers.length>1 ? t('一起提交') : t('提交所选')
+  return true
 }
+
+function liveDetailState() {
+  if (!selected || !detail || !board) return null
+  const row = board.rows.find(r=>r.id===selected.id && r.host===selected.host &&
+    r.source===selected.source && r.botId===selected.botId)
+  const sameRound = Boolean(row && row.roundId===selected.roundId && draftSession(row)===draftSession(selected))
+  const sameVersion = Boolean(sameRound && row.at===selected.at && row.revision===detail.revision)
+  const accepted = fullyReplied(detail.choices,detail.receipts)
+  const waiting = Boolean(row?.lane==='waiting' && row.replied)
+  const stale = !sameVersion || row.canReply!==selected.canReply || (row.lane!==selected.lane && !waiting)
+  const unavailable = !!lastError || !taskDataReady(board,selected.host)
+  const inFlightCurrent = isInFlight(draftKey(selected))
+  const missingAccess = Boolean(selected.canReply && !detail.access)
+  const blocked = stale || unavailable || chat.readOnly() || !!detail.updating || missingAccess
+  return {row,sameRound,sameVersion,accepted,waiting,stale,unavailable,inFlightCurrent,missingAccess,blocked}
+}
+
+function canSubmitCurrent() {
+  const live = liveDetailState()
+  if (!live || !live.row || !selected.canReply) return false
+  if (live.blocked || live.inFlightCurrent || modelControls.busy()) return false
+  return Boolean(detail.access)
+}
+
+function canActOnDecision(index, optionIndex) {
+  if (!canSubmitCurrent() || !detail.available) return false
+  const receipts = normalizeReceipts(detail.receipts)
+  if (receipts.manual || receipts[normalizeReceiptKey(index)]) return false
+  const d = detail.choices[index]
+  if (!d || !Array.isArray(d.replies) || optionIndex<0 || optionIndex>=d.replies.length) return false
+  // Defensive invariant: non-grouped yet multiple unanswered choice questions cannot submit immediately.
+  if (!detail.grouped && unansweredChoices(detail.choices,receipts).length>1) return false
+  return true
+}
+
+function openDetailsAndScroll() {
+  chat.showDetails()
+  $('askCard').scrollIntoView?.({block:'nearest'})
+}
+
+function buildDockContext(live, hasCombined) {
+  const inChatView = $('drawer').hasAttribute('data-chat') && !$('chatStage').hidden
+  const hasUnsentPicks = Boolean(detail?.picks?.some((picks,i)=>picks.size && !detail.receipts?.[normalizeReceiptKey(i)]))
+  return {
+    inChatView,
+    selected,
+    detail,
+    row:live?.row || null,
+    sameVersion:Boolean(live?.sameVersion),
+    waiting:Boolean(live?.waiting),
+    stale:Boolean(live?.stale),
+    unavailable:Boolean(live?.unavailable),
+    readOnly:chat.readOnly(),
+    modelBusy:modelControls.busy(),
+    inFlightCurrent:Boolean(live?.inFlightCurrent),
+    sessionKey:selected ? draftSession(selected) : null,
+    hasCombined:Boolean(hasCombined),
+    hasUnsentPicks,
+    isReactCard:Boolean(nativeCard),
+    canActOnDecision
+  }
+}
+
+approvalDock = createApprovalDock({
+  getContext:()=>{
+    const live = liveDetailState()
+    if (!live) return null
+    const answered = live.waiting || (live.sameVersion && live.row?.awaitingAnswer && live.accepted)
+    const hasCombined = detail.grouped && !(live.stale || answered || !!detail.receipts.manual) && pendingAnswers().length>0
+    return buildDockContext(live, hasCombined)
+  },
+  chat,
+  onDiscreteRelayout:()=>chat.relayout(),
+  onOpenDetails:openDetailsAndScroll,
+  onSync:()=>syncDetail(),
+  onActivateOption:(index,i)=>activateOption(index,i)
+})
 
 function syncJump(row) {
   // A just-read archived result can disappear on refresh while still displayed.
@@ -571,12 +738,16 @@ function syncDetail() {
   // Navigation uses the current task ID. Replies belong to the loaded revision. Worker links use stable keys.
   syncJump(row)
   updateReading()
-  if (!detail) return
+  if (!detail) {
+    approvalDock.resetToSheet()
+    return
+  }
   const sameRound = row && row.roundId===selected.roundId && draftSession(row)===draftSession(selected)
   const sameVersion = sameRound && row.at===selected.at && row.revision===detail.revision
   const accepted = fullyReplied(detail.choices,detail.receipts)
   const waiting = row?.lane==='waiting' && row.replied
   const stale = !sameVersion || row.canReply!==selected.canReply || (row.lane!==selected.lane && !waiting)
+  const inFlightCurrent = isInFlight(draftKey(selected))
   // Status changes and decisions need a new board action grant. Reuse
   // the native view while the verified address and agent stay the same.
   const sameChat = row && draftSession(row)===draftSession(selected) &&
@@ -584,11 +755,11 @@ function syncDetail() {
   const unavailable = !!lastError || !taskDataReady(board,selected.host)
   if (!chat.failed() && row && row.conversationKey && row.conversationKey===selected.conversationKey &&
       row.canReply && (!sameChat || !selected.canReply) && !unavailable &&
-      !sending && !$('reply').value && !modelControls.busy()) {
+      !inFlightCurrent && !$('reply').value && !modelControls.busy()) {
     void openDetail(row)
     return
   }
-  if (!chat.failed() && stale && sameRound && row.lane!=='done' && (waiting || accepted) && !sending && !$('reply').value &&
+  if (!chat.failed() && stale && sameRound && row.lane!=='done' && (waiting || accepted) && !inFlightCurrent && !$('reply').value &&
       !(sameChat && detail.ticket)) {
     void openDetail(row)
     return
@@ -613,6 +784,7 @@ function syncDetail() {
   if (selected.conversationKey && selected.conversationKey!==row?.conversationKey &&
       !(selected.archived && !row)) {
     chat.close()
+    approvalDock.resetToSheet()
     clearCard()
     $('choices').replaceChildren()
     $('context').textContent=t('会话标识已变化，请刷新')
@@ -631,21 +803,22 @@ function syncDetail() {
   chat.sync(!!sameChat && !unavailable && !Object.values(detail.receipts).includes('unknown'))
   // An early detail can predate the window handshake. Revalidate once per
   // opening, never interrupt a draft, a reader in task details or a Bot form.
-  if (detail.drawerReady && sameChat && !stale && !unavailable && !sending && !modelControls.busy() &&
+  if (detail.drawerReady && sameChat && !stale && !unavailable && !inFlightCurrent && !modelControls.busy() &&
       row.lane==='needs' && !row.number && !detail.ticket && !detail.retriedDrawer &&
       !chat.readOnly() && !$('conversation').hidden && !$('reply').value &&
       document.activeElement!==$('reply') && !document.hidden) {
-    void openDetail(row,null,loadDetail(row).then(data=>({...data,retriedDrawer:true})))
+    void openDetail(row,null,loadDetail(row).then(data=>({...data,retriedDrawer:true})),selected.checked,true)
     return
   }
-  if (sameChat && detail.ticket && !unavailable && !sending && !chat.readOnly() &&
+  if (sameChat && detail.ticket && !unavailable && !inFlightCurrent && !chat.readOnly() &&
       chat.native() && !detail.updating && !detail.updateFailed &&
       (row.revision!==detail.revision || row.roundId!==selected.roundId ||
        row.lane!==selected.lane && !waiting)) void refreshConversation(row)
   queueRead()
+  const missingAccess = Boolean(selected.canReply && !detail.access)
   const blocked = stale || unavailable || chat.readOnly() || !!detail.updating
   if (!blocked && $('feedback').classList.contains('sync')) feedback('')
-  const pending = sending || !!detail.receipts.manual
+  const pending = inFlightCurrent || !!detail.receipts.manual
   // Only an explicit review can transfer text to a newer version of this chat.
   const canKeepDraft = stale && !chat.failed() && sameRound && draftSession(row) && row.canReply && !waiting && !accepted &&
     (draftKey(row)===draftKey(selected) || !drafts.has(draftKey(row)))
@@ -665,8 +838,8 @@ function syncDetail() {
   }
   for (const b of $('children').querySelectorAll('button')) b.disabled = !row || unavailable
   $('compose').hidden = chat.native() || !selected.canReply || (row && !row.canReply && !$('reply').value) || ((accepted || waiting) && !$('reply').value)
-  modelControls.update(selected,detail,blocked || pending,board.modelBridge && !chat.readOnly() && !$('compose').hidden,board.at)
-  const locked = blocked || pending || modelControls.busy()
+  modelControls.update(selected,detail,blocked || pending || missingAccess,board.modelBridge && !chat.readOnly() && !$('compose').hidden,board.at)
+  const locked = blocked || pending || missingAccess || modelControls.busy()
   $('send').disabled = locked || !$('reply').value.trim()
   $('reply').readOnly = pending || unavailable || chat.readOnly() || (stale && !canKeepDraft)
   $('notice').hidden = stale
@@ -674,14 +847,15 @@ function syncDetail() {
   const nearReply = canKeepDraft && !$('compose').hidden
   if (nearReply && status.parentElement!==$('compose')) $('compose').prepend(status)
   else if (!nearReply && status.parentElement===$('compose')) $('jumpFeedback').after(status)
-  syncCombined(locked,stale || answered || !!detail.receipts.manual)
+  const hasCombined = prepareCombinedControls(locked,stale || answered || !!detail.receipts.manual,inFlightCurrent)
+  const multiUnansweredNonGrouped = !detail.grouped && unansweredChoices(detail.choices,detail.receipts).length>1
   const decisions = detail.choices.map((decision,index)=>{
-    const available = selected.canReply && detail.available && decision.replies.length>0
+    const available = selected.canReply && detail.available && decision.replies.length>0 && !multiUnansweredNonGrouped
     let guide = decision.multi ? t('可多选，选好后一次提交') : t('点击选项，直接答复原会话')
     if (detail.grouped) guide = decision.multi ? t('可多选') : t('单选')
     if (!available) guide = decision.replies.length ? t('请在原会话核对并作答') : t('请用文字回复')
-    const receipt = detail.receipts[index]
-    const disabled = locked || !detail.available || !selected.canReply || !!receipt
+    const receipt = detail.receipts[normalizeReceiptKey(index)]
+    const disabled = locked || !detail.available || !selected.canReply || !!receipt || multiUnansweredNonGrouped
     const replied = receipt==='accepted' || detail.receipts.manual==='accepted' || (sameVersion && row.replied)
     if (replied) guide = answered && detail.choices.length===1 ? t('原会话已接收，等待处理') : t('已回复')
     else if (stale) guide = nearReply ? '' : t('任务已更新，请重新打开详情')
@@ -690,19 +864,34 @@ function syncDetail() {
     return {...decision,guide,disabled,hidden:replied || stale,picks:detail.picks[index],
       submit:decision.multi && available && !detail.grouped}
   })
-  if (nativeCard) nativeCard.update({decisions,onPick:pick,onSubmit:submitPicks})
+  if (nativeCard) nativeCard.update({decisions,onPick:activateOption,onSubmit:submitPicks})
   else for (const [index,section] of [...$('choices').children].entries()) {
-    const {guide,disabled,hidden,picks} = decisions[index]
+    const {guide,disabled,hidden,picks,multi} = decisions[index]
+    const immediate = !multi && !detail.grouped
     section.querySelector('.guide').textContent = guide
-    for (const b of section.querySelectorAll('button')) {
-      b.hidden = hidden
-      b.disabled = disabled || (b.classList.contains('submit-picks') && !picks.size)
+    const optionButtons = section.querySelectorAll('.options > .option-row > button.option')
+    for (const [j,optionButton] of optionButtons.entries()) {
+      optionButton.hidden = hidden
+      optionButton.disabled = disabled
+      if (!immediate) {
+        active(optionButton,picks.has(j))
+        const badge = optionButton.querySelector('b')
+        if (badge) badge.textContent = picks.has(j) ? '✓' : j+1
+      }
+    }
+    const submitBtn = section.querySelector('.submit-picks')
+    if (submitBtn) {
+      submitBtn.hidden = hidden
+      submitBtn.disabled = disabled || !picks.size
     }
   }
-  if (blocked && !sending && (stale || selected.canReply)) {
+  const live = {row,sameRound,sameVersion,accepted,waiting,stale,unavailable,inFlightCurrent,missingAccess,blocked}
+  approvalDock.sync(buildDockContext(live, hasCombined))
+  if (blocked && !inFlightCurrent && (stale || selected.canReply)) {
     if (!stale && chat.readOnly() && !unavailable) return
     if (stale && chat.native() && !detail.updateFailed &&
-        (!detail.choices.length || accepted || waiting || detail.updating) && !unavailable) {
+        (!detail.choices.length || accepted || waiting || detail.updating) &&
+        !(row?.number && row.lane==='needs' && !accepted && !waiting && !detail.updating) && !unavailable) {
       if (status.classList.contains('sync')) feedback('')
       return
     }
@@ -726,7 +915,7 @@ function syncDetail() {
     }
     if (!review.disabled) review.textContent=t(draft?'重读并保留草稿':moved?'查看最新进展':'重新读取详情')
     review.onclick=()=>{
-      if (!board.rows.includes(row) || selected?.id!==row.id || sending || modelControls.busy()) return
+      if (!board.rows.includes(row) || selected?.id!==row.id || isInFlight(draftKey(selected)) || modelControls.busy()) return
       if (canKeepDraft) void reviewDetail(row,review)
       else void openDetail(row)
     }
@@ -734,12 +923,15 @@ function syncDetail() {
 }
 
 function submitPicks(index) {
+  if (!canSubmitCurrent() || !detail?.available) return
+  const receipts = normalizeReceipts(detail.receipts)
+  if (receipts.manual || receipts[normalizeReceiptKey(index)]) return
   const picks = detail.picks[index]
-  if (picks.size) void submit({choice:{index,picks:[...picks]}})
+  if (picks?.size) void submit({choice:{index,picks:[...picks]}})
 }
 
 function pick(index,i) {
-  if (sending || modelControls.busy()) return
+  if (!canActOnDecision(index,i)) return
   const d = detail.choices[index]
   const picks = detail.picks[index]
   if (!d.multi && !detail.grouped) return submit({choice:{index,picks:[i]}})
@@ -749,6 +941,11 @@ function pick(index,i) {
     picks.add(i)
   }
   syncDetail()
+}
+
+function activateOption(index,i) {
+  if (!canActOnDecision(index,i)) return
+  pick(index,i)
 }
 
 function decision(d,index) {
@@ -761,21 +958,17 @@ function decision(d,index) {
   const picks = detail.picks[index]
   for (const [i,option] of d.replies.entries()) {
     const b = button('option','',event=>{
-      if (!event.isTrusted || b.disabled || sending) return
-      pick(index,i)
-      if (immediate) return
-      for (const [j,optionButton] of section.querySelectorAll('.option').entries()) {
-        active(optionButton,picks.has(j))
-        optionButton.querySelector('b').textContent = picks.has(j) ? '✓' : j+1
-      }
+      if (!event.isTrusted || b.disabled) return
+      activateOption(index,i)
     })
     const label = linkedText(el('span',''),option.label)
     if (option.recommended) label.append(el('em','',t('推荐')))
     if (option.detail) label.append(linkedText(el('small',''),option.detail))
-    const icon = el('b','',i+1)
+    const checked = !immediate && picks.has(i)
+    const icon = el('b','',checked ? '✓' : i+1)
     icon.setAttribute('aria-hidden','true')
     if (!immediate) {
-      active(b,false)
+      active(b,checked)
       b.classList.toggle('single',!d.multi)
     }
     // An option can submit immediately. Keep its links outside the button.
@@ -802,31 +995,62 @@ function clearCard() {
   nativeCard = null
 }
 
-function displayDetail(r,data,native) {
+function displayDetail(r,data,native,prevContext=null) {
   documents = detailDocuments(native?.renderDocument)
   const mountCard = native?.mount
+  const scope = receiptScopeFor(r,data.revision)
+  const sameScopePrev = prevContext?.scope===scope ? prevContext.detail : null
+  const allowClearUnknownKeys = data._authoritativeReceipts ? clearableUnknownKeysFor(scope,data._detailSeq,draftKey(r)) : null
+  data.receipts = mergeScopedReceipts(sameScopePrev?.receipts || {}, data.receipts || {}, {
+    authoritative:Boolean(data._authoritativeReceipts),
+    allowClearUnknownKeys,
+    confirmedKeys:confirmedSetFor(scope),
+    uncertainKeys:uncertainSetFor(scope)
+  })
+  // Initialize grouped once on first binding of fresh detail data. Same-object
+  // re-renders and React onError fallbacks keep the original grouped & picks.
+  if (data.grouped === undefined) {
+    data.grouped = r.canReply && data.available && unansweredChoices(data.choices,data.receipts).length>1
+  }
+  if (!data.picks) {
+    data.picks = data.choices.map((choice,index)=>{
+      const set = new Set()
+      if (prevContext?.preservePicks && !data.readOnly && Boolean(data.access) &&
+          prevContext.qKey === questionIdentity(r,data,draftSession(r)) &&
+          prevContext.detail?.revision === data.revision &&
+          !data.receipts[normalizeReceiptKey(index)] &&
+          prevContext.detail.picks?.[index]) {
+        for (const p of prevContext.detail.picks[index]) {
+          if (Number.isInteger(p) && p>=0 && p<(choice.replies?.length || 0)) set.add(p)
+        }
+      }
+      return set
+    })
+  }
   detail = data
-  data.grouped = r.canReply && data.available && unansweredChoices(data.choices,data.receipts).length>1
-  data.picks ??= data.choices.map(()=>new Set())
   $('original').textContent = data.original || ''
   $('original').hidden = !data.original
   const context = $('context')
   const useCard = mountCard && (data.context || data.choices.length || data.images)
   context.classList.remove('markdown')
+  delete data._contextDetails
   if (useCard) context.replaceChildren()
-  else if (data.context?.length>170 && data.choices.length) {
+  else if (data.context?.length>120 && data.choices.length) {
     const more = el('details','')
     more.open = true
+    const summaryEl = el('summary','',t('查看问题背景'))
+    summaryEl.addEventListener('click',()=>{ more.dataset.userToggled='1' })
     const body = el('div','')
-    more.append(el('summary','',t('查看问题背景')),body)
+    more.append(summaryEl,body)
     documents.show(body,data.context)
     context.replaceChildren(more)
+    data._contextDetails = more
   } else documents.show(context,data.context)
   const ask = !!data.choices.length || !!data.images || !!useCard
   $('askCard').classList.toggle('ask',ask)
   $('askAuthor').hidden = !ask || !!useCard
   if (ask) {
-    $('meta').textContent = [hosts.get(r.host).name,r.number && '#'+r.number].filter(Boolean).join(' · ')
+    $('meta').textContent = [hosts.get(r.host).name,r.owner,r.number && '#'+r.number].filter(Boolean).join(' · ')
     if (!useCard) {
       const stamp = el('time','',time(data.askedAt || r.at).slice(0,5))
       stamp.title = fullTime(data.askedAt || r.at)
@@ -844,6 +1068,7 @@ function displayDetail(r,data,native) {
         console.warn('原生卡片渲染失败',error)
         queueMicrotask(()=>{
           if (detail!==data || !nativeCard) return
+          approvalDock.resetToSheet()
           clearCard()
           $('children').replaceChildren()
           $('links').replaceChildren()
@@ -852,14 +1077,16 @@ function displayDetail(r,data,native) {
       }
     })
     if (history) {
-      $('meta').textContent = [hosts.get(r.host).name,'#'+r.number,t('最近图文')].join(' · ')
+      $('meta').textContent = [hosts.get(r.host).name,r.owner,r.number && '#'+r.number,t('最近图文')].filter(Boolean).join(' · ')
       syncDetail()
     }
     return nativeCard
   }
   if (useCard) mount(data.images)
   else $('choices').replaceChildren(...data.choices.map(decision))
-  void displayImages(r,data,api,source=>nativeCard || mount(source))
+  void displayImages(r,data,api,source=>nativeCard || mount(source)).finally(()=>{
+    if (detail===data) approvalDock.invalidateMetrics()
+  })
   const replyCount = data.choices.length===1 && !data.choices[0].multi ? data.choices[0].replies.length : 0
   $('compose').classList.toggle('other',replyCount>0)
   $('replyBox').dataset.number = replyCount ? replyCount+1 : ''
@@ -903,6 +1130,8 @@ function draftKey(row) {
 function closeDetail(restoreFocus=true) {
   if (!selected) return
   chat.close()
+  approvalDock.resetSelection(false)
+  approvalDock.resetToSheet()
   cancelRead()
   clearTimeout(verificationTimer)
   clearCard()
@@ -937,15 +1166,22 @@ function showDetail(r,trigger) {
 }
 
 async function loadDetail(row,retain) {
+  const requestedAtSeq = settleSequence
   const data = await request('detail',{id:row.id,conversationKey:row.conversationKey??null,
     ...retain && {resume:retain.ticket,access:retain.access}})
   if ((data.conversationKey??null)!==(row.conversationKey??null) || data.at!==row.at || data.revision!==row.revision || (data.roundId ?? null)!==(row.roundId ?? null) ||
       data.lane!==row.lane) throw new Error(t('任务已变化，请重新打开'))
-  return data
+  return {...data,_detailSeq:requestedAtSeq,_authoritativeReceipts:Boolean(row.canReply)}
 }
 
 async function refreshConversation(row) {
   const original=detail,origin=selected
+  const prevContext={
+    scope:receiptScopeFor(origin,original.revision),
+    qKey:questionIdentity(origin,original,draftSession(origin)),
+    detail:original,
+    preservePicks:true
+  }
   original.updating=true
   try {
     const [data,native]=await Promise.all([loadDetail(row,original),renderer])
@@ -959,15 +1195,16 @@ async function refreshConversation(row) {
       original.access=data.access
       return
     }
-    selected={...row}
+    selected={...row,checked:origin.checked}
     modelControls.reset()
+    approvalDock.resetToSheet()
     clearCard()
     $('choices').replaceChildren()
     $('links').replaceChildren()
     $('askCard').classList.remove('ask')
     $('askAuthor').hidden=true
     feedback('')
-    displayDetail(row,data,native)
+    displayDetail(row,data,native,prevContext)
   } catch {
     if (detail===original) original.updateFailed=true
   } finally {
@@ -1037,8 +1274,16 @@ async function reviewDetail(row,review) {
   }
 }
 
-async function openDetail(r,trigger,loaded,checked=false) {
+async function openDetail(r,trigger,loaded,checked=false,preserveSelection=false) {
+  const prevContext = selected && detail ? {
+    scope:receiptScopeFor(selected,detail.revision),
+    qKey:questionIdentity(selected,detail,draftSession(selected)),
+    detail,
+    preservePicks:preserveSelection
+  } : null
   chat.close()
+  approvalDock.resetSelection(preserveSelection)
+  approvalDock.resetToSheet()
   cancelRead()
   clearTimeout(verificationTimer)
   // Only a card click starts a batch. Stepping and reloading keep the anchor.
@@ -1047,7 +1292,7 @@ async function openDetail(r,trigger,loaded,checked=false) {
       ? readingQueue.map(row=>({id:row.id,roundId:row.roundId,session:draftSession(row)})) : []
   }
   // The same card may be opened twice while its first request is still in flight.
-  const selection = {...r,checked}
+  const selection = {...r,checked:checked || (preserveSelection && Boolean(prevContext && selected?.checked))}
   modelControls.reset()
   selected = selection
   $('jumpFeedback').textContent=''
@@ -1084,53 +1329,80 @@ async function openDetail(r,trigger,loaded,checked=false) {
     if (selected!==selection) return
     const fresh=board.rows.find(row=>row.id===r.id)
     if (!fresh || draftSession(fresh)!==draftSession(r)) throw new Error(t('会话标识已变化，请刷新'))
-    displayDetail(r,data,native)
+    displayDetail(r,data,native,prevContext)
   } catch(error) {
     if (selected!==selection) return
+    approvalDock.resetToSheet()
     if (!detail && error.message!==t('任务详情过长，请打开原会话查看') && retryVerification()) $('context').textContent=t('正在重新核对会话，已暂停回复')
     else $('context').textContent=error.message
   }
 }
 
 async function submit(answer) {
-  if (!detail || sending || modelControls.busy() || chat.readOnly() || (answer.text && chat.native())) return
+  if (!canSubmitCurrent() || (answer.text && chat.native())) return
   const current = detail
   const row = selected
-  const keys = answer.answers?.map(a=>a.index) ?? [answer.choice?.index ?? 'manual']
-  if (current.receipts.manual || keys.some(key=>current.receipts[key])) return
+  const rowDraftKey = draftKey(row)
+  const scope = receiptScopeFor(row,current.revision)
+  const keys = (answer.answers?.map(a=>a.index) ?? [answer.choice?.index ?? 'manual']).map(normalizeReceiptKey)
+  const normalizedReceipts = normalizeReceipts(current.receipts)
+  if (normalizedReceipts.manual || keys.some(key=>normalizedReceipts[key])) return
   const manual = keys[0]==='manual'
-  sending = true
+  const token = Symbol('reply')
+  addInFlight(rowDraftKey,token)
   syncDetail()
   feedback(t('正在提交…'))
   try {
     const result = await request('reply',{id:row.id,conversationKey:row.conversationKey??null,access:current.access,
       at:row.at,roundId:row.roundId,version:current.version,
       revision:current.revision,...answer,confirm:true,locale,modelRevision:modelControls.revision()})
-    for (const key of keys) current.receipts[key] = 'accepted'
-    if (manual) drafts.delete(draftKey(row))
-    if (selected && draftKey(selected)===draftKey(row)) {
-      if (detail && detail!==current) {
-        for (const key of keys) detail.receipts[key] = 'accepted'
+    // Direct success confirmation before releasing the in-flight token.
+    recordConfirmed(scope,keys)
+    const acceptedPatch = Object.fromEntries(keys.map(k=>[k,'accepted']))
+    current.receipts = mergeScopedReceipts(current.receipts,acceptedPatch,{confirmedKeys:confirmedSetFor(scope)})
+    if (manual) drafts.delete(rowDraftKey)
+    if (selected && draftKey(selected)===rowDraftKey) {
+      if (detail && detail!==current && receiptScopeFor(selected,detail.revision)===scope) {
+        detail.receipts = mergeScopedReceipts(detail.receipts,acceptedPatch,{confirmedKeys:confirmedSetFor(scope)})
       }
       if (manual) $('reply').value = ''
       feedback(result)
     } else message(row.title+' · '+result)
   } catch(error) {
-    if (detail===current) {
+    const settledSeq = ++settleSequence
+    if (modelControls.blocked(error.message)) {
       // A model guard runs before admission. No delivery receipt was reserved.
-      if (modelControls.blocked(error.message)) modelControls.changed(row.id)
-      else for (const key of keys) current.receipts[key] ??= 'failed'
-      feedback(error.message,true)
-    } else message(row.title+' · '+error.message)
+      if (detail===current) modelControls.changed(row.id)
+    } else if (isConfirmedPreSendRejection(error.message)) {
+      recordRevocable(scope,keys,settledSeq)
+      const failedPatch = Object.fromEntries(keys.map(k=>[k,'failed']))
+      current.receipts = mergeScopedReceipts(current.receipts,failedPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+      if (detail && detail!==current && selected && receiptScopeFor(selected,detail.revision)===scope) {
+        detail.receipts = mergeScopedReceipts(detail.receipts,failedPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+      }
+    } else {
+      // Fail closed: any delivery-unconfirmed, timeout, or unknown error stays locked for manual check.
+      recordUncertain(scope,keys)
+      const unknownPatch = Object.fromEntries(keys.map(k=>[k,'unknown']))
+      current.receipts = mergeScopedReceipts(current.receipts,unknownPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+      if (detail && detail!==current && selected && receiptScopeFor(selected,detail.revision)===scope) {
+        detail.receipts = mergeScopedReceipts(detail.receipts,unknownPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+      }
+    }
+    if (detail===current) feedback(error.message,true)
+    else message(row.title+' · '+error.message)
   } finally {
-    sending = false
+    removeInFlight(rowDraftKey,token)
     syncDetail()
     void fetchBoard()
   }
 }
 
 $('submitAll').onclick = event=>{
+  const inChat = $('drawer').hasAttribute('data-chat') && !$('chatStage').hidden
   if (!event.isTrusted || !detail?.grouped || $('combined').hidden || $('submitAll').disabled) return
+  if (inChat && ($('approvalDock').hidden || $('approvalCard').hidden)) return
+  if (!canSubmitCurrent()) return
   void submit({answers:pendingAnswers()})
 }
 
@@ -1262,8 +1534,8 @@ $('quiet').onclick = ()=>{
 }
 for (const b of $('mode').children) b.onclick = ()=>switchMode(b.dataset.mode)
 if (editor) api.document.get().catch(e=>message(e.message))
-const displayReload=reloadControls(request,()=>sending || modelControls.busy() || drafts.size>0 ||
-  detail?.picks?.some((picks,index)=>picks.size && !detail.receipts?.[index]))
+const displayReload=reloadControls(request,()=>hasAnyInFlight() || modelControls.busy() || drafts.size>0 ||
+  detail?.picks?.some((picks,index)=>picks.size && !detail.receipts?.[normalizeReceiptKey(index)]))
 let lastReady=false
 let probing=false,freshDocument=true
 async function probeBridge() {
@@ -1293,10 +1565,13 @@ const visible = observeVisibility(request,()=>fetchBoard(false,true),cancelRead)
 api.plugin.on('updated',()=>visible() && fetchBoard())
 api.plugin.on('model-changed',data=>modelControls.changed(data.id))
 api.plugin.on('reply-state',data=>{
-  if (!detail || selected.id!==data.id || selected.at!==data.at || selected.roundId!==data.roundId ||
+  if (!detail || !selected || selected.id!==data.id || selected.at!==data.at || selected.roundId!==data.roundId ||
       (selected.conversationKey??null)!==(data.conversationKey??null) || detail.revision!==data.revision) return
-  if (data.receipts) Object.assign(detail.receipts,data.receipts)
-  else detail.receipts[data.key] = data.status
+  const scope = receiptScopeFor(selected,detail.revision)
+  const incoming = data.receipts ? normalizeReceipts(data.receipts) : {[normalizeReceiptKey(data.key)]:data.status}
+  const acceptedKeys = Object.entries(incoming).filter(([,v])=>v==='accepted').map(([k])=>k)
+  if (acceptedKeys.length) recordConfirmed(scope,acceptedKeys)
+  detail.receipts = mergeScopedReceipts(detail.receipts,incoming,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
   syncDetail()
 })
 setInterval(()=>{

@@ -847,21 +847,22 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 
 /* The editor webview reserves this rectangle for a native sibling in Orca.
    Keep the resize grip and the task's original controls outside the slot. */
-#chatBar {flex:none;gap:8px;padding:5px var(--pad);background:var(--canvas);
+#chatBar {flex:none;flex-wrap:nowrap;gap:8px;padding:5px var(--pad);background:var(--canvas);
   border-bottom:1px solid var(--hair);color:var(--sub);font-size:11.5px;line-height:17px}
-#chatState {flex:1}
+#chatState {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #chatState.error {color:color-mix(in srgb,#d97706 56%,var(--fg))}
+#chatApprovalJump {flex:none;padding:2px 8px;font-size:11.5px;font-weight:550;
+  color:color-mix(in srgb,var(--tone) 76%,var(--fg));
+  border-color:color-mix(in srgb,var(--tone) 45%,var(--line));
+  background:color-mix(in srgb,var(--tone) 10%,var(--bg))}
 #chatToggle {flex:none;padding:3px 7px;font-size:12px;color:var(--link)}
 #jump.history-jump {color:var(--link);font-weight:600;background:color-mix(in srgb,var(--link) 9%,transparent)}
-#drawer[data-chat] .sheet {flex:none;max-height:32%;padding:11px var(--pad) 10px;
-  border-bottom:1px solid var(--hair)}
+#drawer[data-chat] .sheet {flex:none;padding:9px var(--pad) 8px;border-bottom:1px solid var(--hair);overflow:hidden}
 #drawer[data-chat] .detail-heading {align-items:center;margin:0}
 #drawer[data-chat] #title {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-#drawer[data-chat] .sheet>:not(.detail-heading,#meta,#askCard),
-#drawer[data-chat]:not([data-approval]) #askCard {display:none}
-#drawer[data-chat] #askCard {margin-top:9px}
-#drawer[data-chat] #progress {display:none}
-#conversation {position:relative;flex:1;min-height:0;margin-left:11px;isolation:isolate}
+#drawer[data-chat] .sheet>:not(.detail-heading,#meta) {display:none}
+#chatStage {display:flex;flex:1;min-height:0;flex-direction:column;position:relative;background:var(--bg)}
+#conversation {position:relative;flex:1 1 0;min-height:0;margin-left:11px;isolation:isolate}
 #thread {position:absolute;inset:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;
   padding:14px var(--pad) 16px max(6px,calc(var(--pad) - 11px));user-select:text}
 #thread:focus-visible {outline:1px solid var(--blue);outline-offset:-2px}
@@ -873,8 +874,77 @@ body:has(:is(#sidebarGrip,#drawerGrip).dragging) {user-select:none;cursor:col-re
 #thread .markdown>:last-child {margin-bottom:0}
 #drawer[data-connecting] #conversation:after {content:"";position:absolute;top:0;left:0;
   width:35%;height:2px;background:var(--blue);opacity:.5}
+
+/* Bottom docked approval card & collapsible pill inside #chatStage */
+#approvalDock {
+  flex:0 1 auto;min-height:0;max-height:var(--dock-max-h,52%);
+  display:flex;flex-direction:column;background:var(--bg);
+  padding:6px var(--pad) 10px max(12px,var(--pad))
+}
+.approval-card {
+  display:flex;flex-direction:column;min-height:0;max-height:100%;overflow:hidden;
+  background:var(--card);border-radius:12px;
+  border:1px solid color-mix(in srgb,var(--tone) 34%,var(--line));
+  box-shadow:0 8px 22px #0f172a1a,0 1px 3px #0f172a0e
+}
+.approval-head {
+  flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:8px 12px 4px;font-size:12px
+}
+.approval-badge {display:flex;align-items:center;gap:6px;min-width:0;font-weight:600;color:var(--fg)}
+#approvalTitle {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#approvalMeta {flex:none;font-size:11px;font-weight:500;color:var(--sub)}
+#approvalCollapse {flex:none;border:0;padding:2px 7px;font-size:11.5px;color:var(--sub)}
+#approvalCollapse:hover {color:var(--fg)}
+.approval-body {
+  flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;
+  padding:4px 12px 8px
+}
+#approvalDock #askCard {margin:0;padding:0;border:0;background:transparent}
+#approvalDock #askCard.ask {margin:0;padding:0;border:0;background:transparent}
+#approvalDock #askAuthor,#approvalDock #progress {display:none}
+#approvalDock .decision {margin-top:8px}
+#approvalDock .decision:first-child {margin-top:2px}
+#approvalDock #context:not(:empty) {margin:4px 0 6px}
+#approvalDock #context details {border:1px solid var(--hair);border-radius:8px;padding:6px 9px;background:var(--canvas)}
+#approvalDock #context summary {cursor:pointer;font-size:12px;color:var(--sub)}
+#approvalDock #media:not(:empty) {margin:6px 0}
+#approvalDock .gallery .thumbnail,#approvalDock .gallery .missing {max-height:96px;aspect-ratio:auto;min-height:64px}
+#approvalDock .gallery .thumbnail img {max-height:96px;object-fit:contain}
+/* Scoped styling for optional local React Card renderer without mutating its subtree */
+#approvalDock #nativeCard [data-item-activity-card] {border:0;background:transparent;padding:0;box-shadow:none}
+#approvalDock #nativeCard [data-bot-item-comment-images] .bot-tile {max-height:96px}
+#approvalDock #nativeCard [data-bot-item-comment-images] img {max-height:96px;object-fit:contain}
+.approval-foot {flex:none;display:flex;flex-direction:column}
+#approvalCombinedSlot #combined {padding:8px 12px;border-top:1px solid var(--hair)}
+#approvalHint {
+  padding:5px 12px 7px;font-size:11px;line-height:15px;color:var(--sub);
+  border-top:1px solid var(--hair);background:color-mix(in srgb,var(--canvas) 70%,var(--card))
+}
+.approval-pill {
+  align-self:center;display:inline-flex;align-items:center;gap:7px;max-width:100%;
+  padding:6px 13px;border-radius:999px;background:var(--card);color:var(--fg);
+  border:1.5px solid color-mix(in srgb,var(--tone) 68%,var(--line));
+  box-shadow:0 4px 14px #0f172a16;font-size:12px;font-weight:550;min-height:34px
+}
+.approval-pill:hover {background:var(--hover)}
+#approvalPillText {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.approval-pill-badge {
+  flex:none;font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;
+  background:var(--muted);color:var(--sub)
+}
+.approval-pill-badge[data-tone=warn] {background:color-mix(in srgb,#f59e0b 16%,var(--bg));color:color-mix(in srgb,#d97706 68%,var(--fg))}
+.approval-pill-badge[data-tone=error] {background:color-mix(in srgb,#ef4444 15%,var(--bg));color:color-mix(in srgb,#dc2626 74%,var(--fg))}
+.approval-pill-badge[data-tone=info] {background:var(--selection);color:var(--blue)}
+.approval-expand {flex:none;color:var(--link);font-weight:600;font-size:11.5px}
+
+@media (max-width:555px) {
+  #approvalDock {padding:6px 10px 8px}
+  .approval-head {padding:7px 10px 3px}
+  .approval-body {padding:4px 10px 8px}
+}
 @media (max-height:480px) {
-  #drawer[data-chat] .sheet {max-height:24%;padding-block:5px}
+  #drawer[data-chat] .sheet {padding-block:5px}
   #drawer[data-chat] #title {-webkit-line-clamp:1}
   #drawer[data-chat] #meta {display:none}
 }
