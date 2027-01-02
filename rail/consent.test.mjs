@@ -4,6 +4,19 @@ import {railController} from './lifecycle.mjs'
 import {standardTarget,navigate} from '../actions.mjs'
 import {setImmediate as settle} from 'node:timers/promises'
 
+const EV1='1'.repeat(32)
+const EV2='2'.repeat(32)
+const EV3='3'.repeat(32)
+
+function confirmedRevoke(gen=2,extra={}) {
+  return {
+    scope:'revoked',active:false,state:'recorded-installed',generation:gen,lastRevokedGeneration:gen,
+    consentPersisted:true,activeInstallClosed:true,
+    revocationReceipt:{status:'confirmed',revokedGeneration:gen,ledgerClosed:true},
+    ...extra
+  }
+}
+
 test('独立客户端无法审计活动栏时，任务列表仍能传输完整的 JSON 状态',async t=>{
   const rail=railController(async ()=>{throw Error('different_host')})
   t.after(()=>rail.dispose())
@@ -19,7 +32,8 @@ test('首次启动后台安装，无需打开设置或模拟点击，完成后�
   let complete,stamp='326'
   const initial={scope:'revoked',state:'factory',version:'1.4.326',hash:'A',
     appAsarHash:'asar',qualified:true,installDefault:true}
-  const installed={...initial,scope:'auto-heal-mac',active:true,hash:'B',installDefault:false}
+  const installed={...initial,scope:'auto-heal-mac',state:'recorded-installed',active:true,hash:'B',
+    installDefault:false,installEventId:EV1,commitTxId:EV1,consentPersisted:true}
   const rail=railController(async (mode,hash,options)=>{
     calls.push({mode,hash,options})
     if(mode==='audit') return initial
@@ -42,16 +56,17 @@ test('运行中换包只在新版本通过协调检查后恢复一次，撤销�
   t.mock.timers.enable({apis:['setInterval']})
   const calls=[]
   let stamp='324'
-  const initial={scope:'auto-heal-mac',version:'1.4.324',hash:'A',qualified:true,active:true}
+  const initial={scope:'auto-heal-mac',state:'recorded-installed',version:'1.4.324',hash:'A',
+    qualified:true,active:true,generation:1,lastRevokedGeneration:0,consentPersisted:true,installEventId:EV1}
   const rail=railController(async (mode,hash,options)=>{
     calls.push(mode)
-    if(mode==='revoke') return {scope:'revoked',active:false}
+    if(mode==='revoke') return confirmedRevoke(2)
     if(mode==='auto') {
       assert.equal(hash,'B')
       assert.equal(options.version,'1.4.326')
-      return {...initial,version:options.version,hash:'C'}
+      return {...initial,version:options.version,hash:'C',installEventId:EV2,commitTxId:EV2}
     }
-    if(stamp==='326') return {...initial,active:false,version:'1.4.326',hash:'B',forward:true}
+    if(stamp==='326') return {...initial,active:false,state:'factory',version:'1.4.326',hash:'B',forward:true}
     return initial
   },()=>{},()=>stamp)
   t.after(()=>rail.dispose())
@@ -102,10 +117,10 @@ test('升级检查期间撤销或停用，看板丢弃迟到的恢复结果',asy
   for(const stop of ['dispose','revoke']) {
     let finish,stamp='324'
     const calls=[]
-    const grant={scope:'auto-heal-mac',qualified:true,hash:'A'}
+    const grant={scope:'auto-heal-mac',qualified:true,hash:'A',generation:1,lastRevokedGeneration:0,consentPersisted:true}
     const rail=railController(async mode=>{
       calls.push(mode)
-      if(mode==='revoke') return {scope:'revoked',active:false}
+      if(mode==='revoke') return confirmedRevoke(2)
       if(stamp==='326') return new Promise(resolve=>{finish=resolve})
       return grant
     },()=>{},()=>stamp)
@@ -147,14 +162,19 @@ test('a click can change one exact build once and can be undone',async()=>{
   const calls = []
   const rail = railController(async (mode,hash)=>{
     calls.push([mode,hash])
-    return mode==='enable'?{state:'present',hash:'B'}:{state:'available',hash:'A'}
+    if (mode==='audit') return {state:'factory',hash:'A',qualified:true,active:false}
+    if (mode==='enable') return {state:'recorded-installed',active:true,qualified:true,hash:'B',
+      installEventId:EV1,commitTxId:EV1,consentPersisted:true}
+    return {state:'factory',active:false,hash:'A',fileOutcome:'reverted'}
   })
   const confirm = {action:'enable',hash:'A',confirm:true}
   const results = await Promise.allSettled([rail.change(confirm),rail.change(confirm)])
   assert.equal(results.filter(r=>r.status==='fulfilled').length,1)
+  assert.equal(results.find(r=>r.status==='fulfilled').value.outcome,'ok')
   await assert.rejects(rail.change(confirm))
   assert.equal((await rail.status()).active,true)
-  await rail.change({action:'revert',hash:'B',confirm:true})
+  const undone=await rail.change({action:'revert',hash:'B',confirm:true})
+  assert.equal(undone.outcome,'ok')
   assert.equal((await rail.status()).active,false)
   assert.deepEqual(calls,[['audit',undefined],['enable','A'],['revert','B']])
 })
@@ -178,15 +198,16 @@ test('首次安装遇到授权落盘延迟会复查，撤销或停用后不会�
   t.mock.timers.enable({apis:['setTimeout']})
   for(const stop of ['resume','revoke','dispose','cancel','permanent','disabled','busy']) {
     let attempts=0
-    const base={state:'factory',installDefault:true,hash:'abc'}
+    const base={state:'factory',installDefault:true,hash:'abc',qualified:true}
     const rail=railController(async mode=>{
       if(mode==='audit') return stop==='disabled' && attempts ? {disabled:true} : base
-      if(mode==='revoke') return {scope:'revoked'}
+      if(mode==='revoke') return confirmedRevoke(1)
       assert.equal(mode,'install-default')
       attempts++
       if(attempts===1 || stop==='busy')
         return {...base,error:true,reason:'profile conflict',permanent:stop==='permanent'}
-      return {active:true}
+      return {active:true,state:'recorded-installed',scope:'auto-heal-mac',qualified:true,hash:'def',
+        installEventId:EV1,commitTxId:EV1,consentPersisted:true}
     })
     await rail.status()
     await settle()
@@ -211,13 +232,15 @@ test('combined action requires current consent, qualification and build, and run
   const rail=railController(async (mode,hash,options)=>{
     if(mode==='audit') return {state:'factory',qualified:true,hash:'A',version:'1.4.326',appAsarHash:'asar',generation:2}
     calls.push({mode,hash,options})
-    return {active:true,scope:'auto-heal-mac',hash:'B',generation:3}
+    return {active:true,state:'recorded-installed',scope:'auto-heal-mac',qualified:true,hash:'B',
+      generation:3,installEventId:EV1,commitTxId:EV1,consentPersisted:true}
   })
   const input={action:'enable-auto',hash:'A',generation:2,confirm:true,clearDisabled:true}
   for(const patch of [{confirm:false},{generation:1},{generation:undefined},{hash:'B'}])
     await assert.rejects(rail.change({...input,...patch}))
   const results=await Promise.allSettled([rail.change(input),rail.change(input)])
   assert.equal(results.filter(r=>r.status==='fulfilled').length,1)
+  assert.equal(results.find(r=>r.status==='fulfilled').value.outcome,'ok')
   assert.deepEqual(calls,[{mode:'enable-auto',hash:'A',options:{...input,version:'1.4.326',appAsarHash:'asar'}}])
   assert.equal((await rail.status()).scope,'auto-heal-mac')
   const unsupported=railController(async()=>({state:'factory',qualified:false,hash:'A',generation:2}))
@@ -226,17 +249,19 @@ test('combined action requires current consent, qualification and build, and run
 
 test('same-build bridge updates need an explicit fresh click and keep recovery unchanged',async()=>{
   const calls=[]
-  const status={active:true,capabilities:{navigationBridge:true},qualified:true,
-    generation:2,version:'1.4.326',appAsarHash:'asar',hash:'A'}
+  const status={active:true,state:'recorded-installed',capabilities:{navigationBridge:true},qualified:true,
+    generation:2,version:'1.4.326',appAsarHash:'asar',hash:'A',installEventId:EV1,consentPersisted:true}
   const input={action:'upgrade',confirm:true,generation:2,hash:'A'}
   const rail=railController(async (mode,hash,options)=>{
     if (mode==='audit') return status
     calls.push({mode,hash,options})
-    return {...status,capabilities:{...status.capabilities,ownerWindow:true,nativePicker:true,readSync:true}}
+    return {...status,installEventId:EV2,commitTxId:EV2,
+      capabilities:{...status.capabilities,ownerWindow:true,nativePicker:true,readSync:true}}
   })
   for (const patch of [{generation:1},{hash:'stale'},{confirm:false}])
     await assert.rejects(rail.change({...input,...patch}))
-  await rail.change({...input,clearDisabled:true})
+  const res=await rail.change({...input,clearDisabled:true})
+  assert.equal(res.outcome,'ok')
   await assert.rejects(rail.change(input))
   for (const patch of [{active:false},{disabled:true},{qualified:false},{capabilities:{}},
     {capabilities:{navigationBridge:true,ownerWindow:true,nativePicker:false,readSync:false,readSyncReason:'contract_mismatch'}}]) {
@@ -258,6 +283,8 @@ test('startup restores only an authorized, compatible forward upgrade',async()=>
     const calls=[]
     const rail=railController(async mode=>{
       calls.push(mode)
+      if (mode==='auto') return {scope,state:'recorded-installed',active:true,hash:'y',qualified:true,
+        installEventId:EV1,commitTxId:EV1,consentPersisted:true}
       return {scope,state:'factory',hash:'x',forward:true,qualified:true,...extra}
     })
     await rail.status()
@@ -269,35 +296,37 @@ test('upgrading a verified earlier bridge is explicit and preserves recovery pre
   for(const scope of ['revoked','auto-heal-mac']) {
     const calls=[]
     const prior={active:true,state:'recorded-installed',scope,qualified:true,hash:'A',version:'1.4.324',
-      capabilities:{navigationBridge:true},generation:2}
+      capabilities:{navigationBridge:true},generation:2,installEventId:EV1,consentPersisted:true}
     const rail=railController(async(mode,hash,opts)=>{
       if(mode==='audit'||mode==='coordinate')return prior
       calls.push(mode)
       assert.equal(hash,'A')
       assert.equal(opts.clearDisabled,undefined)
-      return {...prior,hash:'B',capabilities:{navigationBridge:true,ownerWindow:true}}
+      return {...prior,hash:'B',installEventId:EV2,commitTxId:EV2,
+        capabilities:{navigationBridge:true,ownerWindow:true}}
     })
     await rail.status()
     const upgrade={action:'upgrade',confirm:true,hash:'A',generation:2}
     for(const patch of [{generation:1},{hash:'wrong'},{action:'enable-auto'},{confirm:false}])
       await assert.rejects(rail.change({...upgrade,...patch}))
     assert.deepEqual(calls,[])
-    await rail.change(upgrade)
+    const up=await rail.change(upgrade)
+    assert.equal(up.outcome,'ok')
     assert.deepEqual(calls,['enable'])
     assert.equal((await rail.status()).scope,scope)
     await assert.rejects(rail.change({...upgrade,hash:'B'}))
   }
 })
 
-test('disable-auto stops 60s polling while keeping active install and metaBusy separated from busy',async t=>{
+test('disable-auto stops 60s polling while keeping active install and metaBusy separated from busy (Item 13)',async t=>{
   t.mock.timers.enable({apis:['setInterval']})
-  const seen=[]
   const calls=[]
   let stamp='329'
   const gate=Promise.withResolvers()
+  const savingSeen=Promise.withResolvers()
   const base={scope:'auto-heal-mac',state:'recorded-installed',version:'1.4.329',hash:'H',
     appAsarHash:'asar',qualified:true,active:true,generation:3,lastRevokedGeneration:0,
-    consentPersisted:true,bridgeGen:'0123456789ab',installEventId:'e'.repeat(32)}
+    consentPersisted:true,bridgeGen:'0123456789ab',installEventId:EV1}
   const rail=railController(async(mode,hash,opts)=>{
     calls.push({mode,hash,opts})
     if (mode==='audit' || mode==='coordinate') return base
@@ -306,15 +335,17 @@ test('disable-auto stops 60s polling while keeping active install and metaBusy s
       return {...base,scope:'revoked',generation:4}
     }
     return base
-  },s=>seen.push(s),()=>stamp)
+  },s=>{
+    if (s.stage==='saving' && s.metaBusy) savingSeen.resolve(s)
+  },()=>stamp)
   t.after(()=>rail.dispose())
   await rail.status()
-  // Wrong generation, boolean generation, missing confirm rejected.
   for (const bad of [{action:'disable-auto',confirm:true,generation:2},{action:'disable-auto',confirm:true,generation:true},
     {action:'disable-auto',confirm:false,generation:3}])
     await assert.rejects(rail.change(bad))
   const pending=rail.change({action:'disable-auto',confirm:true,generation:3})
-  const mid=seen.at(-1)
+  // Item 13: Wait for actual notify(saving) snapshot before asserting metaBusy vs busy!
+  const mid=await savingSeen.promise
   assert.equal(mid.metaBusy,true)
   assert.equal(mid.busy,false)
   assert.equal(mid.cancellable,false)
@@ -328,7 +359,6 @@ test('disable-auto stops 60s polling while keeping active install and metaBusy s
   assert.equal(done.active,true)
   assert.equal(done.generation,4)
   assert(done.seq>mid.seq)
-  // Advancing stamp & 60s timer must NOT trigger coordinate or auto.
   const countBefore=calls.length
   stamp='330'
   t.mock.timers.tick(120000)
@@ -336,18 +366,24 @@ test('disable-auto stops 60s polling while keeping active install and metaBusy s
   assert.equal(calls.length,countBefore)
 })
 
-test('cancel binds controllerId and targetActionId, and grant/disable-auto do not clear build failures',async t=>{
+test('cancel binds controllerId+targetActionId, and neither grant nor disable-auto clears build failures (Item 07 & 14)',async t=>{
   let gate=Promise.withResolvers()
-  const base={scope:'revoked',state:'factory',version:'1.4.329',hash:'H',appAsarHash:'asar',
+  let state={scope:'revoked',state:'factory',version:'1.4.329',hash:'H',appAsarHash:'asar',
     qualified:true,active:false,generation:1,lastRevokedGeneration:0,consentPersisted:true}
-  let state={...base}
   const rail=railController(async(mode)=>{
     if (mode==='audit') return state
     if (mode==='enable-once') {
       await gate.promise
-      return {...state,error:true,failurePhase:'preflight',reason:'preflight: shape mismatch',permanent:true}
+      return {...state,error:true,failurePhase:'preflight',buildFailure:true,reason:'preflight: shape mismatch',permanent:true}
     }
-    if (mode==='grant') return {...state,scope:'auto-heal-mac',generation:2}
+    if (mode==='grant') {
+      state={...state,scope:'auto-heal-mac',generation:state.generation+1,consentPersisted:true}
+      return state
+    }
+    if (mode==='disable-auto') {
+      state={...state,scope:'revoked',generation:state.generation+1,consentPersisted:true}
+      return state
+    }
     if (mode==='retry') return state
     return state
   })
@@ -356,16 +392,225 @@ test('cancel binds controllerId and targetActionId, and grant/disable-auto do no
   const run=rail.change({action:'enable-once',confirm:true,hash:'H',generation:1,clearDisabled:true})
   const cur=await rail.status()
   assert.equal(cur.cancellable,true)
-  await assert.rejects(rail.change({action:'cancel',targetActionId:cur.actionId+99,controllerId:cur.controllerId}))
-  await assert.rejects(rail.change({action:'cancel',targetActionId:cur.actionId,controllerId:'wrong-controller'}))
+  // Item 07: Missing controllerId, wrong controllerId, and wrong targetActionId ALL rejected.
+  await assert.rejects(rail.change({action:'cancel',targetActionId:cur.actionId}),/控制器已重启/)
+  await assert.rejects(rail.change({action:'cancel',targetActionId:cur.actionId,controllerId:'wrong-controller'}),/控制器已重启/)
+  await assert.rejects(rail.change({action:'cancel',targetActionId:cur.actionId+99,controllerId:cur.controllerId}),/目标任务已结束/)
   gate.resolve()
   const failed=await run
   assert.equal(failed.outcome,'error')
   assert.equal((await rail.status()).backoff,true)
   assert.equal((await rail.status()).backoffSource,'memory')
-  // Grant does NOT clear build failure cache; explicit retry DOES.
-  await rail.change({action:'grant',confirm:true,hash:'H',generation:1})
+  // Item 14: Test BOTH grant AND disable-auto with real state updates — NEITHER clears build failures!
+  const granted=await rail.change({action:'grant',confirm:true,hash:'H',generation:1})
+  assert.equal(granted.outcome,'ok')
+  assert.equal(granted.scope,'auto-heal-mac')
   assert.equal((await rail.status()).backoff,true)
-  await rail.change({action:'retry'})
+  const disabled=await rail.change({action:'disable-auto',confirm:true,generation:2})
+  assert.equal(disabled.outcome,'ok')
+  assert.equal(disabled.scope,'revoked')
+  assert.equal((await rail.status()).backoff,true)
+  // Explicit retry clears the failure key.
+  const retried=await rail.change({action:'retry'})
+  assert.equal(retried.outcome,'ok')
   assert.equal((await rail.status()).backoff,undefined)
+})
+
+test('Item 04: strict computeOutcome rejects missing commitTxId, mismatched event, empty revert, and unverified revoke',async t=>{
+  // 1) Enable missing commitTxId or mismatched installEventId -> error
+  for (const reply of [
+    {active:true,state:'recorded-installed',qualified:true,hash:'B',installEventId:EV1,consentPersisted:true},
+    {active:true,state:'recorded-installed',qualified:true,hash:'B',installEventId:EV1,commitTxId:EV2,consentPersisted:true},
+    {active:true,state:'recorded-installed',qualified:false,hash:'B',installEventId:EV1,commitTxId:EV1,consentPersisted:true}
+  ]) {
+    const rail=railController(async mode=>{
+      if (mode==='audit') return {state:'factory',hash:'A',qualified:true,active:false}
+      return reply
+    })
+    t.after(()=>rail.dispose())
+    const res=await rail.change({action:'enable',hash:'A',confirm:true})
+    assert.equal(res.outcome,'error')
+    assert.equal(res.changed,false)
+  }
+  // 2) Revert returning {} -> error
+  const revRail=railController(async mode=>{
+    if (mode==='audit') return {state:'recorded-installed',hash:'B',active:true}
+    return {}
+  })
+  t.after(()=>revRail.dispose())
+  const revRes=await revRail.change({action:'revert',hash:'B',confirm:true})
+  assert.equal(revRes.outcome,'error')
+  // 3) Revoke without explicit revocationReceipt (even if R advanced externally!) -> unknown & error!
+  const unverifiedRevoke=railController(async mode=>{
+    if (mode==='audit') return {state:'recorded-installed',hash:'B',active:true,scope:'auto-heal-mac',generation:3,lastRevokedGeneration:1}
+    return {state:'recorded-installed',hash:'B',active:false,scope:'revoked',generation:4,lastRevokedGeneration:4}
+  })
+  t.after(()=>unverifiedRevoke.dispose())
+  const rRes=await unverifiedRevoke.change({action:'revoke',confirm:true})
+  assert.equal(rRes.revocationReceipt.status,'unknown')
+  assert.equal(rRes.outcome,'error')
+})
+
+test('Item 05: preemption waits for exit and discards late fallback audit from superseded op',async t=>{
+  t.mock.timers.enable({apis:['setInterval']})
+  const exitGate=Promise.withResolvers()
+  const auditGate=Promise.withResolvers()
+  const enteredFallback=Promise.withResolvers()
+  let audits=0
+  const base={scope:'auto-heal-mac',state:'factory',version:'1.4.329',hash:'H',appAsarHash:'asar',
+    qualified:true,active:false,generation:2,lastRevokedGeneration:0,consentPersisted:true}
+  const rail=railController(async(mode,hash,opts,job)=>{
+    if (mode==='audit') {
+      audits++
+      if (audits===1) return base
+      enteredFallback.resolve()
+      return auditGate.promise
+    }
+    if (mode==='coordinate') return {...base,forward:false}
+    if (mode==='enable-once') {
+      job.exitPromise=exitGate.promise
+      // Child exits first with no JSON -> runOp enters settleAction -> fallback execute('audit').
+      exitGate.resolve()
+      throw Error('Invalid diagnostics')
+    }
+    if (mode==='revoke') return confirmedRevoke(3,{state:'factory'})
+    return base
+  })
+  t.after(()=>rail.dispose())
+  await rail.status()
+  const slowEnable=rail.change({action:'enable-once',confirm:true,hash:'H',generation:2,clearDisabled:true})
+  await enteredFallback.promise
+  // Preempt while old op is waiting in fallback audit; preemption waits for prior settlement to retire.
+  const revPromise=rail.change({action:'revoke',confirm:true})
+  await settle()
+  // Now resolve the stale fallback audit with old active+auto snapshot -> MUST be discarded!
+  auditGate.resolve({...base,active:true,scope:'auto-heal-mac',state:'recorded-installed',generation:2})
+  const rev=await revPromise
+  await slowEnable
+  await settle()
+  assert.equal(rev.outcome,'ok')
+  assert.equal(rev.scope,'revoked')
+  const after=await rail.status()
+  assert.equal(after.scope,'revoked')
+  assert.equal(after.active,false)
+  assert.equal(after.generation,3)
+})
+
+test('Item 06: timed-out non-cancellable op holds exclusive childExit guard across 60s ticks, waits on revoke, and re-audits on real exit',async t=>{
+  t.mock.timers.enable({apis:['setInterval']})
+  const exitGate=Promise.withResolvers()
+  const reaudited=Promise.withResolvers()
+  const calls=[]
+  let stamp='329',exited=false
+  const base={scope:'auto-heal-mac',state:'recorded-installed',version:'1.4.329',hash:'H',appAsarHash:'asar',
+    qualified:true,active:true,generation:3,lastRevokedGeneration:0,consentPersisted:true,installEventId:EV1}
+  const rail=railController(async(mode,hash,opts,job)=>{
+    calls.push(mode)
+    if (mode==='audit') {
+      if (exited) {
+        const res={...base,scope:'revoked',generation:4}
+        reaudited.resolve(res)
+        return res
+      }
+      return base
+    }
+    if (mode==='coordinate') return {...base,forward:false}
+    if (mode==='disable-auto') {
+      job.exitPromise=exitGate.promise
+      job.timedOut=true
+      throw Error('timeout')
+    }
+    return base
+  },()=>{},()=>stamp)
+  t.after(()=>rail.dispose())
+  await rail.status()
+  const timed=await rail.change({action:'disable-auto',confirm:true,generation:3})
+  assert.equal(timed.outcome,'error')
+  // While childExit is still pending, 60s tick and ordinary change MUST be blocked!
+  const beforeTick=calls.length
+  stamp='330'
+  t.mock.timers.tick(120000)
+  await settle()
+  assert.equal(calls.length,beforeTick)
+  await assert.rejects(rail.change({action:'retry'}),/操作正在进行中/)
+  // Once child actually exits, controller automatically re-audits and unlocks.
+  exited=true
+  exitGate.resolve()
+  await reaudited.promise
+  await settle()
+  const after=await rail.status()
+  assert.equal(after.scope,'revoked')
+  assert.equal(after.generation,4)
+  const r=await rail.change({action:'retry'})
+  assert.equal(r.outcome,'ok')
+
+  // Part 2: Preempting revoke MUST wait for hung child exit before launching revoke (and reject duplicate revoke).
+  const exitGate2=Promise.withResolvers()
+  const calls2=[]
+  const rail2=railController(async(mode,hash,opts,job)=>{
+    calls2.push(mode)
+    if (mode==='audit') return base
+    if (mode==='coordinate') return {...base,forward:false}
+    if (mode==='disable-auto') {
+      job.exitPromise=exitGate2.promise
+      job.timedOut=true
+      throw Error('timeout')
+    }
+    if (mode==='revoke') return confirmedRevoke(4)
+    return base
+  })
+  t.after(()=>rail2.dispose())
+  await rail2.status()
+  await rail2.change({action:'disable-auto',confirm:true,generation:3})
+  const rev1=rail2.change({action:'revoke',confirm:true})
+  await assert.rejects(rail2.change({action:'revoke',confirm:true}),/已有撤销操作正在进行/)
+  await settle()
+  assert.ok(!calls2.includes('revoke'))
+  exitGate2.resolve()
+  const revDone=await rev1
+  assert.equal(revDone.outcome,'ok')
+  assert.ok(calls2.includes('revoke'))
+})
+
+test('Item 09: non-build errors never write backoff; active upgrade failure overlays memory backoff and blocks coordinate',async t=>{
+  t.mock.timers.enable({apis:['setInterval']})
+  const calls=[]
+  let stamp='329'
+  const base={scope:'auto-heal-mac',state:'recorded-installed',version:'1.4.329',hash:'H',appAsarHash:'asar',
+    qualified:true,active:true,generation:3,lastRevokedGeneration:0,consentPersisted:true,installEventId:EV1,
+    capabilities:{navigationBridge:true}}
+  let nextErr=null
+  const rail=railController(async mode=>{
+    calls.push(mode)
+    if (mode==='audit') return base
+    if (mode==='coordinate') return {...base,forward:true}
+    if (mode==='enable') return nextErr
+    return base
+  },()=>{},()=>stamp)
+  t.after(()=>rail.dispose())
+  await rail.status()
+  // 1) Non-build errors (build changed, profile conflict, IPC) MUST NOT set backoff!
+  for (const errObj of [
+    {...base,error:true,failurePhase:'preflight',buildFailure:false,reason:'build changed'},
+    {...base,error:true,reason:'profile conflict'},
+    {...base,error:true,reason:'IPC closed'}
+  ]) {
+    nextErr=errObj
+    const res=await rail.change({action:'upgrade',confirm:true,hash:'H',generation:3})
+    assert.equal(res.outcome,'error')
+    assert.equal((await rail.status()).backoff,undefined)
+  }
+  // 2) Confirmed build failure on ACTIVE upgrade overlays memory backoff on active state & blocks coordinate auto!
+  nextErr={...base,error:true,failurePhase:'preflight',buildFailure:true,reason:'preflight: shape mismatch',permanent:true}
+  const fail=await rail.change({action:'upgrade',confirm:true,hash:'H',generation:3})
+  assert.equal(fail.outcome,'error')
+  const st=await rail.status()
+  assert.equal(st.active,true)
+  assert.equal(st.backoff,true)
+  assert.equal(st.backoffSource,'memory')
+  await assert.rejects(rail.change({action:'upgrade',confirm:true,hash:'H',generation:3}))
+  stamp='330'
+  t.mock.timers.tick(60000)
+  await settle()
+  assert.ok(!calls.includes('auto'))
 })

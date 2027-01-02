@@ -341,5 +341,6 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{}) {
       item.issue=code
       draw()
     },
+    ready:()=>!!item?.ready,
     native:()=>!!(item?.ready || item?.pending),readOnly:()=>!!item?.readOnly}
 }

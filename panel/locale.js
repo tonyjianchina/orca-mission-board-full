@@ -327,7 +327,14 @@ const messages = {
   "当前窗口未找到原会话标签页": "Chat tab not found in this window.",
   "原会话已删除或无法恢复": "Chat removed or unavailable.",
   "正在打开会话，请稍候": "Opening a chat. Please wait.",
-  "窗口或工作区已切换，已停止跳转": "Navigation cancelled after switching windows or workspaces."
+  "窗口或工作区已切换，已停止跳转": "Navigation cancelled after switching windows or workspaces.",
+  "活动栏状态已变化，请刷新": "Activity bar state changed. Check again.",
+  "控制器已重启": "Controller restarted. Check again.",
+  "取消请求缺少目标动作标识": "Cancel request is missing the target action ID.",
+  "当前阶段不可取消": "This stage cannot be cancelled.",
+  "目标任务已结束或已变更": "The target task already finished or changed.",
+  "操作正在进行中，请稍候": "Another operation is already in progress. Please wait.",
+  "已有撤销操作正在进行": "A revoke operation is already in progress."
 }
 
 export function homeChatTitle(owner, useEnglish = english) {

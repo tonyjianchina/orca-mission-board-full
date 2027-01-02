@@ -28,7 +28,7 @@ test('单层左侧入口设置：默认勾选自动恢复一步开启，已开�
     if (input.action==='revoke-revert') return {...initial,generation:4,lastRevokedGeneration:4,outcome:'ok',changed:true,
       revocationReceipt:{status:'confirmed',revokedGeneration:4,ledgerClosed:true}}
     return {...initial,outcome:'ok',changed:true}
-  })
+  },{english:false})
   display(initial)
   assert.equal($('railMore'),null)
   assert.ok($('railOffer').hidden)
@@ -45,7 +45,14 @@ test('单层左侧入口设置：默认勾选自动恢复一步开启，已开�
   assert.deepEqual(calls,[])
   $('railToggle').click()
   await Promise.all([$('railConfirm').onclick(),$('railConfirm').onclick()])
-  assert.deepEqual(calls,[{action:'enable-auto',confirm:true,hash:'A',generation:1,clearDisabled:true}])
+  // Item 03: Interactive enable-auto freezes targetExpect at click time!
+  assert.deepEqual(calls,[{
+    action:'enable-auto',confirm:true,hash:'A',generation:1,clearDisabled:true,
+    targetExpect:{
+      version:'1.4.329',appAsarHash:'ASAR',hash:'A',generation:1,lastRevokedGeneration:1,
+      activeInstallEventId:null,activeInstallClosed:null,lastTxId:null
+    }
+  }])
   $('railToggle').click()
   assert.equal($('railToggle').textContent,'左侧入口已开启')
   assert.equal($('railAutoToggle').checked,true)
@@ -75,7 +82,7 @@ test('已有跳转且可更新模型时，单层直接呈现能力更新按钮�
   const display=railControls(async (name,input)=>{
     calls.push(input)
     return {...state,scope:'auto-heal-mac',generation:4,outcome:'ok',changed:true}
-  })
+  },{english:false})
   display(state)
   $('railToggle').click()
   assert.equal($('railDiag').open,false)
@@ -89,4 +96,20 @@ test('已有跳转且可更新模型时，单层直接呈现能力更新按钮�
   assert.ok(!$('railOffer').hidden)
   assert.equal($('railAutoToggle').checked,true)
   assert.equal($('railDiag').open,false)
+})
+
+test('Item 04: changed=true without explicit outcome=ok never auto-collapses panel',async t=>{
+  const {window}=new JSDOM(readFileSync(new URL('./index.html',import.meta.url),'utf8'))
+  globalThis.document=window.document
+  t.after(()=>{ delete globalThis.document; window.close() })
+  const $=id=>document.getElementById(id)
+  const initial={
+    version:'1.4.329',electron:'45.8.2',hash:'A',appAsarHash:'ASAR',active:false,
+    qualified:true,state:'factory',scope:'revoked',generation:1,lastRevokedGeneration:1,consentPersisted:false
+  }
+  const display=railControls(async ()=>({...initial,active:true,changed:true}),{english:false})
+  display(initial)
+  $('railToggle').click()
+  await $('railConfirm').onclick()
+  assert.ok(!$('railOffer').hidden)
 })

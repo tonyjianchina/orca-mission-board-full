@@ -5,6 +5,7 @@ import {agentHistory,visibleTranscript} from './sources.mjs'
 import {conversation,drawerBridge,fitDetail} from './drawer.mjs'
 import {replyHandler} from './actions.mjs'
 import {completionState} from './read-state.mjs'
+import {railController} from './rail/lifecycle.mjs'
 
 const a='11000000-0000-4000-8000-000000000001'
 const b='11000000-0000-4000-8000-000000000002'
@@ -291,24 +292,89 @@ test('installation replacement, bad feed, pane or host change invalidates an exi
   }
 })
 
-test('metaBusy during grant/disable-auto keeps Window B native chat renewal intact while build busy or revoke invalidates it',async t=>{
-  const h=fixture(t)
-  const panelB={...panel,id:'panel-B'}
-  const d=await h.load(undefined,panelB)
-  const input={ticket:d.ticket,cycle:1,generation}
-  assert.equal(h.exec('drawerPrepare',input,panelB),true)
-  assert.ok(await h.exec('claimDrawer',{...input,phase:'mount'},panelB))
-  // Simulate Window A running grant / disable-auto (metaBusy=true, busy=false).
-  h.status.metaBusy=true
-  h.status.busy=false
-  assert.equal(await h.exec('claimDrawer',{...input,phase:'renew'},panelB),true)
-  h.bridge.authorize(h.board.rows[0],d,panelB)
-  // Contrast: real build busy or revocation immediately invalidates Window B.
-  h.status.metaBusy=false
-  h.status.busy=true
-  assert.equal(await h.exec('claimDrawer',{...input,phase:'renew'},panelB),null)
-  assert.equal(h.events.at(-1).data.phase,'invalid')
-  assert.throws(()=>h.bridge.authorize(h.board.rows[0],d,panelB))
+test('real railController metaBusy during delayed grant/disable-auto keeps Window B native chat renewal intact while revoke invalidates it',async t=>{
+  // Item 13: Real controller + Window B independent valid handshake + full mount->ready->visible->renew->authorize->read!
+  const panelB={id:'editor-B',surface:'editor',contributionId:'wide'}
+  const chatB='9068917c-d93e-4b49-92b6-8eadefcfda99'
+  let gate=null,inFlight=null
+  let backendState={
+    active:true,qualified:true,state:'recorded-installed',version:'1.4.329',hash:'H1',appAsarHash:'ASAR',
+    scope:'auto-heal-mac',generation:3,lastRevokedGeneration:1,consentPersisted:true,
+    bridgeGen:generation,installEventId:'grant-1',activeInstallEventId:'grant-1',activeInstallClosed:false,
+    capabilities:{nativeChatProbe:1,nativeChatEmbed:true,navigationBridge:true,readSync:true}
+  }
+  const rail=railController(async(mode)=>{
+    if (mode==='audit' || mode==='coordinate') return {...backendState}
+    if (mode==='disable-auto') {
+      inFlight.resolve()
+      await gate.promise
+      backendState={...backendState,scope:'revoked',generation:4}
+      return {...backendState}
+    }
+    if (mode==='grant') {
+      inFlight.resolve()
+      await gate.promise
+      backendState={...backendState,scope:'auto-heal-mac',generation:5}
+      return {...backendState}
+    }
+    if (mode==='revoke') {
+      backendState={...backendState,active:false,scope:'revoked',generation:6,lastRevokedGeneration:6,activeInstallClosed:true}
+      return {...backendState,revocationReceipt:{status:'confirmed',revokedGeneration:6,ledgerClosed:true}}
+    }
+    return {...backendState}
+  })
+  t.after(()=>rail.dispose())
+  await rail.status()
+  await rail.windows.update(panelB.id,generation,chatB)
+
+  const rows=[sample(a),sample(b)]
+  const board={rows,at:Date.now(),problems:[]}
+  const handlers={},events=[]
+  const api={panels:{handle:(key,fn)=>handlers[key]=fn,post:(name,data,to)=>events.push({name,data,to})}}
+  const run=async(host,args)=>args[1]==='show'
+    ? {kind:'chat',orcaSessionId:a,places:[{orcaSessionId:a,updatedAt:rows[0].at,...rows[0].conversation}]}
+    : {orcaSessionId:a,entries}
+  const bridge=drawerBridge(api,rail,()=>board,run,()=>true)
+  t.after(()=>bridge.dispose())
+
+  const d=await bridge.load(rows[0],{conversationKey:conversationKey(rows[0])},panelB)
+  assert.ok(d.ticket,'Window B must receive a valid native drawer ticket')
+  const exec=(name,input)=>handlers[name](name==='claimDrawer'?{chat:chatB,...input}:input,{panel:panelB})
+  const token={ticket:d.ticket,cycle:1,generation}
+  assert.equal(exec('drawerPrepare',token),true)
+  assert.ok(await exec('claimDrawer',{...token,phase:'mount'}))
+  assert.equal(exec('drawerSignal',{...token,box}),true)
+  assert.equal(await exec('claimDrawer',{...token,phase:'ready'}),true)
+  assert.equal(await exec('claimDrawer',{...token,phase:'visible'}),true)
+
+  // Window A runs delayed disable-auto -> Window B renewal, navigation, authorize & read survive!
+  gate=Promise.withResolvers(); inFlight=Promise.withResolvers()
+  const pOff=rail.change({action:'disable-auto',confirm:true,generation:3})
+  await inFlight.promise
+  const midOff=await rail.status()
+  assert.equal(midOff.metaBusy,true)
+  assert.equal(midOff.busy,false)
+  assert.equal(await exec('claimDrawer',{...token,phase:'renew'}),true)
+  assert.equal(rail.windows.canNavigate(panelB.id,generation),true)
+  bridge.authorize(rows[0],d,panelB)
+  gate.resolve()
+  assert.equal((await pOff).outcome,'ok')
+
+  // Window A runs delayed grant -> Window B renewal & authorize still survive!
+  gate=Promise.withResolvers(); inFlight=Promise.withResolvers()
+  const pOn=rail.change({action:'grant',confirm:true,hash:'H1',generation:4})
+  await inFlight.promise
+  assert.equal((await rail.status()).metaBusy,true)
+  assert.equal(await exec('claimDrawer',{...token,phase:'renew'}),true)
+  bridge.authorize(rows[0],d,panelB)
+  gate.resolve()
+  assert.equal((await pOn).outcome,'ok')
+
+  // Real revoke immediately invalidates Window B renewal & authorization!
+  await rail.change({action:'revoke',confirm:true})
+  assert.equal(await exec('claimDrawer',{...token,phase:'renew'}),null)
+  assert.equal(events.at(-1).data.phase,'invalid')
+  assert.throws(()=>bridge.authorize(rows[0],d,panelB))
 })
 
 test('an item changing chats or live panes cannot inherit an old read at the same timestamp',()=>{

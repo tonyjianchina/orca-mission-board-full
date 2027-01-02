@@ -1276,16 +1276,20 @@ async function probeBridge() {
       !selected.number && selected.canReply && !chat.readOnly() ? detail : null
     const result=await request('probeBridge',{fresh:freshDocument,waitingDrawer:!!waiting})
     freshDocument=false
-    displayReload(result?.reloadEvent,result?.ready)
     const curInstall=board?.rail?.installEventId ?? null
     const curGen=board?.rail?.bridgeGen ?? null
-    if (curInstall===reqInstall && curGen===reqGen) {
-      const drawerReady=waiting ? !!result?.drawerReady : (chat.native() ? true : 'unprobed')
-      displayRail.setWindowState?.({probed:true,ready:!!result?.ready,drawerReady,
-        reloadEvent:result?.reloadEvent ?? null,installEventId:reqInstall,bridgeGen:reqGen,at:Date.now()})
-    } else {
+    // Item 11: Discard the ENTIRE stale response (including all side effects) on install mismatch.
+    if (curInstall!==reqInstall || curGen!==reqGen) {
       displayRail.setWindowState?.(null)
+      return
     }
+    displayReload(result?.reloadEvent,result?.ready)
+    const drawerReady=waiting ? !!result?.drawerReady
+      : chat.ready?.() ? true
+      : !$('railOffer').hidden ? 'paused'
+      : 'unprobed'
+    displayRail.setWindowState?.({probed:true,ready:!!result?.ready,drawerReady,
+      reloadEvent:result?.reloadEvent ?? null,installEventId:reqInstall,bridgeGen:reqGen,at:Date.now()})
     if (result?.ready) chat.resume()
     if (waiting && detail===waiting && result?.drawerReady) {
       waiting.drawerReady=true

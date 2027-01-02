@@ -14,8 +14,8 @@ const plugins = join(homedir(),'Library/Application Support/orca/plugins')
 const META_MODES = new Set(['grant','disable-auto'])
 const NON_CANCELLABLE_MODES = new Set(['revoke','revoke-revert','recover','grant','disable-auto'])
 const BUILD_FAIL_MODES = new Set(['enable','enable-once','enable-auto','upgrade','auto','install-default'])
-const NON_BUILD_REASONS = /^(authorization changed|target changed|retry target changed|target became active|invalid target binding|invalid retryOf|lock-timeout|cancelled|Invalid diagnostics|consent integrity error|manual recovery required|state io error|build changed|preflight-timeout|timeout)/
-const PERMANENT_BUILD_REASON = /analyzer_missing|incompatible rail|shape|binding|budget|ambiguous|AssertionError|MIXED_END|preflight:|explicit restore/
+const NON_BUILD_REASONS = /^(authorization changed|target changed|retry target changed|target became active|invalid target binding|invalid retryOf|lock-timeout|cancelled|Invalid diagnostics|consent integrity error|manual recovery required|state io error|build changed|host changed|profile conflict|continuity unknown|policy changed|preflight-timeout|preflight backoff|timeout|inactive|different_host|Python 3\.9\+ unavailable|runtime or policy changed|disabled-v2|automatic recovery paused|default installation unavailable|bridge upgrade unavailable|confirmation required|IPC)/
+const PERMANENT_BUILD_REASON = /analyzer_missing|incompatible rail|shape|binding|budget|ambiguous|AssertionError|MIXED_END|preflight:|explicit restore|native_chat_unavailable/
 
 export function installationKey(root, directory = plugins) {
   const parent = dirname(root)
@@ -95,9 +95,16 @@ async function runRail(mode,expected,options={},job={}) {
       env:{HOME:homedir(),PATH:'/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin'}},(err,out)=>{
       clearTimeout(timer)
       exited.resolve()
-      try { finish(resolve,parseRail(out)) }
-      catch {
-        const msg=job.userCancelled?'cancelled':job.timedOut?(NON_CANCELLABLE_MODES.has(mode)?'timeout':'preflight-timeout'):err?.message||'Invalid diagnostics'
+      try {
+        const parsed=parseRail(out)
+        // Item 04: Non-zero exit without explicit error flag MUST never be treated as success.
+        if (err && !parsed.error) {
+          finish(resolve,{...parsed,error:true,reason:parsed.reason || err.message || 'non-zero exit'})
+        } else {
+          finish(resolve,parsed)
+        }
+      } catch {
+        const msg=job.userCancelled?'cancelled':job.timedOut?(NON_CANCELLABLE_MODES.has(mode)||job.committing?'timeout':'preflight-timeout'):err?.message||'Invalid diagnostics'
         finish(reject,Error(msg))
       }
     })
@@ -110,15 +117,14 @@ async function runRail(mode,expected,options={},job={}) {
       return true
     }
     job.cancel=job.userCancel
-    // The isolated preflight has its own 60s budget; Python lock waits cap at 10s.
+    // Item 06: Keep watchdog active even during commit (never kills commit, only reports timeout
+    // while exitPromise keeps exclusive slot occupied until child actually exits).
     const timer=setTimeout(()=>{
       job.timedOut=true
       if(!job.committing && !NON_CANCELLABLE_MODES.has(mode)) {
         job.cancelled=true
         child.kill()
       } else {
-        // Never kill an active commit or non-cancellable write; report timeout
-        // while keeping exitPromise pending until the child actually exits.
         finish(reject,Error('timeout'))
       }
     },90000)
@@ -129,7 +135,6 @@ async function runRail(mode,expected,options={},job={}) {
       if(stage==='commit') {
         if(job.cancelled) return
         job.committing=true
-        clearTimeout(timer)
         child.stdin.end(JSON.stringify({panels:job.panels?.()||[]})+'\n')
       }
       job.progress?.(stage)
@@ -313,8 +318,9 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
 
   function fingerprint(s) {return [s.version,s.electron,s.hash,s.appAsarHash].join('/')}
 
+  // Item 09: overlay memory backoff consistently on BOTH inactive and active builds.
   function withMemoryBackoff(info) {
-    if (info.backoff || info.active) return info
+    if (info.backoff) return info
     const rec=failures.get(fingerprint(info))
     if (!rec || rec.until<=Date.now()) return info
     return {...info,backoff:true,backoffSource:'memory',permanent:!!rec.permanent,reason:info.reason||rec.reason}
@@ -375,29 +381,31 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     publish({...current,...patch})
   })
 
+  // Item 04: NEVER fabricate 'confirmed' without explicit receipt from THIS operation.
   function computeRevocation(mode,raw,info,ctx) {
     if (mode!=='revoke' && mode!=='revoke-revert') {
       return Object.freeze({status:'n/a',revokedGeneration:null,ledgerClosed:null})
     }
     if (raw?.revocationReceipt && ['confirmed','not_done','unknown'].includes(raw.revocationReceipt.status)) {
-      return Object.freeze({...raw.revocationReceipt})
+      const rec=raw.revocationReceipt
+      if (rec.status==='confirmed' && info &&
+          (info.scope!=='revoked' || info.active===true || info.consentCorrupt || info.consentIoError ||
+           (Number.isSafeInteger(rec.revokedGeneration) &&
+            (info.generation!==rec.revokedGeneration || info.lastRevokedGeneration!==rec.revokedGeneration)) ||
+           info.activeInstallClosed===false)) {
+        return Object.freeze({...rec,status:'unknown',superseded:true})
+      }
+      return Object.freeze({...rec})
     }
-    if (!info || info.consentIoError || info.consentCorrupt || info.state==='needs-diagnostic') {
-      return Object.freeze({status:'unknown',revokedGeneration:null,ledgerClosed:null})
-    }
-    const revGen=info.lastRevokedGeneration
-    if (info.scope==='revoked' && !info.active && Number.isSafeInteger(revGen) &&
-        (ctx.beforeRevokedGeneration==null || revGen>ctx.beforeRevokedGeneration) &&
-        info.activeInstallClosed!==false) {
-      return Object.freeze({status:'confirmed',revokedGeneration:revGen,ledgerClosed:true})
-    }
-    if (info.scope==='auto-heal-mac' || info.active ||
-        (ctx.beforeRevokedGeneration!=null && revGen===ctx.beforeRevokedGeneration)) {
+    if (info && !info.consentIoError && !info.consentCorrupt && info.state!=='needs-diagnostic' &&
+        (info.scope==='auto-heal-mac' || info.active===true) &&
+        ctx.beforeRevokedGeneration!=null && info.lastRevokedGeneration===ctx.beforeRevokedGeneration) {
       return Object.freeze({status:'not_done',revokedGeneration:null,ledgerClosed:false})
     }
     return Object.freeze({status:'unknown',revokedGeneration:null,ledgerClosed:null})
   }
 
+  // Item 04: Strict per-action business success whitelist (no weak-stub `rich` bypass).
   function computeOutcome(mode,raw,err,info,revocation,ctx) {
     if (ctx.cancelled) return 'cancelled'
     if (info.transaction==='conflict-manual-recovery' || info.recovery==='conflict-manual-recovery') return 'conflict'
@@ -405,49 +413,47 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     if (info.recovery==='rolled-back') return 'rolled_back'
     if (info.error || err || info.consentIoError) return 'error'
     if (info.consentCorrupt && mode!=='revoke') return 'error'
-    // Strict per-action whitelist (B3). Detect whether audit fields are populated
-    // (real restore.py always sets state/consentPersisted) while staying compatible
-    // with minimal mock executors in unit tests.
-    const rich = typeof info.consentPersisted==='boolean'
     if (BUILD_FAIL_MODES.has(mode)) {
       const active=info.active ?? info.state==='present'
       if (!active) return 'error'
+      if (info.qualified!==true) return 'error'
       if (info.reason==='dependency changed') return 'error'
       if (['corrupted-or-third-party','needs-diagnostic'].includes(info.state)) return 'error'
-      if (rich) {
-        if (info.qualified!==true) return 'error'
-        if (typeof info.installEventId!=='string' || !info.installEventId) return 'error'
-        if (raw?.commitTxId && info.installEventId!==raw.commitTxId) return 'error'
-        if ((mode==='enable-auto' || mode==='install-default') && (info.scope!=='auto-heal-mac' || info.pausedReason)) return 'error'
-        if (mode==='enable-once' && (info.scope!=='revoked' || info.consentPersisted!==true)) return 'error'
-      }
+      if (typeof raw?.commitTxId!=='string' || !raw.commitTxId) return 'error'
+      if (typeof info.installEventId!=='string' || info.installEventId!==raw.commitTxId) return 'error'
+      if ((mode==='enable-auto' || mode==='install-default') && (info.scope!=='auto-heal-mac' || info.pausedReason)) return 'error'
+      if (mode==='enable-once' && (info.scope!=='revoked' || info.consentPersisted!==true)) return 'error'
       return 'ok'
     }
     if (mode==='grant') {
       if (info.scope!=='auto-heal-mac' || info.pausedReason || info.consentCorrupt || info.consentIoError) return 'error'
-      if (rich && (!Number.isSafeInteger(info.generation) || (ctx.beforeGeneration!=null && info.generation<=ctx.beforeGeneration))) return 'error'
+      if (info.consentPersisted!==true) return 'error'
+      if (!Number.isSafeInteger(info.generation) || (ctx.beforeGeneration!=null && info.generation<=ctx.beforeGeneration)) return 'error'
       return 'ok'
     }
     if (mode==='disable-auto') {
       if (info.scope!=='revoked' || info.consentCorrupt || info.consentIoError) return 'error'
-      if (rich && (!Number.isSafeInteger(info.generation) ||
-          (ctx.beforeScope==='auto-heal-mac' && ctx.beforeGeneration!=null && info.generation<=ctx.beforeGeneration))) return 'error'
+      if (!Number.isSafeInteger(info.generation)) return 'error'
+      if (ctx.beforeScope==='auto-heal-mac' && ctx.beforeGeneration!=null && info.generation<=ctx.beforeGeneration) return 'error'
       return 'ok'
     }
     if (mode==='revert' || mode==='retry-revert') {
       if (info.active) return 'error'
-      if (rich && (!['factory','grouped-base'].includes(info.state) || info.activeInstallEventId!=null)) return 'error'
+      if (!['factory','grouped-base'].includes(info.state)) return 'error'
+      if (info.activeInstallEventId!=null && info.activeInstallClosed!==true) return 'error'
+      if (raw?.fileOutcome && raw.fileOutcome!=='reverted') return 'error'
       return 'ok'
     }
     if (mode==='revoke') {
       if (info.active || info.scope!=='revoked') return 'error'
-      if (rich && (revocation.status!=='confirmed' || revocation.ledgerClosed!==true)) return 'error'
+      if (revocation.status!=='confirmed' || revocation.ledgerClosed!==true) return 'error'
       return 'ok'
     }
     if (mode==='revoke-revert') {
       if (info.active || info.scope!=='revoked') return 'error'
-      if (rich && (!['factory','grouped-base'].includes(info.state) || info.activeInstallEventId!=null ||
-          revocation.status!=='confirmed' || revocation.ledgerClosed!==true)) return 'error'
+      if (!['factory','grouped-base'].includes(info.state) ||
+          (info.activeInstallEventId!=null && info.activeInstallClosed!==true)) return 'error'
+      if (revocation.status!=='confirmed' || revocation.ledgerClosed!==true) return 'error'
       return 'ok'
     }
     if (mode==='recover') {
@@ -460,37 +466,45 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     return 'error'
   }
 
-  function computeFileOutcome(mode,info,outcome) {
+  function computeFileOutcome(mode,raw,info,outcome) {
+    if (raw?.fileOutcome) return raw.fileOutcome
     if (outcome==='conflict') return 'conflict'
     if (outcome==='pending') return 'pending'
     if (outcome==='rolled_back') return 'rolled_back'
-    if (info.state==='needs-diagnostic' || info.consentIoError) return 'unverified'
+    if (!raw || info.state==='needs-diagnostic' || info.consentIoError) return 'unverified'
     if (outcome==='ok' && BUILD_FAIL_MODES.has(mode)) return 'installed'
     if (outcome==='ok' && ['revert','retry-revert','revoke-revert'].includes(mode)) return 'reverted'
-    return 'unchanged'
+    return outcome==='error' ? 'unverified' : 'unchanged'
   }
 
-  async function settleAction(mode,raw,err,ctx) {
+  // Item 05: Re-verify op ownership & revision after EVERY await before mutating state/failures/timers.
+  async function settleAction(mode,raw,err,ctx,opRev,op) {
+    const stale=()=>disposed || opRev!==revision || activeOp!==op || preempting
+    if (stale()) return current
     let info=raw
     if (!info || typeof info!=='object') {
       info=await execute('audit').catch(()=>({active:false,scope:current.scope,state:'needs-diagnostic',reason:err?.message||'audit failed'}))
+      if (stale()) return current
     }
     if (err && !info.reason) info={...info,reason:err.message}
     const revocation=computeRevocation(mode,raw,info,ctx)
     const outcome=computeOutcome(mode,raw,err,info,revocation,ctx)
-    const fileOutcome=computeFileOutcome(mode,info,outcome)
+    const fileOutcome=computeFileOutcome(mode,raw,info,outcome)
     const isError=['error','conflict','pending'].includes(outcome)
     const reason=info.reason || (isError ? (err?.message || outcome) : undefined)
-    // Strict failures Map boundary (M3 / Note 3): only build failures on BUILD_FAIL_MODES.
+    if (stale()) return current
+    // Item 09: Strict failures Map boundary — exclusions FIRST, only confirmed build failures recorded.
     if (BUILD_FAIL_MODES.has(mode)) {
       if (outcome==='ok') {
         failures.delete(ctx.key)
       } else if (outcome==='error' && !ctx.cancelled) {
-        const isPreflight=raw?.failurePhase==='preflight' || (reason && PERMANENT_BUILD_REASON.test(reason))
-        const isNonBuild=reason && NON_BUILD_REASONS.test(reason)
-        if (isPreflight || (!isNonBuild && err?.message!=='cancelled')) {
-          const permanent=Boolean(info.permanent || (reason && PERMANENT_BUILD_REASON.test(reason)))
-          failures.set(ctx.key,{until:permanent?Infinity:Date.now()+60000,permanent,reason:reason||'preflight failed'})
+        const isNonBuild=!reason || NON_BUILD_REASONS.test(reason)
+        const isConfirmedBuild=!isNonBuild && (raw?.buildFailure===true ||
+          (raw?.failurePhase==='preflight' && raw?.buildFailure!==false) ||
+          PERMANENT_BUILD_REASON.test(reason))
+        if (isConfirmedBuild) {
+          const permanent=Boolean(info.permanent || PERMANENT_BUILD_REASON.test(reason))
+          failures.set(ctx.key,{until:permanent?Infinity:Date.now()+60000,permanent,reason})
         }
       }
     } else if (mode==='retry' && outcome==='ok' && !info.manualOnly && !info.consentIoError) {
@@ -506,11 +520,20 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
       revocationReceipt:revocation,
       currentConsent:consentFacts(info),
       fileOutcome,
-      // Only propagate backend-verified retryOf on revoke-revert failure (B2 / Note 5).
+      commitTxId:raw?.commitTxId ?? null,
       retryOf:mode==='revoke-revert' && outcome==='error' ? (raw?.retryOf ?? null) : null,
       installedAtStartup:mode==='install-default' && outcome==='ok' ? true : info.installedAtStartup
     }
     return set(info,extra)
+  }
+
+  async function reauditAfterHungExit() {
+    if (disposed || activeOp || childExit || preempting) return
+    const id=revision
+    const info=await execute('audit').catch(()=>null)
+    if (disposed || id!==revision || activeOp || childExit || preempting || !info) return
+    set(info)
+    notify(current)
   }
 
   function runOp(mode,input={},actionId=++nextActionId,kind='work') {
@@ -565,9 +588,9 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
 
     const execMode=mode==='retry-revert'?'revert':mode
     const execOptions=mode==='retry-revert'
-      ? {...input,retryRevert:true,version:current.version,appAsarHash:current.appAsarHash}
-      : {...input,version:current.version,appAsarHash:current.appAsarHash}
-    const expectedHash=(mode==='disable-auto' || mode==='retry' || mode==='recover') ? null : current.hash
+      ? {...input,retryRevert:true,version:input.retryOf?.version ?? current.version,appAsarHash:input.retryOf?.appAsarHash ?? current.appAsarHash}
+      : {...input,version:input.targetExpect?.version ?? current.version,appAsarHash:input.targetExpect?.appAsarHash ?? current.appAsarHash}
+    const expectedHash=(mode==='disable-auto' || mode==='retry' || mode==='recover') ? null : (input.hash ?? current.hash)
 
     op.promise=(async()=>{
       let raw=null,err=null
@@ -577,28 +600,34 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
         err=e
       }
       ctx.cancelled=Boolean(op.cancelledByUser || task.userCancelled || err?.message==='cancelled')
-      if (id!==revision) {
-        // Preempted or disposed: do not overwrite newer controller state.
+      if (disposed || id!==revision || activeOp!==op || preempting) {
         return current
       }
-      return await settleAction(mode,raw,err,ctx)
+      return await settleAction(mode,raw,err,ctx,id,op)
     })().finally(()=>{
       if (activeOp===op) {
         activeOp=null
-        if (mode==='install-default' && !op.cancelledByUser && !task.cancelled && id===revision) retryStartup()
-        if (!disposed) notify(current)
+        if (mode==='install-default' && !op.cancelledByUser && !task.cancelled && id===revision && !preempting) retryStartup()
+        if (!disposed && id===revision && !preempting) notify(current)
       }
     })
     op.exitPromise=task.exitPromise || op.promise
     if (task.exitPromise) {
-      const exitWait=task.exitPromise.finally(()=>{ if (childExit===exitWait) childExit=null })
+      // Item 06: Keep childExit occupied until child process ACTUALLY exits, then re-audit if timed out.
+      const exitWait=task.exitPromise.finally(()=>{
+        if (childExit===exitWait) {
+          childExit=null
+          if (task.timedOut && !disposed && !activeOp && !preempting) void reauditAfterHungExit()
+        }
+      })
       childExit=exitWait
     }
     return op.promise
   }
 
   async function coordinate(latest) {
-    if (disposed || activeOp || preempting) return
+    // Item 06: All scheduling entry points share childExit guard!
+    if (disposed || activeOp || childExit || preempting) return
     const actionId=++nextActionId
     const id=revision
     const op={
@@ -609,18 +638,19 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
     op.promise=(async()=>{
       try {
         const next=await execute('coordinate')
-        if(disposed || id!==revision || preempting) return
+        if(disposed || id!==revision || activeOp!==op || preempting) return
         observed=latest
-        set(next,{actionId,settled:true,outcome:next.error?'error':'ok'})
-        if(timer && next.forward && next.qualified && !next.backoff && !next.error &&
-           !next.consentCorrupt && !next.consentIoError && next.state!=='unrecognized-reconstructable') {
+        // Item 09: Use merged snapshot (including memory backoff) before deciding to launch auto!
+        const merged=set(next,{actionId,settled:true,outcome:next.error?'error':'ok'})
+        if(timer && merged.forward && merged.qualified && !merged.backoff && !merged.error &&
+           !merged.consentCorrupt && !merged.consentIoError && merged.state!=='unrecognized-reconstructable') {
           activeOp=null
           void runOp('auto')
           return
         }
         notify(current)
       } catch(error) {
-        if(!disposed && id===revision && !preempting) {
+        if(!disposed && id===revision && activeOp===op && !preempting) {
           observed=latest
           set({scope:current.scope,state:'needs-diagnostic',reason:error.message},{actionId,settled:true,outcome:'error',error:true})
           notify(current)
@@ -634,7 +664,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   }
 
   function checkUpgrade() {
-    if(disposed || activeOp || preempting || !timer) return
+    if(disposed || activeOp || childExit || preempting || !timer) return
     const latest=stamp()
     if(!latest) return
     if(latest===observed) {
@@ -664,15 +694,16 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
   }
 
   async function startup() {
+    if(disposed || activeOp || childExit || preempting) return
     const id=revision
     const info=await execute('audit').catch(error=>({
       scope:null,state:'needs-diagnostic',reason:error.message,active:false
     }))
-    if(disposed || id!==revision || activeOp || preempting) return
-    set(info)
-    if(info.installDefault) {
+    if(disposed || id!==revision || activeOp || childExit || preempting) return
+    const merged=set(info)
+    if(merged.installDefault && !merged.backoff) {
       void runOp('install-default')
-    } else if(info.scope==='auto-heal-mac' && !info.pausedReason && !info.consentCorrupt && !info.consentIoError && info.state!=='pending-recovery') {
+    } else if(merged.scope==='auto-heal-mac' && !merged.pausedReason && !merged.consentCorrupt && !merged.consentIoError && merged.state!=='pending-recovery') {
       await coordinate(observed)
     } else {
       retryStartup()
@@ -700,7 +731,8 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
       if(disposed) throw Error('inactive')
       const mode=input?.action
       if(mode==='cancel') {
-        if (input?.controllerId && input.controllerId!==controllerId) throw Error('控制器已重启')
+        // Item 07: Require BOTH current controllerId AND exact targetActionId.
+        if (input?.controllerId!==controllerId) throw Error('控制器已重启')
         const targetId=input?.targetActionId
         if (!Number.isSafeInteger(targetId)) throw Error('取消请求缺少目标动作标识')
         if (activeOp && activeOp.id===targetId) {
@@ -750,6 +782,9 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
           throw Error('活动栏状态已变化，请刷新')
         if (enabling && (current.active || (failures.get(fingerprint(current))?.until>Date.now())))
           throw Error('活动栏状态已变化，请刷新')
+        if ((mode==='enable-once' || (mode==='enable-auto' && input.targetExpect)) &&
+            input.targetExpect && !targetMatchesExpect(current,input.targetExpect))
+          throw Error('活动栏状态已变化，请刷新')
         if (retryRevert && (current.active || current.scope==='auto-heal-mac' ||
             current.state==='pending-recovery' || !targetMatchesExpect(current,input.retryOf)))
           throw Error('活动栏状态已变化，请刷新')
@@ -764,7 +799,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
       clearTimeout(startupTimer)
       const actionId=++nextActionId
       if(revoke) {
-        // Reserve preemption BEFORE awaiting child exit (Note 2).
+        // Item 05 & 06: Reserve preemption, wait for BOTH child exit AND prior settlement to retire.
         preempting=true
         revision++
         const prior=activeOp
@@ -776,7 +811,7 @@ export function railController(execute=runRail,notify=()=>{},stamp=buildStamp) {
           try {
             if (prior) {
               if (prior.cancellable && !prior.committing) prior.userCancel?.()
-              await (prior.exitPromise || prior.promise)?.catch?.(()=>{})
+              await Promise.allSettled([prior.exitPromise,prior.promise].filter(Boolean))
             }
             if (pendingExit) await pendingExit.catch?.(()=>{})
           } finally {

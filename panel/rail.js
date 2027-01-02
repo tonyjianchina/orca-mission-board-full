@@ -1,8 +1,7 @@
 import {bridgeUpgrade} from './bridge-upgrade.js'
 import {$} from './dom.js'
-import {english} from './locale.js'
+import {english as defaultEnglish} from './locale.js'
 
-const tr=(zh,en)=>english?en:zh
 const AUTO_CLOSE_ACTIONS=new Set([
   'enable','enable-once','enable-auto','upgrade',
   'revert','retry-revert','revoke-revert','recover'
@@ -54,31 +53,6 @@ const pauseReasons={
   'disabled-v2':['存在停用标记','Stop flag is present']
 }
 
-function localizeReason(reason) {
-  if (!reason) return ''
-  if (reason==='native_chat_unavailable')
-    return tr('未检测到兼容的原生会话，已保留原入口和最近消息。','Native chat is unavailable. Your existing integration and recent messages are unchanged.')
-  if (reason==='dependency changed')
-    return tr('宿主文件已变化，当前入口已停用；请先还原或重新检查。','Host files changed and the integration was disabled. Restore or check again.')
-  if (reason==='authorization changed')
-    return tr('授权状态已变化，请重新核对后再操作。','Authorization changed. Review the current status and try again.')
-  if (reason==='target changed' || reason==='retry target changed' || reason==='target became active')
-    return tr('目标文件或安装状态已变化，请核对最新状态后再操作。','Target file or installation changed. Review the latest status before acting.')
-  if (reason==='lock-timeout')
-    return tr('另一进程正在占用设置锁，请稍后重试。','Another operation holds the settings lock. Try again shortly.')
-  if (reason==='consent integrity error' || reason==='consent integrity error: revoke required')
-    return tr('授权记录异常，需先完整撤销授权后重新确认。','Authorization record is inconsistent. Revoke authorization and confirm again.')
-  if (reason==='manual recovery required')
-    return tr('状态存在冲突或损坏，请保留备份并按诊断说明人工核对。','State conflict or corruption detected. Preserve backups and inspect manually.')
-  if (reason==='conflict-manual-recovery')
-    return tr('检测到外部并发修改，已锁定现场保护备份，请人工核对后再恢复。','External change conflict detected. Files and backups are preserved for manual recovery.')
-  if (reason==='different_host')
-    return tr('当前运行的不是 /Applications/Orca.app，已保持基础模式。','Not running from /Applications/Orca.app. Staying in basic mode.')
-  if (reason==='Python 3.9+ unavailable')
-    return tr('未找到可用的 Python 3.9+ 运行环境。','Python 3.9+ is unavailable.')
-  return reason
-}
-
 function buildTargetExpect(s) {
   if (!s.version || !s.appAsarHash || !s.hash ||
       !Number.isSafeInteger(s.generation) || !Number.isSafeInteger(s.lastRevokedGeneration)) return null
@@ -118,17 +92,71 @@ function addBounded(set,value) {
   if (set.size>MAX_BUF) set.delete(set.values().next().value)
 }
 
-export function railControls(request) {
+export function railControls(request,opts={}) {
+  const isEnglish=typeof opts.english==='boolean' ? opts.english : defaultEnglish
+  const tr=(zh,en)=>isEnglish?en:zh
+
+  function localizeReason(reason) {
+    if (!reason) return ''
+    if (reason==='native_chat_unavailable')
+      return tr('未检测到兼容的原生会话，已保留原入口和最近消息。','Native chat is unavailable. Your existing integration and recent messages are unchanged.')
+    if (reason==='dependency changed')
+      return tr('宿主文件已变化，当前入口已停用；请先还原或重新检查。','Host files changed and the integration was disabled. Restore or check again.')
+    if (reason==='authorization changed')
+      return tr('授权状态已变化，请重新核对后再操作。','Authorization changed. Review the current status and try again.')
+    if (reason==='target changed' || reason==='retry target changed' || reason==='target became active')
+      return tr('目标文件或安装状态已变化，请核对最新状态后再操作。','Target file or installation changed. Review the latest status before acting.')
+    if (reason==='lock-timeout')
+      return tr('另一进程正在占用设置锁，请稍后重试。','Another operation holds the settings lock. Try again shortly.')
+    if (reason==='timeout' || reason==='preflight-timeout')
+      return tr('后台操作超时，请等待其结束后重新检查。','Background operation timed out. Wait for it to finish and check again.')
+    if (reason==='consent integrity error' || reason==='consent integrity error: revoke required')
+      return tr('授权记录异常，需先完整撤销授权后重新确认。','Authorization record is inconsistent. Revoke authorization and confirm again.')
+    if (reason==='manual recovery required')
+      return tr('状态存在冲突或损坏，请保留备份并按诊断说明人工核对。','State conflict or corruption detected. Preserve backups and inspect manually.')
+    if (reason==='conflict-manual-recovery')
+      return tr('检测到外部并发修改，已锁定现场保护备份，请人工核对后再恢复。','External change conflict detected. Files and backups are preserved for manual recovery.')
+    if (reason==='different_host')
+      return tr('当前运行的不是 /Applications/Orca.app，已保持基础模式。','Not running from /Applications/Orca.app. Staying in basic mode.')
+    if (reason==='Python 3.9+ unavailable')
+      return tr('未找到可用的 Python 3.9+ 运行环境。','Python 3.9+ is unavailable.')
+    if (reason==='活动栏状态已变化，请刷新')
+      return tr('活动栏状态已变化，请刷新','Activity bar state changed. Check again.')
+    if (reason==='控制器已重启')
+      return tr('控制器已重启，请重新核对状态。','Controller restarted. Check again.')
+    if (reason==='取消请求缺少目标动作标识')
+      return tr('取消请求缺少目标动作标识。','Cancel request is missing the target action ID.')
+    if (reason==='当前阶段不可取消')
+      return tr('当前阶段不可取消。','This stage cannot be cancelled.')
+    if (reason==='目标任务已结束或已变更')
+      return tr('目标任务已结束或已变更。','The target task already finished or changed.')
+    if (reason==='操作正在进行中，请稍候')
+      return tr('操作正在进行中，请稍候。','Another operation is already in progress. Please wait.')
+    if (reason==='已有撤销操作正在进行')
+      return tr('已有撤销操作正在进行。','A revoke operation is already in progress.')
+    if (reason==='state io error')
+      return tr('无法读取状态文件，请检查目录权限。','Cannot read state files. Check directory permissions.')
+    return reason
+  }
+
   const box=$('railOffer'), toggle=$('railToggle'), note=$('railNote'), diag=$('railDiag')
   const autoWrap=$('railAutoWrap'), autoToggle=$('railAutoToggle'), autoLabel=$('railAutoLabel')
-  let shown=false,status={},sending=false
+  let shown=false,status={},sending=false,cancelling=false
   let wantAuto=true,lastActive=null
   let lastControllerId=null,lastSeq=-1
-  let activeReq=null // {action, actionId, userClosed, timer}
-  let retryOf=null,lastOutcomeNotice=null
+  // Item 07: Remember retired controllerIds so late pushes/replies can never re-takeover the view.
+  const retiredControllers=new Set()
+  let activeReq=null // {action, controllerId, actionId, userClosed, superseded, beforePersisted, beforeDisabled, timer}
+  let retryOf=null
+  // Item 08: Bind notice to controller/state facts so newer authoritative facts auto-invalidate it.
+  let outcomeNotice=null // {text, controllerId, generation, lastRevokedGeneration, active, scope, state}
   let windowState=null,windowTimer=null
-  const terminalBuf=new Map()
-  const settledIds=new Set()
+  const terminalBuf=new Map() // key = `${controllerId}:${actionId}`
+  const settledKeys=new Set()
+
+  function termKey(controllerId,actionId) {
+    return (controllerId||'')+':'+actionId
+  }
 
   function clearWindowTimer() {
     if (windowTimer) {
@@ -144,35 +172,76 @@ export function railControls(request) {
     }
   }
 
-  function resetControllerState(controllerId) {
-    lastControllerId=controllerId
+  function noticeStillValid(notice,s) {
+    if (!notice || !s) return false
+    if (notice.controllerId && s.controllerId && notice.controllerId!==s.controllerId) return false
+    if (s.manualOnly || s.consentIoError || s.consentCorrupt ||
+        s.state==='pending-recovery' || s.transaction==='conflict-manual-recovery') return false
+    if (notice.active!==Boolean(s.active)) return false
+    if (notice.scope!==(s.scope ?? null)) return false
+    if (notice.generation!==(s.generation ?? null)) return false
+    if (notice.lastRevokedGeneration!==(s.lastRevokedGeneration ?? null)) return false
+    if (notice.state!==(s.state ?? null)) return false
+    if (notice.hash!==(s.hash ?? null)) return false
+    if (notice.activeInstallEventId!==(s.activeInstallEventId ?? null)) return false
+    return true
+  }
+
+  function setNotice(text,s,action=null) {
+    outcomeNotice=text ? {
+      text,
+      action,
+      controllerId:s.controllerId ?? lastControllerId,
+      generation:s.generation ?? null,
+      lastRevokedGeneration:s.lastRevokedGeneration ?? null,
+      active:Boolean(s.active),
+      scope:s.scope ?? null,
+      state:s.state ?? null,
+      hash:s.hash ?? null,
+      activeInstallEventId:s.activeInstallEventId ?? null
+    } : null
+  }
+
+  function switchController(newId) {
+    if (lastControllerId!==null && lastControllerId!==newId) {
+      addBounded(retiredControllers,lastControllerId)
+    }
+    lastControllerId=newId
     lastSeq=-1
     clearReqTimer()
     activeReq=null
     terminalBuf.clear()
-    settledIds.clear()
+    settledKeys.clear()
     retryOf=null
+    outcomeNotice=null
   }
 
   function closePanel(returnFocus=false) {
     shown=false
     if (activeReq) activeReq.userClosed=true
+    outcomeNotice=null
     if (diag) diag.open=false
     display()
     if (returnFocus) toggle.focus?.({preventScroll:true})
   }
 
-  function settle(term,action) {
+  function settle(term,req) {
+    const cid=term.controllerId ?? req?.controllerId ?? lastControllerId
     const id=term.actionId
     if (Number.isSafeInteger(id)) {
-      if (settledIds.has(id)) return
-      addBounded(settledIds,id)
+      const k=termKey(cid,id)
+      if (settledKeys.has(k)) return
+      addBounded(settledKeys,k)
     }
-    const outcome=term.outcome ?? (term.error ? 'error' : term.changed ? 'ok' : 'error')
-    const act=action || activeReq?.action
-    const userClosed=Boolean(activeReq?.userClosed)
-    clearReqTimer()
-    activeReq=null
+    // Item 04: ONLY explicit outcome === 'ok' counts as success (never infer from changed).
+    const outcome=term.outcome || 'error'
+    const act=req?.action
+    const userClosed=Boolean(req?.userClosed)
+    const superseded=Boolean(req?.superseded)
+    if (activeReq===req) {
+      clearReqTimer()
+      activeReq=null
+    }
     if (act && act.startsWith('revoke') && outcome==='ok') {
       const resultBanner=$('railResult')
       if (resultBanner) resultBanner.hidden=true
@@ -183,62 +252,92 @@ export function railControls(request) {
     } else if (outcome==='ok' || (retryOf && !matchesBinding(term,retryOf))) {
       retryOf=null
     }
-    // Outcome-specific honest notices (B3).
-    lastOutcomeNotice=null
+    // Outcome-specific honest notices (B3 & Item 08).
+    let noticeText=null
     if (outcome==='rolled_back') {
       const stateName=labels[term.state]?tr(...labels[term.state]):(term.state||'')
-      lastOutcomeNotice=tr('原事务已回滚，当前文件状态：'+stateName+'。','Transaction rolled back. Current file state: '+stateName+'.')
-    } else if (outcome==='cancelled' && act==='enable-once') {
-      lastOutcomeNotice=tr('已取消检查（先前已保存的单次选择与已清除的暂停标记保持不变）。',
-        'Checks cancelled. Your saved single-build choice and cleared stop flags remain in place.')
+      noticeText=tr('原事务已回滚，当前文件状态：'+stateName+'。','Transaction rolled back. Current file state: '+stateName+'.')
+    } else if (outcome==='cancelled') {
+      if (act==='enable-once') {
+        const savedOnce=term.consentPersisted===true && term.scope==='revoked'
+        const clearedFlags=req?.beforeDisabled && !term.disabled
+        if (savedOnce && clearedFlags) {
+          noticeText=tr('已取消检查（已保存本次单次选择并已清除暂停标记，均保持不变）。',
+            'Checks cancelled. Your saved single-build choice and cleared stop flags remain in place.')
+        } else if (savedOnce) {
+          noticeText=tr('已取消检查（已保存本次单次选择，保持不变）。',
+            'Checks cancelled. Your saved single-build choice remains in place.')
+        } else {
+          noticeText=tr('已取消检查，尚未写入设置或修改 Orca.app。',
+            'Checks cancelled before saving settings or modifying Orca.app.')
+        }
+      } else {
+        noticeText=tr('已取消检查。','Checks cancelled.')
+      }
     } else if (outcome==='error') {
       if (act==='revoke-revert') {
         const rec=term.revocationReceipt
         const curScope=term.currentConsent?.scope ?? term.scope
-        const regranted=rec?.status==='confirmed' &&
+        const regranted=rec?.superseded || (rec?.status==='confirmed' &&
           (curScope==='auto-heal-mac' || (Number.isSafeInteger(rec.revokedGeneration) &&
-           Number.isSafeInteger(term.generation) && term.generation>rec.revokedGeneration))
+           Number.isSafeInteger(term.generation) && term.generation>rec.revokedGeneration)))
         if (rec?.status==='confirmed' && rec.ledgerClosed===true && !regranted) {
-          lastOutcomeNotice=tr('左侧入口与自动恢复已停用，但还原 Orca.app 失败','Sidebar button and automatic recovery are off, but restoring Orca.app failed')
+          noticeText=tr('左侧入口与自动恢复已停用，但还原 Orca.app 失败','Sidebar button and automatic recovery are off, but restoring Orca.app failed')
             +(term.reason?'（'+localizeReason(term.reason)+'）':'')
             +(retryOf?tr('。请点击「重试还原」。','. Click Retry restore.'):tr('。请核对最新状态。','. Review the latest status.'))
         } else if (rec?.status==='unknown') {
-          lastOutcomeNotice=rec.ledgerClosed===false
-            ? tr('授权可能已变更但账本未完整关闭，无法确认停用结果，请点击「重新检查」。',
-                'Authorization may have changed while ledger closure failed. Check again before retrying.')
-            : tr('操作中断，无法核实授权是否已停用，请点击「重新检查」。',
-                'Operation interrupted and revocation could not be verified. Check again.')
+          noticeText=rec.superseded
+            ? tr('状态已被新的授权变更覆盖，请核对当前最新状态。','Status was superseded by a newer authorization change. Review the latest status.')
+            : rec.ledgerClosed===false
+              ? tr('授权可能已变更但账本未完整关闭，无法确认停用结果，请点击「重新检查」。',
+                  'Authorization may have changed while ledger closure failed. Check again before retrying.')
+              : tr('操作中断，无法核实授权是否已停用，请点击「重新检查」。',
+                  'Operation interrupted and revocation could not be verified. Check again.')
         } else if (rec?.status==='not_done') {
-          lastOutcomeNotice=tr('停用与还原未完成','Disable and restore did not complete')
+          noticeText=tr('停用与还原未完成','Disable and restore did not complete')
             +(term.reason?'（'+localizeReason(term.reason)+'）':'')
             +tr('，请核对后重试。','. Review status and retry.')
         } else {
-          lastOutcomeNotice=tr('关闭并还原失败','Disable and restore failed')
+          noticeText=tr('关闭并还原失败','Disable and restore failed')
             +(term.reason?'（'+localizeReason(term.reason)+'）':'')
             +tr('，请核对最新状态。','. Review the latest status.')
         }
       } else if (act==='revert' || act==='retry-revert') {
-        lastOutcomeNotice=tr('还原 Orca.app 失败','Failed to restore Orca.app')
+        noticeText=tr('还原 Orca.app 失败','Failed to restore Orca.app')
           +(term.reason?'（'+localizeReason(term.reason)+'）':'')
           +tr('。','.')
+      } else if (act==='grant' || act==='disable-auto') {
+        noticeText=tr('自动恢复设置未生效','Automatic recovery change failed')
+          +(term.reason?'（'+localizeReason(term.reason)+'）':'')
+          +tr('。','.')
+      } else if (term.reason) {
+        noticeText=localizeReason(term.reason)
       }
     }
-    // Auto-collapse whitelist (B3): never auto-collapse grant/disable-auto/retry/cancel/revoke or non-ok.
-    if (outcome==='ok' && AUTO_CLOSE_ACTIONS.has(act) && !userClosed) {
+    if (!superseded) setNotice(noticeText,term,act)
+    // Auto-collapse whitelist (B3 & Item 07): only non-superseded, explicit ok on whitelisted actions.
+    if (outcome==='ok' && AUTO_CLOSE_ACTIONS.has(act) && !userClosed && !superseded) {
       shown=false
+      outcomeNotice=null
       if (diag) diag.open=false
     }
   }
 
-  function applyIncoming(next,fromReply=false) {
+  function applyIncoming(next,fromReply=false,replyReq=null) {
     if (!next || typeof next!=='object') return
-    if (next.controllerId && next.controllerId!==lastControllerId) {
-      if (lastControllerId!==null) resetControllerState(next.controllerId)
-      else lastControllerId=next.controllerId
+    // Item 07: Drop any late push or reply from a retired controllerId.
+    if (next.controllerId) {
+      if (retiredControllers.has(next.controllerId)) return
+      if (lastControllerId===null) lastControllerId=next.controllerId
+      else if (next.controllerId!==lastControllerId) {
+        if (fromReply) return
+        switchController(next.controllerId)
+      }
     }
-    // Buffer terminal results independently of seq so fast broadcasts are never lost (M2).
+    const cid=next.controllerId ?? lastControllerId
+    // Buffer terminal results keyed by (controllerId, actionId) independently of seq (M2 & Item 07).
     if (next.settled===true && Number.isSafeInteger(next.actionId)) {
-      pushBounded(terminalBuf,next.actionId,next)
+      pushBounded(terminalBuf,termKey(cid,next.actionId),next)
     }
     // Never roll back view to a lower seq (same seq is immutable).
     const hasSeq=Number.isSafeInteger(next.seq)
@@ -251,50 +350,79 @@ export function railControls(request) {
       if (prevActive!==null && prevActive!==Boolean(status.active)) wantAuto=true
       lastActive=Boolean(status.active)
       if ((status.installEventId ?? null)!==prevInstall || (status.bridgeGen ?? null)!==prevGen || !status.active) {
+        clearWindowTimer()
         windowState=null
       }
       if (retryOf && !matchesBinding(status,retryOf)) retryOf=null
+      if (outcomeNotice && !noticeStillValid(outcomeNotice,status)) outcomeNotice=null
     }
-    // Check if our tracked request has been superseded by another window's higher actionId.
+    // Item 07: Mark request as superseded (never discard its terminal tracking, never let it auto-close).
     if (activeReq && Number.isSafeInteger(activeReq.actionId) &&
-        Number.isSafeInteger(next.actionId) && next.actionId>activeReq.actionId &&
-        !next.busy && !next.metaBusy) {
-      clearReqTimer()
-      activeReq=null
+        Number.isSafeInteger(next.actionId) && next.actionId>activeReq.actionId) {
+      activeReq.superseded=true
     }
-    // Settle our tracked request if its matching terminal is available.
-    if (activeReq) {
-      const targetId=activeReq.actionId
-      const buffered=Number.isSafeInteger(targetId) ? terminalBuf.get(targetId) : null
+    const req=replyReq || activeReq
+    if (req && (!req.controllerId || !cid || req.controllerId===cid)) {
+      const targetId=req.actionId
+      const buffered=Number.isSafeInteger(targetId) ? terminalBuf.get(termKey(cid,targetId)) : null
       if (buffered) {
-        settle(buffered,activeReq.action)
-      } else if (fromReply && !next.busy && !next.metaBusy) {
-        settle(next,activeReq.action)
+        settle(buffered,req)
+      } else if (fromReply && !next.busy && !next.metaBusy && (next.settled===true || next.outcome)) {
+        settle(next,req)
       }
     }
     display()
   }
 
+  // Item 08: Cancel is a control message for the in-flight activeReq — NEVER overwrites activeReq.action!
+  async function sendCancel() {
+    if (cancelling || !shown) return
+    cancelling=true
+    display()
+    try {
+      const input={action:'cancel',targetActionId:status.actionId}
+      if (lastControllerId) input.controllerId=lastControllerId
+      const reply=await request('railChange',input)
+      if (reply && typeof reply==='object') applyIncoming(reply,false,null)
+    } catch (error) {
+      setNotice(localizeReason(error?.message || tr('取消失败，请核对当前状态。','Could not cancel. Review current status.')),status)
+    } finally {
+      cancelling=false
+      display()
+    }
+  }
+
   async function change(action,extra={}) {
+    if (action==='cancel') return sendCancel()
     if (sending || !shown) return
     sending=true
-    lastOutcomeNotice=null
-    activeReq={action,actionId:null,userClosed:false,timer:null}
+    outcomeNotice=null
+    const req={
+      action,
+      controllerId:lastControllerId,
+      actionId:null,
+      userClosed:false,
+      superseded:false,
+      beforePersisted:Boolean(status.consentPersisted),
+      beforeDisabled:Boolean(status.disabled),
+      timer:null
+    }
+    activeReq=req
     display()
     try {
       const input={action,confirm:true,...extra}
-      if (action==='cancel') {
-        delete input.confirm
-        input.targetActionId=status.actionId
-        if (lastControllerId) input.controllerId=lastControllerId
-      } else if (action==='retry') {
+      if (action==='retry') {
         delete input.confirm
       } else if (action==='disable-auto') {
         input.generation=status.generation
       } else if (action==='enable' || action==='enable-once' || action==='enable-auto') {
         input.hash=status.hash
         input.clearDisabled=true
-        if (action==='enable-once' || action==='enable-auto') input.generation=status.generation
+        if (action==='enable-once' || action==='enable-auto') {
+          input.generation=status.generation
+          const expect=buildTargetExpect(status)
+          if (expect) input.targetExpect=expect
+        }
       } else if (action==='grant' || action==='upgrade') {
         input.hash=status.hash
         input.generation=status.generation
@@ -310,26 +438,30 @@ export function railControls(request) {
       }
       const reply=await request('railChange',input)
       if (!reply || typeof reply!=='object') return
+      // Item 07: Drop reply from retired controller immediately.
+      if (reply.controllerId && retiredControllers.has(reply.controllerId)) return
+      if (reply.controllerId && !req.controllerId) req.controllerId=reply.controllerId
       const acceptedId=Number.isSafeInteger(reply.acceptedActionId) ? reply.acceptedActionId
         : (Number.isSafeInteger(reply.actionId) ? reply.actionId : null)
-      if (activeReq) activeReq.actionId=acceptedId
-      if (action.startsWith('revoke') && !reply.error && !reply.busy && !reply.metaBusy) {
+      req.actionId=acceptedId
+      if (action.startsWith('revoke') && reply.outcome==='ok') {
         const resultBanner=$('railResult')
         if (resultBanner) resultBanner.hidden=true
       }
-      applyIncoming(reply,true)
-      // Bounded single read-only re-audit if terminal rail-progress is dropped (M2).
-      if (activeReq && (reply.busy || reply.metaBusy)) {
-        const watchedId=activeReq.actionId
-        activeReq.timer=setTimeout(()=>{
-          if (!activeReq || activeReq.actionId!==watchedId) return
+      applyIncoming(reply,true,req)
+      if (activeReq===req && (reply.busy || reply.metaBusy)) {
+        const watchedId=req.actionId
+        req.timer=setTimeout(()=>{
+          if (activeReq!==req || req.actionId!==watchedId) return
           void request('snapshot',{}).then(res=>res?.rail && applyIncoming(res.rail,false)).catch(()=>{})
         },LOST_TERMINAL_MS)
       }
     } catch (error) {
-      clearReqTimer()
-      activeReq=null
-      lastOutcomeNotice=localizeReason(error?.message || tr('状态已变化，请重新检查','State changed. Check again.'))
+      if (activeReq===req) {
+        clearReqTimer()
+        activeReq=null
+      }
+      setNotice(localizeReason(error?.message || tr('状态已变化，请重新检查','State changed. Check again.')),status)
     } finally {
       sending=false
       display()
@@ -361,7 +493,9 @@ export function railControls(request) {
       ? tr('宽屏原生会话就绪','Wide-view native chat ready')
       : windowState.drawerReady===false
         ? tr('宽屏原生会话未就绪','Wide-view native chat unavailable')
-        : tr('宽屏原生会话未探测','Wide-view native chat not probed')
+        : windowState.drawerReady==='paused'
+          ? tr('宽屏原生会话已随设置展开暂停','Wide-view native chat paused while settings are open')
+          : tr('宽屏原生会话未探测','Wide-view native chat not probed')
     return navPart+' · '+drawerPart
   }
 
@@ -401,7 +535,6 @@ export function railControls(request) {
     const stateKey=conflict?s.transaction:s.state
     const description=labels[stateKey]?tr(...labels[stateKey]):(stateKey||'')
 
-    // Header toggle button
     const progress=s.metaBusy ? tr(' · 正在保存',' · Saving')
       : s.retrying && !s.busy ? tr(' · 等待重试',' · Retrying')
       : s.busy ? tr(' · 正在检查',' · Checking') : ''
@@ -414,12 +547,10 @@ export function railControls(request) {
     box.hidden=!shown
     if (!shown && diag) diag.open=false
 
-    // Pause reason text (strictly scoped to scope === 'auto-heal-mac', M1)
     const pauseDetail=paused
       ? (pauseReasons[s.pausedReason]?tr(...pauseReasons[s.pausedReason]):s.pausedReason)
       : ''
 
-    // Busy / waiting status line (G2)
     let busyLine=''
     if (s.metaBusy) busyLine=tr('正在保存自动恢复设置…','Saving automatic recovery setting…')
     else if (s.busy && s.stage==='commit') busyLine=tr('正在写入 Orca.app，请勿关闭窗口…','Writing Orca.app. Do not close this window…')
@@ -428,14 +559,16 @@ export function railControls(request) {
       busyLine=tr('正在检查（'+stName+'）…','Checking ('+stName+')…')
     } else if (s.retrying) busyLine=tr('正在等待自动重试…','Waiting to retry automatically…')
 
-    // First-line human summary (#railSummary) — overlays prioritized over normal copy (M1)
+    // Item 08 & 12: NEVER let historical notice hide G1, active setting errors, or current risk copy!
+    const validNotice=outcomeNotice && noticeStillValid(outcomeNotice,s) ? outcomeNotice.text : null
     const summaryParts=[]
     if (busyLine) summaryParts.push(busyLine)
-    if (lastOutcomeNotice) summaryParts.push(lastOutcomeNotice)
-    else if (manualOnly) {
+    if (manualOnly) {
       summaryParts.push(ioError
         ? tr('无法读取设置状态文件，请检查权限后重新检查，禁止自动写入。','Cannot read state files. Check file permissions before retrying; writes are blocked.')
-        : tr('存在未完成事务且授权记录异常，已锁定保护现场与备份，请按诊断说明人工核对。','Pending transaction with corrupted authorization. Files and backups are locked for manual recovery.'))
+        : pending
+          ? tr('存在未完成事务且状态文件异常，已锁定保护现场与备份，请按诊断说明人工核对。','Pending transaction with corrupted state. Files and backups are locked for manual recovery.')
+          : tr('状态账本文件已损坏，已锁定保护现场与备份，请按诊断说明人工核对。','State ledger is corrupted. Files and backups are locked for manual recovery.'))
     } else if (conflict) {
       summaryParts.push(tr('检测到外部并发修改，已锁定现场保护备份，请按诊断说明人工核对。','External change conflict detected. Files and backups are preserved for manual recovery.'))
     } else if (pending) {
@@ -445,9 +578,16 @@ export function railControls(request) {
         ? tr('授权记录异常，请先撤销异常授权后再重新确认。','Authorization record is inconsistent. Revoke it before confirming again.')
         : tr('状态文件已损坏，无法自动修复，请按诊断说明人工核对。','State files are corrupted and cannot be repaired automatically. Inspect manually.'))
     } else {
-      if (s.reason && !s.active && !canRetryRestore) summaryParts.push(localizeReason(s.reason))
-      if (s.reason==='native_chat_unavailable' && s.active) summaryParts.push(localizeReason(s.reason))
-      if (s.backoff && !s.active) {
+      if (validNotice) summaryParts.push(validNotice)
+      // Surface active setting error or non-active failure reason clearly (Item 08).
+      if (s.reason && !canRetryRestore) {
+        const localized=localizeReason(s.reason)
+        if (!validNotice || !validNotice.includes(localized)) {
+          if (!s.active || s.error || s.reason==='native_chat_unavailable') summaryParts.push(localized)
+        }
+      }
+      // Surface memory or disk backoff on BOTH active and inactive states (Item 09).
+      if (s.backoff) {
         summaryParts.push(s.permanent
           ? tr('当前版本预检未通过，可在诊断信息中点击「重新检查」。','Checks failed for this build. Use Diagnostics → Check again to recheck.')
           : tr('操作处于冷却退避中，可在诊断信息中点击「重新检查」立即清除。','Retry backoff active. Use Diagnostics → Check again to clear it now.'))
@@ -459,16 +599,16 @@ export function railControls(request) {
           const items=[upgrade.drawer && tr('宽屏原生会话','wide-view native chat'),
             upgrade.reads && tr('本机已读同步','local read sync'),
             upgrade.navigation && tr('跨窗口跳转','cross-window navigation'),
-            upgrade.picker && tr('模型切换','model switching')].filter(Boolean).join(english?', ':'、')
+            upgrade.picker && tr('模型切换','model switching')].filter(Boolean).join(isEnglish?', ':'、')
           summaryParts.push(tr('可更新并检测：'+items+'，更新后需重载窗口（不改自动恢复设置）。',
             'Update available to check: '+items+'. Reload window after updating (recovery setting unchanged).'))
         }
-        if (!paused && !upgrade && !lastOutcomeNotice && s.reason!=='native_chat_unavailable') {
+        if (!paused && !upgrade && !validNotice && !s.error && s.reason!=='native_chat_unavailable') {
           summaryParts.push(tr('已生效 · 会修改 Orca.app（严格签名失败），卸载前请点「关闭并还原」。',
             'Active · Modifies Orca.app (strict signature checks fail). Use Disable and restore before uninstalling.'))
         }
       } else if (canRetryRestore) {
-        if (!lastOutcomeNotice)
+        if (!validNotice)
           summaryParts.push(tr('左侧入口与自动恢复已停用，但 Orca.app 尚未还原，请点击「重试还原」。',
             'Sidebar button and automatic recovery are off, but Orca.app is not yet restored. Click Retry restore.'))
       } else if (enable) {
@@ -494,24 +634,21 @@ export function railControls(request) {
           : s.state==='unrecognized-reconstructable'
             ? tr('检测到未知修改，请先还原 Orca.app。','Unknown changes detected. Restore Orca.app first.')
             : tr('当前环境无法启用左侧入口，但可还原 Orca.app 中的已有修改。','Cannot enable sidebar button here, but existing Orca.app changes can be restored.'))
-      } else if (!s.reason) {
+      } else if (!s.reason && !validNotice) {
         summaryParts.push(tr('暂不支持开启左侧入口（'+description+'），当前使用左下角基础入口。',
           'Sidebar button unavailable ('+description+'). Using the standard status bar entry.'))
       }
     }
     $('railSummary').textContent=summaryParts.filter(Boolean).join(' · ')
 
-    // Auto-expand #railDiag on severe blocking/diagnostic states when shown
     if (shown && diag && !diag.dataset.userToggled && (manualOnly || conflict || corrupt || (!s.active && !enable))) {
       diag.open=true
     }
 
-    // Gate evaluation (G1–G4) with universal `working` lock (M1)
     const inG1=manualOnly || conflict || pending || corrupt
     const showCancel=Boolean(s.cancellable)
-    control('railCancel',tr('取消检查','Cancel checks'),'cancel',showCancel,sending)
+    control('railCancel',tr('取消检查','Cancel checks'),'cancel',showCancel,cancelling)
 
-    // G1 actions
     const showRecover=!manualOnly && pending && !conflict
     control('railRecover',tr('恢复原事务','Resume transaction'),'recover',showRecover,working)
 
@@ -523,13 +660,11 @@ export function railControls(request) {
       : tr('撤销授权（保护现场）','Revoke authorization (keep files)')
     control('railRevoke',revokeLabel,'revoke',showConflictRevoke || showCorruptRevoke,working)
 
-    // G3 & G4 actions (strictly hidden during G1)
     const showConfirm=!inG1 && !canRetryRestore && enable
     control('railConfirm',tr('开启左侧入口','Enable sidebar button'),
       wantAuto?'enable-auto':'enable-once',showConfirm,working)
 
-    // Auto-recovery checkbox (inactive enable) OR instant switch (active)
-    const showAutoControl=!inG1 && ((showConfirm) || Boolean(s.active))
+    const showAutoControl=!inG1 && (showConfirm || Boolean(s.active))
     autoWrap.hidden=!showAutoControl
     if (showAutoControl) {
       if (s.active) {
@@ -560,7 +695,6 @@ export function railControls(request) {
       }
     }
 
-    // Bridge upgrade button (G4)
     const updateLabel=upgrade?.drawer ? tr('更新并检测原生会话','Update and check native chat')
       : upgrade?.reads && !upgrade.navigation && !upgrade.picker ? tr('更新并检测已读同步','Update and check read sync')
       : upgrade?.navigation && upgrade.picker ? tr('更新跨窗口跳转和模型切换','Update cross-window navigation and model switching')
@@ -568,11 +702,9 @@ export function railControls(request) {
       : tr('更新并检测模型切换','Update and check model switching')
     control('railOnce',updateLabel,'upgrade',!inG1 && Boolean(upgrade),working)
 
-    // Active close-and-restore OR dependency-invalidated object-bound revoke-revert
     const showUndo=!inG1 && ((Boolean(s.active) && restore) || depComboRestore)
     control('railUndo',tr('关闭并还原','Disable and restore'),'revoke-revert',showUndo,working)
 
-    // Retry restore (bound retryOf) OR standalone inactive restore
     const showRestoreBtn=!inG1 && !depComboRestore && (canRetryRestore || (!s.active && restore))
     const restoreBtnLabel=canRetryRestore ? tr('重试还原','Retry restore') : tr('还原 Orca.app','Restore Orca.app')
     const restoreBtnAction=canRetryRestore ? 'retry-revert' : 'revert'
@@ -580,11 +712,9 @@ export function railControls(request) {
     if (restoreBtn) restoreBtn.classList.toggle('primary',canRetryRestore || (!enable && restore))
     control('railRestore',restoreBtnLabel,restoreBtnAction,showRestoreBtn,working)
 
-    // Immediate disable-auto when inactive & !enable & saved auto exists (B1)
     const showTopStopAuto=!inG1 && !s.active && !enable && !depComboRestore && canDisableSavedAuto
     control('railStopAuto',tr('停用自动恢复','Turn off automatic recovery'),'disable-auto',showTopStopAuto,working)
 
-    // Diagnostics actions: Check again + secondary disable-auto (active+paused or inactive+enable+savedAuto)
     control('railRetry',tr('重新检查','Check again'),'retry',!working,working)
     const showDiagStopAuto=!inG1 && canDisableSavedAuto &&
       ((Boolean(s.active) && paused) || (!s.active && enable))
@@ -593,7 +723,6 @@ export function railControls(request) {
       : tr('立即停用自动恢复','Turn off automatic recovery now')
     control('railDiagStopAuto',diagStopLabel,'disable-auto',showDiagStopAuto,working)
 
-    // Diagnostics detail line (#railNote) — honest data sources (S1)
     const winDiag=formatWindowDiag(s)
     const diagParts=[
       s.version,
@@ -627,9 +756,11 @@ export function railControls(request) {
     shown=!shown
     if (shown) {
       wantAuto=true
+      if (outcomeNotice && !noticeStillValid(outcomeNotice,status)) outcomeNotice=null
       if (diag) delete diag.dataset.userToggled
-    } else if (activeReq) {
-      activeReq.userClosed=true
+    } else {
+      if (activeReq) activeReq.userClosed=true
+      outcomeNotice=null
     }
     display()
   }
@@ -642,8 +773,6 @@ export function railControls(request) {
     })
   }
 
-  // M4: Consume Escape inside #railOffer so it closes settings and returns focus
-  // to #railToggle without bubbling to board.js closeDetail().
   box.addEventListener('keydown',event=>{
     if (event.key==='Escape' && !box.hidden) {
       event.preventDefault()
