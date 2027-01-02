@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto'
 import {day} from './sources.mjs'
-import {foldWorkers} from './worker-groups.mjs'
+import {foldWorkers,foldRemoteWorkers} from './worker-groups.mjs'
 import {itemText,agentText,questionNote} from './card-text.mjs'
 import {sessionLink} from './panel/session-link.js'
 import {fullyReplied} from './panel/filter.js'
@@ -297,7 +297,7 @@ function chatKey(session) {
 export function build({data,problems}, now = Date.now(), retained = {}, rounds = {}) {
   const hosts = data.map(d=>d.host)
   const feeds = data.map(d=>({host:d.host, ...hostRows(d,now,retained,rounds)}))
-  const rows = feeds.flatMap(feed=>feed.rows)
+  let rows = feeds.flatMap(feed=>feed.rows)
   // Native editor drafts have a session-scoped key. A duplicate across
   // hosts keeps its host-specific CLI fallback, never a shared text editor.
   const owners=new Map(),shared=new Set()
@@ -325,9 +325,11 @@ export function build({data,problems}, now = Date.now(), retained = {}, rounds =
       rows.push({...old, title, ...(home ? {home:true} : {}), botId, archived:true, jump:archivedJump(old,feed)})
     }
   }
+  const remoteFolded=foldRemoteWorkers(data,rows,now)
+  rows=rows.filter(r=>!remoteFolded.has(r.id) && !(r.archived && r.remoteWorker))
   rows.sort(compareRows)
   const counts = Object.fromEntries(rank.map(lane=>[lane,rows.filter(r=>r.lane===lane).length]))
-  return {hosts,rows,counts,problems,at:now}
+  return {hosts,rows,counts,problems,at:now,remoteFolded}
 }
 
 // A chat receipt belongs to the question event, even after unrelated item edits.
@@ -367,7 +369,8 @@ export function conversationKey(row) {
 }
 
 export function summary(board, read) {
-  return {...board, rows:board.rows.map(row=>({
+  const {remoteFolded,...publicBoard}=board
+  return {...publicBoard, rows:board.rows.map(row=>({
     id:row.id,host:row.host,lane:row.lane,source:row.source,owner:row.owner,agent:row.agent || '',
     botId:row.botId || null,
     title:row.title,context:row.context || '',note:row.note || '',

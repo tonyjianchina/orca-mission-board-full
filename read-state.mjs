@@ -122,6 +122,11 @@ export function sameCompletion(row,target) {
 export function completionState(board, previous, changes = []) {
   const seen = {...previous.seen}
   const inbox = {...previous.inbox}
+  // Preserve the receipt, but don't resurrect a verified peer worker when
+  // its dispatch ages out of the directory. Live new turns take precedence.
+  for (const id of board.remoteFolded || []) {
+    if (inbox[id]) inbox[id]={...inbox[id],remoteWorker:true}
+  }
   const rounds = {...previous.rounds}
   const since = previous.since ?? board.at
   const changed = new Map(changes.map(c=>[c.row.id,c]))

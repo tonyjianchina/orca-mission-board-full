@@ -320,7 +320,7 @@ export function foldWorkers(source,rows) {
     if (emitted.has(key)) continue
     emitted.add(key)
     parent.children ??= []
-    parent.children.push({key,title:text(live?.title) ? live.title : text(link?.title),workspace:live?.workspace || '',
+    parent.children.push({key,dispatchIds:edge.dispatchIds || [w.dispatch],title:text(live?.title) ? live.title : text(link?.title),workspace:live?.workspace || '',
       lane,jump,...(edge.outcomes ? {outcomes:edge.outcomes} : {}),preview:lane==='needs' ? questionNote(live?.lastAssistantMessage) : ''})
     if (live && parent.lane==='running' && lane==='running' && (!parent.noteAt || parent.noteAt<live.updatedAt)) {
       const note=agentText(live,live.workspace).note
@@ -344,6 +344,71 @@ export function foldWorkers(source,rows) {
 }
 
 // A list index from a previous snapshot may now point at another person.
+// Run after restoring unread summaries. A peer-created resource proves
+// task ownership even when the coordinator's feed has not arrived yet.
+// A display name (including coordinatedFrom) is never a parent key.
+export function foldRemoteWorkers(data,rows,now) {
+  const byId=new Map(rows.map(r=>[r.id,r]))
+  const local=data.find(d=>d.host.id==='local')
+  const hidden=new Set()
+  for (const source of data) {
+    const host=source.host.id
+    if (source.staleRelations || !source.remoteWorkers?.length) continue
+    const sessions=new Map()
+    for (const w of source.remoteWorkers) index(sessions,sessionOf(w),w)
+    for (const [session,group] of sessions) {
+      const active=[...group].filter(w=>!settled(workerState(w)))
+      const w=active.length ? only(new Set(active)) : only(group)
+      if (!w || source.workers?.some(other=>sessionOf(other)===session)) continue
+      const id=host+'/agent/'+session
+      const row=byId.get(id)
+      const places=source.agents.filter(a=>a.orcaSessionId===session)
+      const live=places[0]
+      if (places.length>1 || (live && (live.kind!=='chat' || !row ||
+          (live.hostId && !['local',host,'runtime:'+host].includes(live.hostId)) ||
+          (w.workspaceId && live.worktreeId!==w.workspaceId))) ||
+          row?.children?.length || row?.conversation?.ambiguous) continue
+      // An independent turn after release no longer belongs to this dispatch.
+      const stamp=text(w.releasedAt)
+      const released=Date.parse(stamp.includes(' ') ? stamp.replace(' ','T')+'Z' : stamp)
+      if (!row && (!w.title || released<now-86400000)) continue
+      if (!active.length && ((live && live.state!=='done') ||
+          (Number.isFinite(released) && row?.at>=released+1000))) continue
+      const lane=workerState(w,null,live)
+      let parent
+      if (host!=='local' && local && !local.staleRelations && w.creator) {
+        const owners=rows.filter(r=>r.host==='local' &&
+          (r.session===w.creator || r.id==='local/agent/'+w.creator) && !r.conversation?.ambiguous)
+        const linked=owners.filter(r=>r.uid && !local.staleItems?.has(r.uid) &&
+          local.items.some(i=>i.uid===r.uid && i.links?.some(l=>l.kind==='dispatch' &&
+            (l.ref===w.dispatch || l.latest===w.dispatch) && (!l.host || l.host==='local' || l.host===host))))
+        if (linked.length===1) parent=linked[0]
+        else if (owners.length===1 && !owners[0].uid) parent=owners[0]
+      }
+      // Never discard an actionable prompt without an exact route to it.
+      const jump=live?.worktreeId ? {kind:'session',id:live.worktreeId,session} : null
+      if (lane==='needs' && (!parent || !jump)) continue
+      if (row) hidden.add(id)
+      if (!parent) continue
+      parent.children ??= []
+      const prior=parent.children.find(c=>c.dispatchIds?.includes(w.dispatch) && !c.jump)
+      const key=createHash('sha256').update(JSON.stringify([host,parent.id,w.dispatch,w.task,w.run,session,jump?.id])).digest('hex')
+      const child={key,host,jump,lane,title:row?.title || prior?.title || w.title || '',
+        workspace:live?.workspace || '',preview:lane==='needs' ? questionNote(live.lastAssistantMessage) : ''}
+      if (prior) Object.assign(prior,child)
+      else parent.children.push(child)
+      if (lane==='needs') {
+        parent.agentNeedsAction=true
+        if (parent.lane!=='needs') {
+          parent.workerOverride=parent.lane
+          Object.assign(parent,{lane:'needs',note:'',canReply:false,hint:'Agent 待处理'})
+        }
+      }
+    }
+  }
+  return hidden
+}
+
 export function workerIndex(task,input) {
   if (input.child!=null) throw Error('工作者已变化，请刷新后重试')
   if (!Object.hasOwn(input,'workerKey')) return null

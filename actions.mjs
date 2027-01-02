@@ -64,6 +64,7 @@ export function resolveNavigationTarget(task,child,bridgeUsable) {
 }
 
 export async function navigate(orca, task, child, run = cli, openPaired, status={}) {
+  if (child!=null && task.children?.[child]?.host) task={...task,host:task.children[child].host}
   const dest = resolveNavigationTarget(task,child,!!openPaired)
   if (!dest) throw new Error('没有可用的跳转目标')
   if (!openPaired && (dest.kind==='session' || (dest.kind==='chat' && task.host!=='local'))) {

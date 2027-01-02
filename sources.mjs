@@ -1,5 +1,8 @@
 import {localWorkers,resolveCreators} from './worker-groups.mjs'
 import {execFile,execFileSync} from 'node:child_process'
+import {homedir} from 'node:os'
+import {join} from 'node:path'
+import {promisify} from 'node:util'
 import {performance} from 'node:perf_hooks'
 import {requestSubject,specificTitle} from './card-text.mjs'
 import {homeChatTitle} from './panel/locale.js'
@@ -216,7 +219,18 @@ async function workerHistory(query,cache,id,quick) {
       const scope=JSON.stringify(reply?.scope || null)
       if (page && scope!==result.scope) throw Error('worker_scope_changed')
       result.scope=scope
-      const rows=localWorkers(required(reply,'workers'))
+      const raw=required(reply,'workers')
+      const rows=localWorkers(raw)
+      // On the execution host the resource is local, but its creator is
+      // on another server. Never put these entries in the local graph.
+      for (const w of raw) {
+        if (typeof w.coordinatedFrom!=='string' || !w.coordinatedFrom.trim() || w.server || !w.taskId || !w.runId ||
+            w.resource?.ownerDispatchId!==w.dispatchId || w.projection?.role!=='worker' ||
+            w.projection?.host?.kind!=='local') continue
+        const [record]=localWorkers([{...w,coordinatedFrom:null}])
+        if (record?.endpoint?.startsWith('structured:') && record.endpoint.length>11)
+          rows.push({...record,remote:true,releasedAt:w.resource.releaseCompletedAt})
+      }
       result.rows.push(...rows)
       cursor=reply.nextCursor || reply.page?.nextCursor
       if (!cursor && reply.page?.hasMore) throw Error('invalid_cursor')
@@ -254,7 +268,19 @@ async function workerHistory(query,cache,id,quick) {
   return result
 }
 
-export function collector(orca, run = cli) {
+// The execution host knows the worker session, the coordinator knows the
+// creator. The CLI omits creator_orca_session_id on remote dispatches.
+// Read only matching identifiers and titles, never briefs or message bodies.
+export async function remoteCreators(workers, db=join(homedir(),'Library/Application Support/orca/orchestration.db')) {
+  const ids=[...new Set(workers.map(w=>w.dispatch).filter(id=>/^ctx_[a-zA-Z0-9_-]{1,64}$/.test(id)))]
+  if (!ids.length) return []
+  const {stdout}=await promisify(execFile)('/usr/bin/sqlite3',['-init','/dev/null','-batch','-readonly','-json',db,
+    "SELECT d.dispatch_id,d.task_id,d.environment_id,d.creator_orca_session_id,t.task_title FROM remote_dispatches d LEFT JOIN tasks t ON t.id=d.task_id AND t.run_id=d.run_id WHERE d.dispatch_id IN ('"+ids.join("','")+"')"],
+    {timeout:1000,maxBuffer:1024*1024})
+  return JSON.parse(stdout.trim() || '[]')
+}
+
+export function collector(orca, run = cli, creators=remoteCreators) {
   const cache = new Map()
   const identities = new Map()
   const histories = new Map()
@@ -319,7 +345,7 @@ export function collector(orca, run = cli) {
         id === 'local' ? [] : load('projects','项目', () => list('projects','project','list'), directoryTTL),
         workerHistory(query,histories,id,quick)
       ])
-      const workers=history.rows
+      const workers=history.rows.filter(w=>!w.remote)
       if (history.warning) problems.push({host:id,label:host.name+' · 派发关联',source:'派发关联',
         code:history.warning,at:null,relationsOnly:true})
       const staleItems=new Set()
@@ -361,8 +387,20 @@ export function collector(orca, run = cli) {
       const hiddenTrees = trees.filter(isBoardWorkspace).map(t=>({...t, hidden:true}))
       return {host, bots, items, chats, times, agents,
         trees:trees.filter(t=>!isBoardWorkspace(t)), hiddenTrees,
-        projects, workers:relations, staleRelations:stale, staleItems, spaces:hostSpaces.filter(s=>!isBoardWorkspace(s)), hiddenSpaces}
+        projects, remoteWorkers:history.rows.filter(w=>w.remote), workers:relations, staleRelations:stale, staleItems, spaces:hostSpaces.filter(s=>!isBoardWorkspace(s)), hiddenSpaces}
     }))
+    const remote=data.flatMap(d=>d.host.id==='local' ? [] : d.remoteWorkers)
+    if (remote.length) {
+      const owners=await creators(remote).catch(()=>{
+        problems.push({host:'local',label:'跨主机派发关联',source:'派发关联',code:'remote_creator_unavailable',at:null,relationsOnly:true})
+        return []
+      })
+      for (const d of data) d.remoteWorkers=d.remoteWorkers.map(w=>{
+        const matches=owners.filter(o=>o.environment_id===d.host.id && o.dispatch_id===w.dispatch && o.task_id===w.task)
+        const owner=matches.length===1 ? matches[0] : null
+        return {...w,creator:owner?.creator_orca_session_id,title:owner?.task_title}
+      })
+    }
     for (const id of identities.keys()) if (!hosts.some(h=>h.id===id)) { identities.delete(id); histories.delete(id) }
     for (const key of cache.keys()) if (!used.has(key)) cache.delete(key)
     return {data, problems}
