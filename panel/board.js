@@ -1,5 +1,5 @@
 import {progress,workerList} from './workers.js'
-import {t,english,locale,translateShell,rowTitle} from './locale.js'
+import {t,english,locale,translateShell,rowTitle,matchesMessage} from './locale.js'
 import {taskDataReady,taskDataIssue} from './health.js'
 import {railControls} from './rail.js'
 import {reloadControls} from './reload.js'
@@ -14,7 +14,7 @@ import {clearImages,displayImages,previewImages} from './images.js'
 import {copy} from './document-tools.mjs'
 import {detailDocuments,linkTaskFiles} from './documents.js'
 import {conversationPanel,verificationMessage} from './conversation.js'
-import {createApprovalDock,mergeScopedReceipts,normalizeReceiptKey,normalizeReceipts,questionIdentity} from './approval-dock.js'
+import {createApprovalDock,createReceiptStore,normalizeReceiptKey,normalizeReceipts,questionIdentity} from './approval-dock.js'
 
 translateShell()
 const views = {status:{...initial,mode:'status'},group:{...initial}}
@@ -51,79 +51,64 @@ const drawerSize = setupSidebars(request,message)
 let readTimer,readOrigin,verificationTimer
 let approvalDock
 const inFlight = new Map()
-const confirmedReceipts = new Map()
-const revocableUnknowns = new Map()
-const uncertainDeliveries = new Map()
+const inFlightScopes = new Map()
+const tokenScopes = new Map()
+const receiptStore = createReceiptStore()
 let settleSequence = 0
 const isInFlight = key => (inFlight.get(key)?.size || 0) > 0
+const isScopeInFlight = scope => Boolean(scope && (inFlightScopes.get(scope) || 0) > 0)
 const hasAnyInFlight = () => inFlight.size > 0
-function addInFlight(key, token) {
+function addInFlight(key, token, scope = null) {
   let set = inFlight.get(key)
   if (!set) { set = new Set(); inFlight.set(key, set) }
   set.add(token)
+  if (scope) {
+    tokenScopes.set(token, scope)
+    inFlightScopes.set(scope, (inFlightScopes.get(scope) || 0) + 1)
+  }
 }
 function removeInFlight(key, token) {
   const set = inFlight.get(key)
-  if (!set) return
-  set.delete(token)
-  if (!set.size) inFlight.delete(key)
+  if (set) {
+    set.delete(token)
+    if (!set.size) inFlight.delete(key)
+  }
+  const scope = tokenScopes.get(token)
+  if (scope) {
+    tokenScopes.delete(token)
+    const next = (inFlightScopes.get(scope) || 0) - 1
+    if (next > 0) inFlightScopes.set(scope, next)
+    else inFlightScopes.delete(scope)
+  }
 }
 function receiptScopeFor(row, revision) {
   if (!row) return null
   return JSON.stringify([row.host ?? null, row.id ?? null, draftSession(row) ?? null,
     row.roundId ?? null, row.at ?? null, revision ?? null])
 }
-function confirmedSetFor(scope) {
-  return scope ? confirmedReceipts.get(scope) || null : null
+function isProtectedScope(scope) {
+  if (!scope) return false
+  if (isScopeInFlight(scope)) return true
+  return Boolean(selected && detail && receiptScopeFor(selected, detail.revision) === scope)
 }
-function recordConfirmed(scope, keys) {
-  if (!scope) return
-  let set = confirmedReceipts.get(scope)
-  if (!set) { set = new Set(); confirmedReceipts.set(scope, set) }
-  for (const k of keys) set.add(normalizeReceiptKey(k))
-  const unc = uncertainDeliveries.get(scope)
-  if (unc) {
-    for (const k of keys) unc.delete(normalizeReceiptKey(k))
-    if (!unc.size) uncertainDeliveries.delete(scope)
-  }
-  const rev = revocableUnknowns.get(scope)
-  if (rev) {
-    for (const k of keys) rev.delete(normalizeReceiptKey(k))
-    if (!rev.size) revocableUnknowns.delete(scope)
-  }
+function isAuthoritativeDetailReceipts(row, data) {
+  if (!row || !data) return false
+  if (!row.canReply || data.readOnly || !data.access || data.verification) return false
+  if (!data.receipts || typeof data.receipts !== 'object' || Array.isArray(data.receipts)) return false
+  if (typeof data._detailSeq !== 'number') return false
+  if (lastError || !board || !taskDataReady(board, row.host)) return false
+  const latest = board.rows.find(r=>r.id===row.id && r.host===row.host &&
+    r.source===row.source && r.botId===row.botId)
+  if (latest && !latest.canReply) return false
+  return true
 }
-function recordUncertain(scope, keys) {
-  if (!scope) return
-  let set = uncertainDeliveries.get(scope)
-  if (!set) { set = new Set(); uncertainDeliveries.set(scope, set) }
-  for (const k of keys) set.add(normalizeReceiptKey(k))
-}
-function recordRevocable(scope, keys, seq) {
-  if (!scope) return
-  let map = revocableUnknowns.get(scope)
-  if (!map) { map = new Map(); revocableUnknowns.set(scope, map) }
-  const unc = uncertainDeliveries.get(scope)
-  for (const k of keys) {
-    const nk = normalizeReceiptKey(k)
-    if (!unc?.has(nk)) map.set(nk, seq)
-  }
-}
-function clearableUnknownKeysFor(scope, detailSeq, key) {
-  if (!scope || isInFlight(key)) return null
-  const map = revocableUnknowns.get(scope)
-  if (!map?.size) return null
-  const unc = uncertainDeliveries.get(scope)
-  const out = new Set()
-  for (const [k, seq] of map.entries()) {
-    if (!unc?.has(k) && typeof detailSeq === 'number' && detailSeq >= seq) out.add(k)
-  }
-  return out.size ? out : null
-}
-function uncertainSetFor(scope) {
-  return scope ? uncertainDeliveries.get(scope) || null : null
-}
+const SAME_SESSION_BUSY_REJECTIONS = [
+  '当前会话正在发送或切换模型，请稍后重试',
+  '当前会话正在发送'
+]
 const PRE_SEND_REJECTIONS = [
   '会话标识已变化，请刷新',
+  '会话不唯一，送达待核对，请查看原会话',
   '任务已变化，请刷新',
   '任务已变化，请重新打开详情',
   '数据不完整，请先刷新',
@@ -133,12 +118,13 @@ const PRE_SEND_REJECTIONS = [
   '请先打开原会话',
   '会话状态已变化，请在原会话中核对',
   '事项或问题已变化，请重新打开详情',
-  '当前会话正在发送或切换模型，请稍后重试',
   '请选完所有待答项后一起提交'
 ]
+function isSameSessionBusyRejection(messageText) {
+  return SAME_SESSION_BUSY_REJECTIONS.some(code=>matchesMessage(messageText,code))
+}
 function isConfirmedPreSendRejection(messageText) {
-  if (!messageText) return false
-  return PRE_SEND_REJECTIONS.some(code=>messageText === code || messageText === t(code))
+  return PRE_SEND_REJECTIONS.some(code=>matchesMessage(messageText,code))
 }
 const chat = conversationPanel(api,request,syncDetail,phase=>{
   if (phase==='close') return closeDetail()
@@ -792,7 +778,7 @@ function syncDetail() {
     $('reply').value=''
     $('children').replaceChildren()
     $('links').replaceChildren()
-    $('combined').hidden=$('compose').hidden=true
+    $('compose').hidden=true
     $('send').disabled=$('reply').readOnly=true
     $('criteria').textContent=''
     modelControls.reset()
@@ -917,7 +903,17 @@ function syncDetail() {
     review.onclick=()=>{
       if (!board.rows.includes(row) || selected?.id!==row.id || isInFlight(draftKey(selected)) || modelControls.busy()) return
       if (canKeepDraft) void reviewDetail(row,review)
-      else void openDetail(row)
+      else {
+        const sameCandidate = Boolean(
+          selected && detail &&
+          row.id===selected.id && row.host===selected.host &&
+          draftSession(row)===draftSession(selected) &&
+          (row.roundId ?? null)===(selected.roundId ?? null) &&
+          row.revision===detail.revision &&
+          row.canReply===selected.canReply
+        )
+        void openDetail(row,null,undefined,sameCandidate && Boolean(selected.checked),sameCandidate)
+      }
     }
   }
 }
@@ -995,17 +991,18 @@ function clearCard() {
   nativeCard = null
 }
 
-function displayDetail(r,data,native,prevContext=null) {
+function displayDetail(r,data,native,prevContext=null,{rerender=false}={}) {
   documents = detailDocuments(native?.renderDocument)
   const mountCard = native?.mount
   const scope = receiptScopeFor(r,data.revision)
   const sameScopePrev = prevContext?.scope===scope ? prevContext.detail : null
-  const allowClearUnknownKeys = data._authoritativeReceipts ? clearableUnknownKeysFor(scope,data._detailSeq,draftKey(r)) : null
-  data.receipts = mergeScopedReceipts(sameScopePrev?.receipts || {}, data.receipts || {}, {
-    authoritative:Boolean(data._authoritativeReceipts),
-    allowClearUnknownKeys,
-    confirmedKeys:confirmedSetFor(scope),
-    uncertainKeys:uncertainSetFor(scope)
+  const authoritative = !rerender && isAuthoritativeDetailReceipts(r,data)
+  data.receipts = receiptStore.reconcile(scope,data.receipts,{
+    authoritative,
+    detailSeq:data._detailSeq,
+    inFlight:isInFlight(draftKey(r)) || isScopeInFlight(scope),
+    currentReceipts:sameScopePrev?.receipts || null,
+    isProtectedScope
   })
   // Initialize grouped once on first binding of fresh detail data. Same-object
   // re-renders and React onError fallbacks keep the original grouped & picks.
@@ -1072,7 +1069,7 @@ function displayDetail(r,data,native,prevContext=null) {
           clearCard()
           $('children').replaceChildren()
           $('links').replaceChildren()
-          displayDetail(r,data,null)
+          displayDetail(r,data,null,null,{rerender:true})
         })
       }
     })
@@ -1084,9 +1081,11 @@ function displayDetail(r,data,native,prevContext=null) {
   }
   if (useCard) mount(data.images)
   else $('choices').replaceChildren(...data.choices.map(decision))
-  void displayImages(r,data,api,source=>nativeCard || mount(source)).finally(()=>{
-    if (detail===data) approvalDock.invalidateMetrics()
-  })
+  if (data.images || data.hasHistory) {
+    void displayImages(r,data,api,source=>nativeCard || mount(source)).finally(()=>{
+      if (detail===data) approvalDock.invalidateMetrics()
+    })
+  }
   const replyCount = data.choices.length===1 && !data.choices[0].multi ? data.choices[0].replies.length : 0
   $('compose').classList.toggle('other',replyCount>0)
   $('replyBox').dataset.number = replyCount ? replyCount+1 : ''
@@ -1171,7 +1170,7 @@ async function loadDetail(row,retain) {
     ...retain && {resume:retain.ticket,access:retain.access}})
   if ((data.conversationKey??null)!==(row.conversationKey??null) || data.at!==row.at || data.revision!==row.revision || (data.roundId ?? null)!==(row.roundId ?? null) ||
       data.lane!==row.lane) throw new Error(t('任务已变化，请重新打开'))
-  return {...data,_detailSeq:requestedAtSeq,_authoritativeReceipts:Boolean(row.canReply)}
+  return {...data,_detailSeq:requestedAtSeq}
 }
 
 async function refreshConversation(row) {
@@ -1252,6 +1251,7 @@ function queueRead() {
 async function reviewDetail(row,review) {
   // Keep the current editor mounted until the replacement is ready, including during retries.
   const origin = selected
+  const original = detail
   review.disabled = true
   review.textContent = t('正在读取…')
   try {
@@ -1266,7 +1266,13 @@ async function reviewDetail(row,review) {
       drafts.delete(draftKey(origin))
       drafts.set(draftKey(latest),draft)
     }
-    void openDetail(latest,null,data)
+    const sameQuestionSameRev = Boolean(
+      origin && original &&
+      questionIdentity(origin,original,draftSession(origin))===questionIdentity(latest,data,draftSession(latest)) &&
+      original.revision===data.revision &&
+      !data.readOnly && Boolean(data.access)
+    )
+    void openDetail(latest,null,data,sameQuestionSameRev ? Boolean(origin.checked) : false,sameQuestionSameRev)
   } catch (error) {
     review.disabled = false
     review.textContent = t('重试')
@@ -1319,7 +1325,7 @@ async function openDetail(r,trigger,loaded,checked=false,preserveSelection=false
   $('children').replaceChildren()
   $('choices').replaceChildren()
   $('original').textContent = ''
-  for (const id of ['original','result','combined','compose','background','completion','progress']) $(id).hidden = true
+  for (const id of ['original','result','compose','background','completion','progress']) $(id).hidden = true
   syncJump(r)
   updateReading()
   $('reply').value = drafts.get(draftKey(r)) || ''
@@ -1329,6 +1335,15 @@ async function openDetail(r,trigger,loaded,checked=false,preserveSelection=false
     if (selected!==selection) return
     const fresh=board.rows.find(row=>row.id===r.id)
     if (!fresh || draftSession(fresh)!==draftSession(r)) throw new Error(t('会话标识已变化，请刷新'))
+    if (preserveSelection && prevContext && (
+      questionIdentity(r,data,draftSession(r))!==prevContext.qKey ||
+      data.revision!==prevContext.detail.revision ||
+      data.readOnly || !data.access
+    )) {
+      approvalDock.resetSelection(false)
+      prevContext.preservePicks = false
+      selection.checked = false
+    }
     displayDetail(r,data,native,prevContext)
   } catch(error) {
     if (selected!==selection) return
@@ -1349,7 +1364,7 @@ async function submit(answer) {
   if (normalizedReceipts.manual || keys.some(key=>normalizedReceipts[key])) return
   const manual = keys[0]==='manual'
   const token = Symbol('reply')
-  addInFlight(rowDraftKey,token)
+  addInFlight(rowDraftKey,token,scope)
   syncDetail()
   feedback(t('正在提交…'))
   try {
@@ -1357,36 +1372,36 @@ async function submit(answer) {
       at:row.at,roundId:row.roundId,version:current.version,
       revision:current.revision,...answer,confirm:true,locale,modelRevision:modelControls.revision()})
     // Direct success confirmation before releasing the in-flight token.
-    recordConfirmed(scope,keys)
-    const acceptedPatch = Object.fromEntries(keys.map(k=>[k,'accepted']))
-    current.receipts = mergeScopedReceipts(current.receipts,acceptedPatch,{confirmedKeys:confirmedSetFor(scope)})
+    const merged = receiptStore.recordConfirmed(scope,keys,isProtectedScope)
+    current.receipts = merged
     if (manual) drafts.delete(rowDraftKey)
     if (selected && draftKey(selected)===rowDraftKey) {
       if (detail && detail!==current && receiptScopeFor(selected,detail.revision)===scope) {
-        detail.receipts = mergeScopedReceipts(detail.receipts,acceptedPatch,{confirmedKeys:confirmedSetFor(scope)})
+        detail.receipts = merged
       }
       if (manual) $('reply').value = ''
       feedback(result)
     } else message(row.title+' · '+result)
   } catch(error) {
     const settledSeq = ++settleSequence
-    if (modelControls.blocked(error.message)) {
+    if (isSameSessionBusyRejection(error.message)) {
+      // Same-session busy runs before reservation: feedback only, never synthesize local failed or lock another card.
+      if (detail===current && modelControls.blocked(error.message)) modelControls.changed(row.id)
+    } else if (modelControls.blocked(error.message)) {
       // A model guard runs before admission. No delivery receipt was reserved.
       if (detail===current) modelControls.changed(row.id)
     } else if (isConfirmedPreSendRejection(error.message)) {
-      recordRevocable(scope,keys,settledSeq)
-      const failedPatch = Object.fromEntries(keys.map(k=>[k,'failed']))
-      current.receipts = mergeScopedReceipts(current.receipts,failedPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+      const merged = receiptStore.recordPreSendRejection(scope,keys,settledSeq,isProtectedScope)
+      current.receipts = merged
       if (detail && detail!==current && selected && receiptScopeFor(selected,detail.revision)===scope) {
-        detail.receipts = mergeScopedReceipts(detail.receipts,failedPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+        detail.receipts = merged
       }
     } else {
       // Fail closed: any delivery-unconfirmed, timeout, or unknown error stays locked for manual check.
-      recordUncertain(scope,keys)
-      const unknownPatch = Object.fromEntries(keys.map(k=>[k,'unknown']))
-      current.receipts = mergeScopedReceipts(current.receipts,unknownPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+      const merged = receiptStore.recordUncertain(scope,keys,isProtectedScope)
+      current.receipts = merged
       if (detail && detail!==current && selected && receiptScopeFor(selected,detail.revision)===scope) {
-        detail.receipts = mergeScopedReceipts(detail.receipts,unknownPatch,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
+        detail.receipts = merged
       }
     }
     if (detail===current) feedback(error.message,true)
@@ -1565,14 +1580,35 @@ const visible = observeVisibility(request,()=>fetchBoard(false,true),cancelRead)
 api.plugin.on('updated',()=>visible() && fetchBoard())
 api.plugin.on('model-changed',data=>modelControls.changed(data.id))
 api.plugin.on('reply-state',data=>{
-  if (!detail || !selected || selected.id!==data.id || selected.at!==data.at || selected.roundId!==data.roundId ||
-      (selected.conversationKey??null)!==(data.conversationKey??null) || detail.revision!==data.revision) return
-  const scope = receiptScopeFor(selected,detail.revision)
-  const incoming = data.receipts ? normalizeReceipts(data.receipts) : {[normalizeReceiptKey(data.key)]:data.status}
-  const acceptedKeys = Object.entries(incoming).filter(([,v])=>v==='accepted').map(([k])=>k)
-  if (acceptedKeys.length) recordConfirmed(scope,acceptedKeys)
-  detail.receipts = mergeScopedReceipts(detail.receipts,incoming,{confirmedKeys:confirmedSetFor(scope),uncertainKeys:uncertainSetFor(scope)})
-  syncDetail()
+  const incoming = data.receipts
+    ? normalizeReceipts(data.receipts)
+    : (data.key != null && data.status ? {[normalizeReceiptKey(data.key)]:data.status} : null)
+  if (!incoming) return
+  const matchesSelected = Boolean(
+    detail && selected && selected.id===data.id && selected.at===data.at &&
+    (selected.roundId ?? null)===(data.roundId ?? null) &&
+    (selected.conversationKey ?? null)===(data.conversationKey ?? null) &&
+    (detail.revision ?? null)===(data.revision ?? null)
+  )
+  const targetRow = matchesSelected
+    ? selected
+    : board?.rows?.find(r=>
+        r.id===data.id && r.at===data.at &&
+        (r.roundId ?? null)===(data.roundId ?? null) &&
+        (r.conversationKey ?? null)===(data.conversationKey ?? null) &&
+        (r.revision ?? null)===(data.revision ?? null)
+      )
+  if (!targetRow) return
+  const scope = receiptScopeFor(targetRow,data.revision ?? null)
+  const merged = receiptStore.reconcile(scope,incoming,{
+    inFlight:isInFlight(draftKey(targetRow)) || isScopeInFlight(scope),
+    currentReceipts:matchesSelected ? detail.receipts : null,
+    isProtectedScope
+  })
+  if (matchesSelected) {
+    detail.receipts = merged
+    syncDetail()
+  }
 })
 setInterval(()=>{
   if (!visible()) return

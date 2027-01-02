@@ -6,8 +6,11 @@ import {
   computeDockFit,
   contentFingerprint,
   createApprovalDock,
+  createReceiptStore,
   deriveApprovalState,
+  evaluateAskCardKeydown,
   evaluateOptionKey,
+  isOptionFullyVisible,
   mergeScopedReceipts,
   normalizeReceiptKey,
   pillSummaryText,
@@ -17,6 +20,67 @@ import {formatApprovalCount,formatApprovalHeader} from './locale.js'
 
 const page = readFileSync(new URL('./index.html',import.meta.url),'utf8')
 const css = readFileSync(new URL('./board.css',import.meta.url),'utf8')
+
+function rect(left, top, width, height) {
+  return {left, top, width, height, right:left + width, bottom:top + height, x:left, y:top}
+}
+
+function setBoxMetrics(el, r, {clientWidth = r.width, clientHeight = r.height, offsetWidth = r.width, offsetHeight = r.height} = {}) {
+  el.getBoundingClientRect = ()=>r
+  Object.defineProperty(el,'clientWidth',{configurable:true,get:()=>clientWidth})
+  Object.defineProperty(el,'clientHeight',{configurable:true,get:()=>clientHeight})
+  Object.defineProperty(el,'offsetWidth',{configurable:true,get:()=>offsetWidth})
+  Object.defineProperty(el,'offsetHeight',{configurable:true,get:()=>offsetHeight})
+}
+
+function createDockDom(t, {stageWidth = 460, stageHeight = 520} = {}) {
+  const {window} = new JSDOM(page,{pretendToBeVisual:true})
+  const {document} = window
+  const styleEl = document.createElement('style')
+  styleEl.textContent = css
+  document.head.append(styleEl)
+  const frames = new Map()
+  let nextFrame = 1
+  window.requestAnimationFrame = fn=>{
+    const id = nextFrame++
+    frames.set(id, fn)
+    return id
+  }
+  window.cancelAnimationFrame = id=>{ frames.delete(id) }
+  const flushFrames = ()=>{
+    const pending = [...frames.entries()]
+    frames.clear()
+    for (const [,fn] of pending) fn(performance.now())
+  }
+  // Intentionally do NOT attach requestAnimationFrame/cancelAnimationFrame to globalThis
+  // to verify production code uses document.defaultView instead of bare globals.
+  class ResizeObserver { observe() {} disconnect() {} }
+  window.ResizeObserver = ResizeObserver
+  Object.assign(globalThis,{window,document})
+  const $ = id=>document.getElementById(id)
+  $('drawer').hidden = false
+  $('drawer').setAttribute('data-chat','')
+  $('chatStage').hidden = false
+  $('conversation').hidden = false
+  $('chatBar').hidden = false
+  $('chatToggle').hidden = false
+
+  setBoxMetrics(document.body, rect(0, 0, 1024, 768))
+  setBoxMetrics($('drawer'), rect(564, 0, 460, 768))
+  setBoxMetrics($('chatStage'), rect(564, 80, stageWidth, stageHeight))
+  setBoxMetrics($('approvalDock'), rect(564, 240, stageWidth, 260))
+  setBoxMetrics($('approvalCard'), rect(576, 246, stageWidth - 24, 244))
+  setBoxMetrics($('approvalBody'), rect(576, 280, stageWidth - 24, 180))
+
+  const cleanup = []
+  t.after(()=>{
+    for (const fn of cleanup) fn()
+    frames.clear()
+    window.close()
+    for (const k of ['window','document']) delete globalThis[k]
+  })
+  return {window, document, $, flushFrames, frames, onCleanup:fn=>cleanup.push(fn)}
+}
 
 function baseCtx(overrides={}) {
   const row = {id:'local/item/1',host:'local',lane:'needs',number:42,canReply:true,replied:false,at:100,roundId:null}
@@ -66,7 +130,7 @@ test('Step 0 null short-circuit handles missing ctx/selected/detail/row/inChatVi
   }
 })
 
-test('deriveApprovalState enforces live row.lane, mixed-question multi indexing, manual exit and anomalies',()=>{
+test('deriveApprovalState enforces live row.lane, mixed-question multi indexing, manual exit, !access and !available distinctions',()=>{
   // Live row moved out of needs even if selected.lane is stale
   const moved = baseCtx()
   moved.row.lane = 'running'
@@ -139,18 +203,41 @@ test('deriveApprovalState enforces live row.lane, mixed-question multi indexing,
   assert.equal(resAudit.kind,'audit-completed')
   assert.equal(resAudit.canQuickSubmit,false)
 
-  // Missing access disables quick submit
+  // Missing access -> kind MUST be restricted (never single-immediate / Click to send!)
   const noAccess = baseCtx()
   noAccess.detail.access = null
   const resNoAcc = deriveApprovalState(noAccess)
+  assert.equal(resNoAcc.kind,'restricted')
+  assert.equal(resNoAcc.restrictReason,'readonly')
   assert.equal(resNoAcc.canQuickSubmit,false)
   assert.equal(resNoAcc.canImmediateSend,false)
+
+  // !available without any accepted receipt -> unavailable-question (NOT partially-answered)
+  const missingEvent = baseCtx()
+  missingEvent.detail.available = false
+  missingEvent.detail.event = null
+  const resMissingEvt = deriveApprovalState(missingEvent)
+  assert.equal(resMissingEvt.kind,'restricted')
+  assert.equal(resMissingEvt.restrictReason,'unavailable-question')
+
+  // !available WITH an accepted receipt -> partially-answered
+  const partialUnavail = baseCtx()
+  partialUnavail.detail.available = false
+  partialUnavail.detail.choices = [
+    {question:'Q1',multi:false,replies:[{label:'A'}]},
+    {question:'Q2',multi:false,replies:[{label:'B'}]}
+  ]
+  partialUnavail.detail.receipts = {'0':'accepted'}
+  const resPartialUnavail = deriveApprovalState(partialUnavail)
+  assert.equal(resPartialUnavail.kind,'restricted')
+  assert.equal(resPartialUnavail.restrictReason,'partially-answered')
 })
 
-test('computeDockFit applies exact floor(H) >= ceil(E), fallback/native boundaries and space priority',()=>{
+test('computeDockFit applies exact floor(H) >= ceil(E), distinguishes unmeasured vs real S=0, and keeps space priority',()=>{
   // Fractional pixel boundary: H = min(0.52*451.54, 451.54-210) = 234.8008, E = 234.2 -> floor(234.8)=234 < ceil(234.2)=235 -> COLLAPSED
   const frac = computeDockFit({
     stageHeight:451.54,
+    stageWidth:460,
     needNativeReserve:true,
     pillHeight:56,
     expandedMinHeight:234.2,
@@ -161,36 +248,46 @@ test('computeDockFit applies exact floor(H) >= ceil(E), fallback/native boundari
   assert.equal(frac.canExpand,false)
   assert.equal(frac.spaceConstrained,true)
 
-  // Fallback S=240 and S=320 with P=56, E=200 -> H=120 / 166.4 < 200 -> COLLAPSED (never unreachable)
+  // Fallback S=240 and S=320 with P=56, E=200 -> H=120 / 166.4 < 200 -> COLLAPSED
   for (const S of [240,320]) {
-    const f = computeDockFit({stageHeight:S,needNativeReserve:false,pillHeight:56,expandedMinHeight:200,userPreference:'expanded',readonlyConstraint:false})
+    const f = computeDockFit({stageHeight:S,stageWidth:460,needNativeReserve:false,pillHeight:56,expandedMinHeight:200,userPreference:'expanded',readonlyConstraint:false})
     assert.equal(f.mode,'COLLAPSED')
     assert.equal(f.canExpand,false)
     assert.equal(f.showChatBarJump,false)
   }
 
   // Native S=450, E=240 -> H=234 < 240 -> COLLAPSED
-  const nat450 = computeDockFit({stageHeight:450,needNativeReserve:true,pillHeight:56,expandedMinHeight:240,userPreference:'expanded',readonlyConstraint:false})
+  const nat450 = computeDockFit({stageHeight:450,stageWidth:460,needNativeReserve:true,pillHeight:56,expandedMinHeight:240,userPreference:'expanded',readonlyConstraint:false})
   assert.equal(nat450.mode,'COLLAPSED')
   assert.equal(nat450.canExpand,false)
 
   // Native S=240 -> S-210=30 < P=56 -> HIDDEN + showChatBarJump
-  const nat240 = computeDockFit({stageHeight:240,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:'expanded',readonlyConstraint:false})
+  const nat240 = computeDockFit({stageHeight:240,stageWidth:460,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:'expanded',readonlyConstraint:false})
   assert.equal(nat240.mode,'HIDDEN')
   assert.equal(nat240.showChatBarJump,true)
 
   // P boundary +-1px (native reserve=210, P=56 -> S=265 HIDDEN+jump, S=266 COLLAPSED)
-  assert.equal(computeDockFit({stageHeight:265,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false}).showChatBarJump,true)
-  assert.equal(computeDockFit({stageHeight:266,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false}).mode,'COLLAPSED')
+  assert.equal(computeDockFit({stageHeight:265,stageWidth:460,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false}).showChatBarJump,true)
+  assert.equal(computeDockFit({stageHeight:266,stageWidth:460,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false}).mode,'COLLAPSED')
 
   // E boundary +-1px (native reserve=210, E=200 -> S=409 H=199 COLLAPSED, S=410 H=200 EXPANDED)
-  assert.equal(computeDockFit({stageHeight:409,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false}).mode,'COLLAPSED')
-  const ok410 = computeDockFit({stageHeight:410,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false})
+  assert.equal(computeDockFit({stageHeight:409,stageWidth:460,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false}).mode,'COLLAPSED')
+  const ok410 = computeDockFit({stageHeight:410,stageWidth:460,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false})
   assert.equal(ok410.mode,'EXPANDED')
   assert.equal(ok410.maxHeight,200)
 
-  // Zero stage height returns zeroSize=true
-  assert.equal(computeDockFit({stageHeight:0,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false}).zeroSize,true)
+  // Real S=0 (laid-out stageWidth > 0, stageHeight = 0): HIDDEN + showChatBarJump, NOT unmeasured
+  const realZero = computeDockFit({stageHeight:0,stageWidth:460,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:'expanded',readonlyConstraint:false})
+  assert.equal(realZero.mode,'HIDDEN')
+  assert.equal(realZero.spaceConstrained,true)
+  assert.equal(realZero.showChatBarJump,true)
+  assert.equal(realZero.unmeasured,false)
+
+  // Unlaid-out stage (width = 0, height = 0): HIDDEN + unmeasured + reachable jump
+  const unlaid = computeDockFit({stageHeight:0,stageWidth:0,needNativeReserve:true,pillHeight:56,expandedMinHeight:200,userPreference:null,readonlyConstraint:false})
+  assert.equal(unlaid.mode,'HIDDEN')
+  assert.equal(unlaid.unmeasured,true)
+  assert.equal(unlaid.showChatBarJump,true)
 })
 
 test('evaluateOptionKey enforces strict expanded plain-DOM single-question focus guards',()=>{
@@ -225,7 +322,6 @@ test('evaluateOptionKey enforces strict expanded plain-DOM single-question focus
   assert.equal(evaluateOptionKey(valid),0)
   assert.equal(evaluateOptionKey({...valid,key:'3'}),2)
 
-  // Negative cases: every single guard must return null
   for (const patch of [
     {isTrusted:false},
     {defaultPrevented:true},
@@ -260,37 +356,163 @@ test('evaluateOptionKey enforces strict expanded plain-DOM single-question focus
   }
 })
 
-test('mergeScopedReceipts normalizes keys, preserves accepted, clears revoked pre-reservations only when authorized',()=>{
+test('P0-1 real DOM geometry rejects 1px top/bottom edges, clipped labels, scrollbar overlap, clipped focus, oversized rows, and clipping ancestors; allows only fully visible options',t=>{
+  const {window, document, $, onCleanup} = createDockDom(t)
+  document.hasFocus = ()=>true
+
+  const stateCtx = baseCtx()
+  stateCtx.hasCombined = false
+  stateCtx.isReactCard = false
+  stateCtx.canActOnDecision = ()=>true
+  let replies = 0
+  const dock = createApprovalDock({
+    getContext:()=>stateCtx,
+    chat:{ready:()=>true,connecting:()=>false,willUseNative:()=>true},
+    onDiscreteRelayout:()=>{},
+    onOpenDetails:()=>{},
+    onSync:()=>dock.sync(stateCtx),
+    onActivateOption:()=>{ replies++ }
+  })
+  onCleanup(()=>dock.dispose())
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'EXPANDED')
+
+  // Build real DOM structure identical to board.js decision()
+  const sec = document.createElement('section')
+  sec.className = 'decision'
+  sec.innerHTML = `<div class="options">
+    <div class="option-row"><button class="option" aria-labelledby="answer-0-0"><b>1</b></button><span id="answer-0-0">继续执行</span></div>
+    <div class="option-row"><button class="option" aria-labelledby="answer-0-1"><b>2</b></button><span id="answer-0-1">暂缓处理</span></div>
+  </div>`
+  $('choices').replaceChildren(sec)
+  const [opt1, opt2] = sec.querySelectorAll('.option')
+  const [badge1, badge2] = sec.querySelectorAll('.option b')
+  const [label1, label2] = sec.querySelectorAll('.option-row > span')
+
+  // Scroll container inner box: left=580, top=100, width=400 (clientWidth=386 -> 14px scrollbar -> innerRight=966), height=180 (bottom=280)
+  setBoxMetrics($('approvalCard'), rect(576, 60, 412, 240))
+  setBoxMetrics($('approvalBody'), rect(580, 100, 400, 180), {clientWidth:386, clientHeight:180})
+
+  function placeOption(btn, badge, label, top, height = 35, labelRight = 920) {
+    setBoxMetrics(btn, rect(588, top, 370, height))
+    setBoxMetrics(badge, rect(596, top + 8, 18, 18))
+    setBoxMetrics(label, rect(624, top + 7, Math.max(10, labelRight - 624), Math.max(10, height - 14)))
+  }
+
+  const trustedKey = (key, target) => ({
+    isTrusted:true,
+    defaultPrevented:false,
+    repeat:false,
+    isComposing:false,
+    keyCode:48 + Number(key),
+    shiftKey:false,
+    ctrlKey:false,
+    metaKey:false,
+    altKey:false,
+    key,
+    target,
+    composedPath:()=>[target, sec, $('askCard')]
+  })
+
+  // 1. Positive case: BOTH focused opt1 and target opt2 fully inside effective inner box, ancestors and viewport
+  placeOption(opt1, badge1, label1, 110, 35)
+  placeOption(opt2, badge2, label2, 155, 35)
+  opt1.focus()
+  assert.equal(isOptionFullyVisible(opt1, $('approvalBody')), true)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), true)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), 1)
+
+  // Production DOM dispatchEvent is untrusted -> MUST NOT fire even when fully visible
+  opt1.dispatchEvent(new window.KeyboardEvent('keydown',{key:'2',bubbles:true}))
+  assert.equal(replies, 0)
+
+  // 2. Bottom edge 1px exposed: scrollBox [100,280], opt2 [279,314] -> MUST reject (reply===0)
+  placeOption(opt1, badge1, label1, 110, 35)
+  placeOption(opt2, badge2, label2, 279, 35)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 3. Top edge 1px exposed: scrollBox [100,280], opt2 [66,101] -> MUST reject
+  placeOption(opt2, badge2, label2, 66, 35)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 4. Text label clipped by vertical scrollbar (innerRight=966, labelRight=975) -> MUST reject
+  placeOption(opt2, badge2, label2, 155, 35, 975)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 5. Text label clipped vertically below scrollBox bottom even when button box fits -> MUST reject
+  setBoxMetrics(opt2, rect(588, 240, 370, 35))
+  setBoxMetrics(badge2, rect(596, 248, 18, 18))
+  setBoxMetrics(label2, rect(624, 260, 200, 25)) // bottom=285 > 280
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 6. Focused button partially clipped at top (opt1 [95,130]), while target opt2 is fully visible -> MUST reject
+  placeOption(opt1, badge1, label1, 95, 35)
+  placeOption(opt2, badge2, label2, 155, 35)
+  assert.equal(isOptionFullyVisible(opt1, $('approvalBody')), false)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), true)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 7. Oversized option taller than scroll container (height 210 > 180) -> MUST reject numeric quick-send
+  placeOption(opt1, badge1, label1, 105, 35)
+  placeOption(opt2, badge2, label2, 100, 210)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 8. Clipping ancestor (#approvalCard) clips opt2 (card bottom=200 < opt2 bottom=230) -> MUST reject
+  setBoxMetrics($('approvalCard'), rect(576, 60, 412, 140)) // bottom=200
+  placeOption(opt1, badge1, label1, 110, 35)
+  placeOption(opt2, badge2, label2, 195, 35) // inside approvalBody [100,280] but clipped by approvalCard [60,200]
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+  assert.equal(replies, 0)
+})
+
+test('mergeScopedReceipts and createReceiptStore preserve accepted, enforce detailSeq on revocable unknown/failed, and bound cache size',()=>{
   assert.equal(normalizeReceiptKey(0),'0')
-  // Never downgrade accepted to late unknown or failed
+  assert.deepEqual(mergeScopedReceipts({'0':'accepted'},{0:'unknown'}),{'0':'accepted'})
+  assert.deepEqual(mergeScopedReceipts({'0':'accepted'},{0:'failed'}),{'0':'accepted'})
+  assert.deepEqual(mergeScopedReceipts({'0':'failed','1':'unknown'},{},{authoritative:true}),{'1':'unknown'})
+  // Sequence-gated failed clearing via allowClearFailedKeys
   assert.deepEqual(
-    mergeScopedReceipts({'0':'accepted'},{0:'unknown'}),
-    {'0':'accepted'}
+    mergeScopedReceipts({'0':'failed'},{},{authoritative:true,allowClearFailedKeys:new Set()}),
+    {'0':'failed'}
   )
-  assert.deepEqual(
-    mergeScopedReceipts({'0':'accepted'},{0:'failed'}),
-    {'0':'accepted'}
-  )
-  // Authoritative empty read clears local failed, preserves persisted unknown unless in allowClearUnknownKeys
-  assert.deepEqual(
-    mergeScopedReceipts({'0':'failed','1':'unknown'},{},{authoritative:true}),
-    {'1':'unknown'}
-  )
-  // Revocable pre-reservation clears on authoritative empty read when allowed and not uncertain
   assert.deepEqual(
     mergeScopedReceipts({'1':'unknown'},{},{authoritative:true,allowClearUnknownKeys:new Set(['1'])}),
     {}
   )
-  // Post-send uncertain unknown NEVER clears even if read is empty
   assert.deepEqual(
     mergeScopedReceipts({'1':'unknown'},{},{authoritative:true,allowClearUnknownKeys:new Set(['1']),uncertainKeys:new Set(['1'])}),
     {'1':'unknown'}
   )
-  // Confirmed direct accepted overrides stale empty read
   assert.deepEqual(
     mergeScopedReceipts({},{},{authoritative:true,confirmedKeys:new Set(['0'])}),
     {'0':'accepted'}
   )
+
+  // Scoped store: detail-only accepted survives cross-card switch and stale empty read
+  const store = createReceiptStore({maxScopes:2})
+  assert.deepEqual(store.reconcile('scope-A', {'0':'accepted'}, {authoritative:true, detailSeq:0}), {'0':'accepted'})
+  assert.deepEqual(store.reconcile('scope-A', {}, {authoritative:true, detailSeq:1}), {'0':'accepted'})
+
+  // Revocable pre-reservation & local failed require detailSeq >= seq and authoritative=true
+  store.reconcile('scope-B', {'0':'unknown'}, {inFlight:true})
+  store.recordPreSendRejection('scope-B', ['0'], 5)
+  // Stale empty read (detailSeq 4 < 5) must NOT clear
+  assert.deepEqual(store.reconcile('scope-B', {}, {authoritative:true, detailSeq:4, inFlight:false}), {'0':'unknown'})
+  // Non-authoritative read (detailSeq 5, authoritative=false) must NOT clear
+  assert.deepEqual(store.reconcile('scope-B', {}, {authoritative:false, detailSeq:5, inFlight:false}), {'0':'unknown'})
+  // Fresh authoritative read (detailSeq 5, authoritative=true, !inFlight) consumes revocation
+  assert.deepEqual(store.reconcile('scope-B', {}, {authoritative:true, detailSeq:5, inFlight:false}), {})
+
+  // Bounded LRU pruning never evicts a protected scope
+  store.recordConfirmed('scope-C', ['0'], s=>s === 'scope-A')
+  assert.equal(store.size(), 2)
+  assert.deepEqual(store.reconcile('scope-A', {}, {authoritative:true, detailSeq:2}), {'0':'accepted'})
 })
 
 test('contentFingerprint includes ordered image names and bilingual formatters cover all modes',()=>{
@@ -302,6 +524,8 @@ test('contentFingerprint includes ordered image names and bilingual formatters c
 
   assert.equal(formatApprovalHeader(42,'single-immediate',false),'事项 #42 · 选项直接发送')
   assert.equal(formatApprovalHeader(42,'single-multi',false),'事项 #42 · 勾选后提交')
+  assert.equal(formatApprovalHeader(42,'restricted',false),'事项 #42 · 仅查看核对')
+  assert.equal(formatApprovalHeader(42,'restricted',true),'Item #42 · Review only')
   assert.equal(formatApprovalHeader(42,'grouped',true),'Item #42 · Select all to submit')
   assert.equal(formatApprovalHeader(42,'light-text',true),'Item #42 · Reply in text')
   assert.equal(formatApprovalCount(2,3,false),'剩余 2/3 项')
@@ -311,29 +535,17 @@ test('contentFingerprint includes ordered image names and bilingual formatters c
   assert.equal(pillSummaryText({title:'标题'},{choices:[{question:'第一行\n第二行',replies:[]}],receipts:{}},[]),'第一行 第二行')
 })
 
-test('DOM dock controller handles mount idempotency, computed visibility, focus safety, aux button rejection and collapse/details fallback',t=>{
-  const {window} = new JSDOM(page,{pretendToBeVisual:true})
-  const {document} = window
-  const styleEl = document.createElement('style')
-  styleEl.textContent = css
-  document.head.append(styleEl)
-  class ResizeObserver { observe() {} }
-  Object.assign(globalThis,{window,document,ResizeObserver})
-  t.after(()=>{
-    window.close()
-    for (const k of ['window','document','ResizeObserver']) delete globalThis[k]
-  })
-  const $ = id=>document.getElementById(id)
-  $('drawer').hidden = false
-  $('drawer').setAttribute('data-chat','')
-  $('chatStage').hidden = false
-  $('conversation').hidden = false
-  $('chatBar').hidden = false
-  $('chatToggle').hidden = false
+test('P1-5 real DOM dock controller handles S=0 top-bar jump, recovery from 0, conservative hidden E>=196, width/hint cache invalidation, and focus safety',t=>{
+  const {window, document, $, flushFrames, onCleanup} = createDockDom(t, {stageWidth:460, stageHeight:520})
 
-  let stageHeight = 520, openedDetails = 0, relayouts = 0, activated = []
-  $('chatStage').getBoundingClientRect = ()=>({left:0,top:0,width:460,height:stageHeight,right:460,bottom:stageHeight})
-  $('approvalBody').getBoundingClientRect = ()=>({left:0,top:260,width:440,height:180,right:440,bottom:440})
+  let stageWidth = 460, stageHeight = 520, openedDetails = 0, relayouts = 0, activated = []
+  let headHeight = 36, footHeight = 0
+  const updateStage = ()=>{
+    setBoxMetrics($('chatStage'), rect(564, 80, stageWidth, stageHeight))
+  }
+  updateStage()
+  $('approvalCard').querySelector('.approval-head').getBoundingClientRect = ()=>rect(576, 246, stageWidth - 24, headHeight)
+  $('approvalFoot').getBoundingClientRect = ()=>rect(576, 440, stageWidth - 24, footHeight)
 
   const stateCtx = baseCtx()
   stateCtx.hasCombined = true
@@ -341,7 +553,8 @@ test('DOM dock controller handles mount idempotency, computed visibility, focus 
   stateCtx.isReactCard = false
   stateCtx.canActOnDecision = ()=>true
 
-  const chat = {ready:()=>true,connecting:()=>false,willUseNative:()=>true}
+  let chatReady = true
+  const chat = {ready:()=>chatReady,connecting:()=>false,willUseNative:()=>true}
   let dock
   dock = createApprovalDock({
     getContext:()=>stateCtx,
@@ -351,16 +564,35 @@ test('DOM dock controller handles mount idempotency, computed visibility, focus 
     onSync:()=>dock.sync(stateCtx),
     onActivateOption:(q,i)=>activated.push([q,i])
   })
+  onCleanup(()=>dock.dispose())
 
-  // Expanded mount: #askCard inside #approvalBody and computed display is NOT none (legacy CSS rule removed)
+  // Expanded mount: #askCard inside #approvalBody and computed display is NOT none
   dock.sync(stateCtx)
   assert.equal($('askCard').parentElement,$('approvalBody'))
   assert.equal($('combined').parentElement,$('approvalCombinedSlot'))
   assert.equal($('combined').hidden,false)
   assert.equal($('compose').classList.contains('separate'),true)
   assert.notEqual(window.getComputedStyle($('askCard')).display,'none')
+  assert.equal($('chatApprovalJump').getAttribute('aria-controls'),'askCard')
 
-  // Collapse hides card & combined, moves focus safely when focused in card
+  // Real S=0 (laid-out stageWidth=460, stageHeight=0): MUST NOT force EXPANDED/COLLAPSED; shows #chatApprovalJump; preserves preference
+  stageHeight = 0
+  updateStage()
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'HIDDEN')
+  assert.equal($('approvalDock').hidden,true)
+  assert.equal($('chatApprovalJump').hidden,false)
+  $('chatApprovalJump').click()
+  assert.equal(openedDetails,1)
+
+  // Recover from S=0 to S=520: restores EXPANDED (preference was not clobbered by S=0)
+  stageHeight = 520
+  updateStage()
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'EXPANDED')
+  assert.equal($('chatApprovalJump').hidden,true)
+
+  // Collapse card -> focus moves to pill -> shrink to S=0 -> recover to S=520 -> STILL stays COLLAPSED (userPreference preserved!)
   document.hasFocus = ()=>true
   $('approvalCollapse').focus()
   $('approvalCollapse').click()
@@ -370,46 +602,88 @@ test('DOM dock controller handles mount idempotency, computed visibility, focus 
   assert.equal(relayouts,1)
   assert.equal(document.activeElement,$('approvalPill'))
 
-  // Shrink stage so H < E -> clicking pill opens Task Details instead of expanding
-  stageHeight = 300
-  dock.sync(stateCtx)
-  assert.equal(dock.mode(),'COLLAPSED')
-  $('approvalPill').click()
-  assert.equal(openedDetails,1)
-
-  // Ultra-short stage S=240 -> Dock hidden, #chatApprovalJump visible
-  stageHeight = 240
+  stageHeight = 0
+  updateStage()
   dock.sync(stateCtx)
   assert.equal(dock.mode(),'HIDDEN')
   assert.equal($('chatApprovalJump').hidden,false)
-  $('chatApprovalJump').click()
+
+  stageHeight = 520
+  updateStage()
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'COLLAPSED')
+
+  // Collapsed state changes width AND hint (invalidates measuredHeadFoot -> falls back to conservative E >= 196 + 46 + 28 = 270)
+  // At stageHeight=450 with native reserve=210 -> H = min(234, 240) = 234 < 270 -> cannot expand, clicking pill opens Task Details!
+  stageWidth = 340
+  stageHeight = 450
+  chatReady = true
+  updateStage()
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'COLLAPSED')
+  assert.equal(dock.fit().canExpand,false)
+  $('approvalPill').click()
   assert.equal(openedDetails,2)
 
-  // Restore stage height and verify auxiliary copy/preview button inside #choices never triggers shortcut
-  stageHeight = 520
+  // Verify hidden-state conservative estimate for plain structured question (no combined, no hint):
+  // At stageHeight=405, native reserve=210 -> H = min(210.6, 195) = 195 < 196 -> MUST stay COLLAPSED (cannot expand at E<196!)
+  // At stageHeight=406, native reserve=210 -> H = min(211.12, 196) = 196 >= 196 -> CAN expand!
+  dock.resetSelection(false)
   stateCtx.detail.grouped = false
   stateCtx.hasCombined = false
+  chatReady = false
+  stageWidth = 460
+  stageHeight = 405
+  updateStage()
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'COLLAPSED','S=405 -> H=195 < v4 conservative E=196 must collapse')
+  stageHeight = 406
+  updateStage()
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'EXPANDED','S=406 -> H=196 >= v4 conservative E=196 can expand')
+
+  // Unlaid-out stage (width=0, height=0) schedules bounded re-measure instead of forcing EXPANDED
+  dock.resetSelection(false)
+  stageWidth = 0
+  stageHeight = 0
+  updateStage()
+  dock.sync(stateCtx)
+  assert.equal(dock.mode(),'HIDDEN')
+  assert.equal(dock.fit().unmeasured,true)
+  assert.equal($('chatApprovalJump').hidden,false)
+  stageWidth = 460
+  stageHeight = 520
+  updateStage()
+  flushFrames()
+  assert.equal(dock.mode(),'EXPANDED')
+
+  // P2-D: !access shows restricted header & read-only hint, never "选项直接发送"
+  stateCtx.detail.access = null
+  dock.sync(stateCtx)
+  assert.equal($('approvalTitle').textContent,'事项 #42 · 仅查看核对')
+  assert.equal($('approvalHint').textContent,'只读核对，请在原会话处理')
+
+  // P2-D: !available without accepted receipts shows neutral hint, not "部分已回复"
+  stateCtx.detail.access = 'acc-1'
+  stateCtx.detail.available = false
+  stateCtx.detail.event = null
+  dock.sync(stateCtx)
+  assert.equal($('approvalHint').textContent,'请在原会话核对并作答')
+
+  // Auxiliary copy button inside #choices never triggers shortcut
+  stateCtx.detail.available = true
+  stateCtx.detail.event = 'evt-1'
   dock.sync(stateCtx)
   $('approvalPill').click()
-  assert.equal(dock.mode(),'EXPANDED')
   const sec = document.createElement('section')
   sec.className = 'decision'
   sec.innerHTML = `<div class="options">
-    <div class="option-row"><button class="option"><b>1</b></button><span><button class="code-copy">Copy</button></span></div>
-    <div class="option-row"><button class="option"><b>2</b></button><span>Two</span></div>
+    <div class="option-row"><button class="option" aria-labelledby="a0"><b>1</b></button><span id="a0"><button class="code-copy">Copy</button></span></div>
+    <div class="option-row"><button class="option" aria-labelledby="a1"><b>2</b></button><span id="a1">Two</span></div>
   </div>`
   $('choices').replaceChildren(sec)
-  for (const btn of sec.querySelectorAll('button')) {
-    btn.getBoundingClientRect = ()=>({left:10,top:280,width:100,height:30,right:110,bottom:310})
-  }
   const copyBtn = sec.querySelector('.code-copy')
   copyBtn.focus()
   copyBtn.dispatchEvent(new window.KeyboardEvent('keydown',{key:'1',bubbles:true}))
-  assert.deepEqual(activated,[])
-
-  // Untrusted event on real option button must still do nothing (production isTrusted preserved)
-  const opt1 = sec.querySelector('.option')
-  opt1.focus()
-  opt1.dispatchEvent(new window.KeyboardEvent('keydown',{key:'1',bubbles:true}))
   assert.deepEqual(activated,[])
 })

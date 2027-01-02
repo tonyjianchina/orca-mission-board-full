@@ -17,7 +17,13 @@ export function normalizeReceipts(receipts) {
   return out
 }
 
-export function mergeScopedReceipts(current, incoming, {authoritative=false, allowClearUnknownKeys=null, confirmedKeys=null, uncertainKeys=null}={}) {
+export function mergeScopedReceipts(current, incoming, {
+  authoritative=false,
+  allowClearUnknownKeys=null,
+  allowClearFailedKeys=null,
+  confirmedKeys=null,
+  uncertainKeys=null
+}={}) {
   const prev = normalizeReceipts(current)
   const next = normalizeReceipts(incoming)
   const merged = {...prev}
@@ -29,8 +35,11 @@ export function mergeScopedReceipts(current, incoming, {authoritative=false, all
   if (authoritative) {
     for (const [k,status] of Object.entries(prev)) {
       if (Object.hasOwn(next,k)) continue
-      if (status === 'failed') delete merged[k]
-      else if (status === 'unknown' && allowClearUnknownKeys?.has(k) && !uncertainKeys?.has(k)) delete merged[k]
+      if (status === 'failed') {
+        if (allowClearFailedKeys === null || allowClearFailedKeys.has(k)) delete merged[k]
+      } else if (status === 'unknown' && allowClearUnknownKeys?.has(k) && !uncertainKeys?.has(k)) {
+        delete merged[k]
+      }
     }
   }
   if (uncertainKeys) {
@@ -43,6 +52,164 @@ export function mergeScopedReceipts(current, incoming, {authoritative=false, all
     for (const k of confirmedKeys) merged[normalizeReceiptKey(k)] = 'accepted'
   }
   return merged
+}
+
+export function createReceiptStore({maxScopes = 128} = {}) {
+  const scopes = new Map()
+
+  function touch(scope, create = true) {
+    if (!scope) return null
+    let entry = scopes.get(scope)
+    if (entry) {
+      scopes.delete(scope)
+      scopes.set(scope, entry)
+      return entry
+    }
+    if (!create) return null
+    entry = {
+      confirmed:new Set(),
+      uncertain:new Set(),
+      pending:new Map()
+    }
+    scopes.set(scope, entry)
+    return entry
+  }
+
+  function snapshot(entry, incoming = {}) {
+    const out = {}
+    if (entry) {
+      for (const [k,rec] of entry.pending.entries()) out[k] = rec.status
+    }
+    for (const [k,status] of Object.entries(incoming)) {
+      if ((RECEIPT_RANK[status] || 0) >= (RECEIPT_RANK[out[k]] || 0)) out[k] = status
+    }
+    if (entry) {
+      for (const k of entry.uncertain) {
+        if ((RECEIPT_RANK[out[k]] || 0) < RECEIPT_RANK.unknown) out[k] = 'unknown'
+      }
+      for (const k of entry.confirmed) out[k] = 'accepted'
+    }
+    return out
+  }
+
+  function prune(isProtectedScope) {
+    if (scopes.size <= maxScopes) return
+    for (const key of [...scopes.keys()]) {
+      if (scopes.size <= maxScopes) break
+      if (isProtectedScope?.(key)) continue
+      scopes.delete(key)
+    }
+  }
+
+  // Unified three-channel merge for detail reads, reply-state pushes and direct reply success.
+  function reconcile(scope, incomingReceipts, {
+    authoritative=false,
+    detailSeq=null,
+    inFlight=false,
+    currentReceipts=null,
+    isProtectedScope=null
+  }={}) {
+    const incoming = normalizeReceipts(incomingReceipts)
+    if (!scope) {
+      return mergeScopedReceipts(currentReceipts, incoming, {authoritative})
+    }
+    const prev = normalizeReceipts(currentReceipts)
+    const needsEntry = Boolean(
+      scopes.has(scope) ||
+      Object.keys(incoming).length ||
+      Object.keys(prev).length
+    )
+    const entry = touch(scope, needsEntry)
+    if (!entry) return {}
+
+    for (const [k,status] of Object.entries(prev)) {
+      if (status === 'accepted') {
+        entry.confirmed.add(k)
+        entry.uncertain.delete(k)
+        entry.pending.delete(k)
+      }
+    }
+
+    for (const [k,status] of Object.entries(incoming)) {
+      if (status === 'accepted') {
+        entry.confirmed.add(k)
+        entry.uncertain.delete(k)
+        entry.pending.delete(k)
+      } else if (status === 'unknown') {
+        if (entry.confirmed.has(k)) continue
+        const existing = entry.pending.get(k)
+        if (inFlight) {
+          entry.pending.set(k, {status:'unknown', seq:existing?.seq ?? 0, revocable:false})
+        } else if (!existing) {
+          entry.pending.set(k, {status:'unknown', seq:0, revocable:false})
+        } else if (existing.status !== 'unknown') {
+          entry.pending.set(k, {status:'unknown', seq:existing.seq, revocable:existing.revocable})
+        }
+      } else if (status === 'failed') {
+        if (entry.confirmed.has(k) || entry.uncertain.has(k)) continue
+        if (!entry.pending.has(k)) {
+          entry.pending.set(k, {status:'failed', seq:0, revocable:true})
+        }
+      }
+    }
+
+    if (authoritative && !inFlight && typeof detailSeq === 'number') {
+      for (const [k,rec] of [...entry.pending.entries()]) {
+        if (Object.hasOwn(incoming, k)) continue
+        if (rec.revocable && !entry.uncertain.has(k) && detailSeq >= rec.seq) {
+          entry.pending.delete(k)
+        }
+      }
+    }
+
+    const out = snapshot(entry, incoming)
+    prune(isProtectedScope)
+    return out
+  }
+
+  function recordConfirmed(scope, keys, isProtectedScope = null) {
+    if (!scope || !keys?.length) return {}
+    const patch = Object.fromEntries(keys.map(k=>[normalizeReceiptKey(k),'accepted']))
+    return reconcile(scope, patch, {inFlight:true, isProtectedScope})
+  }
+
+  function recordPreSendRejection(scope, keys, seq, isProtectedScope = null) {
+    if (!scope || !keys?.length) return {}
+    const entry = touch(scope, true)
+    for (const rawKey of keys) {
+      const k = normalizeReceiptKey(rawKey)
+      if (entry.confirmed.has(k) || entry.uncertain.has(k)) continue
+      const existing = entry.pending.get(k)
+      entry.pending.set(k, {
+        status:existing?.status === 'unknown' ? 'unknown' : 'failed',
+        seq,
+        revocable:true
+      })
+    }
+    prune(isProtectedScope)
+    return snapshot(entry)
+  }
+
+  function recordUncertain(scope, keys, isProtectedScope = null) {
+    if (!scope || !keys?.length) return {}
+    const entry = touch(scope, true)
+    for (const rawKey of keys) {
+      const k = normalizeReceiptKey(rawKey)
+      if (entry.confirmed.has(k)) continue
+      entry.uncertain.add(k)
+      entry.pending.delete(k)
+    }
+    prune(isProtectedScope)
+    return snapshot(entry)
+  }
+
+  return {
+    reconcile,
+    recordConfirmed,
+    recordPreSendRejection,
+    recordUncertain,
+    size:()=>scopes.size
+  }
 }
 
 export function questionIdentity(selected, detail, sessionKey) {
@@ -70,6 +237,7 @@ export function deriveApprovalState(ctx) {
   const empty = {
     eligible:false,
     kind:'none',
+    restrictReason:null,
     canQuickSubmit:false,
     canImmediateSend:false,
     readonlyConstraint:false,
@@ -111,6 +279,7 @@ export function deriveApprovalState(ctx) {
   const hasViewableContent = choices.length > 0 || Boolean(detail.context) || Boolean(detail.images)
   const totalCount = choices.length
   const remainingCount = remainingChoices.length + unansweredTextChoices.length
+  const anyAccepted = Object.values(receipts).includes('accepted')
 
   // Step 2: completed / answered exit.
   if (isAnswered) {
@@ -149,12 +318,18 @@ export function deriveApprovalState(ctx) {
     }
   }
 
-  // Step 3b: viewable content but currently restricted or in-flight.
-  if (hasViewableContent && (!detail.available || readOnly || unavailable || detail.updating || modelBusy || inFlightCurrent)) {
+  // Step 3b: viewable content but currently restricted, missing access, read-only, or in-flight.
+  const missingReplyGrant = !selected.canReply || !hasAccess
+  if (hasViewableContent && (!detail.available || readOnly || missingReplyGrant || unavailable || detail.updating || modelBusy || inFlightCurrent)) {
+    let restrictReason = 'busy-or-stale'
+    if (inFlightCurrent) restrictReason = 'in-flight'
+    else if (readOnly || missingReplyGrant) restrictReason = 'readonly'
+    else if (!detail.available) restrictReason = anyAccepted ? 'partially-answered' : 'unavailable-question'
     return {
       ...empty,
       eligible:true,
       kind:inFlightCurrent ? 'in-flight' : 'restricted',
+      restrictReason,
       canQuickSubmit:false,
       canImmediateSend:false,
       readonlyConstraint:!inFlightCurrent,
@@ -164,16 +339,16 @@ export function deriveApprovalState(ctx) {
     }
   }
 
-  // Step 3c: interactive structured choices.
-  if (detail.available && selected.canReply && remainingChoices.length > 0) {
+  // Step 3c: interactive structured choices (hasAccess is guaranteed true here).
+  if (detail.available && selected.canReply && hasAccess && remainingChoices.length > 0) {
     if (detail.grouped === true) {
       return {
         ...empty,
         eligible:true,
         kind:'grouped',
-        canQuickSubmit:hasAccess,
+        canQuickSubmit:true,
         canImmediateSend:false,
-        readonlyConstraint:!hasAccess,
+        readonlyConstraint:false,
         remainingChoices,
         remainingCount,
         totalCount
@@ -186,9 +361,9 @@ export function deriveApprovalState(ctx) {
         ...empty,
         eligible:true,
         kind:isMulti ? 'single-multi' : 'single-immediate',
-        canQuickSubmit:hasAccess,
-        canImmediateSend:hasAccess && !isMulti,
-        readonlyConstraint:!hasAccess,
+        canQuickSubmit:true,
+        canImmediateSend:!isMulti,
+        readonlyConstraint:false,
         remainingChoices,
         remainingCount,
         totalCount,
@@ -200,6 +375,7 @@ export function deriveApprovalState(ctx) {
       ...empty,
       eligible:true,
       kind:'restricted',
+      restrictReason:'recheck',
       canQuickSubmit:false,
       canImmediateSend:false,
       readonlyConstraint:true,
@@ -231,14 +407,22 @@ export function deriveApprovalState(ctx) {
 
 export function computeDockFit({
   stageHeight,
+  stageWidth = null,
   needNativeReserve,
   pillHeight,
   expandedMinHeight,
   userPreference,
   readonlyConstraint
 }) {
-  if (!Number.isFinite(stageHeight) || stageHeight <= 0) {
-    return {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, zeroSize:true}
+  const unmeasured = !Number.isFinite(stageHeight) ||
+    (stageHeight <= 0 && (stageWidth === null || !Number.isFinite(stageWidth) || stageWidth <= 0))
+  if (unmeasured) {
+    return {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:true, canExpand:false, unmeasured:true}
+  }
+  if (stageHeight <= 0) {
+    // Real space exhaustion (S = 0 on a laid-out stage): keep #chatApprovalJump
+    // visible without forcing EXPANDED/COLLAPSED or overwriting userPreference.
+    return {mode:'HIDDEN', maxHeight:null, spaceConstrained:true, showChatBarJump:true, canExpand:false, unmeasured:false}
   }
   const reserve = needNativeReserve ? 210 : 120
   const H = Math.min(0.52 * stageHeight, stageHeight - reserve)
@@ -251,13 +435,13 @@ export function computeDockFit({
     const mode = (userPreference === 'collapsed' || (readonlyConstraint && userPreference !== 'expanded'))
       ? 'COLLAPSED'
       : 'EXPANDED'
-    return {mode, maxHeight:H_int, spaceConstrained:false, showChatBarJump:false, canExpand:true, zeroSize:false}
+    return {mode, maxHeight:H_int, spaceConstrained:false, showChatBarJump:false, canExpand:true, unmeasured:false}
   }
   if (availForPill >= P_int) {
     // Space hard constraint always overrides userPreference without mutating userPreference.
-    return {mode:'COLLAPSED', maxHeight:null, spaceConstrained:true, showChatBarJump:false, canExpand:false, zeroSize:false}
+    return {mode:'COLLAPSED', maxHeight:null, spaceConstrained:true, showChatBarJump:false, canExpand:false, unmeasured:false}
   }
-  return {mode:'HIDDEN', maxHeight:null, spaceConstrained:true, showChatBarJump:true, canExpand:false, zeroSize:false}
+  return {mode:'HIDDEN', maxHeight:null, spaceConstrained:true, showChatBarJump:true, canExpand:false, unmeasured:false}
 }
 
 export function pillSummaryText(selected, detail, remainingChoices = []) {
@@ -296,24 +480,173 @@ export function evaluateOptionKey(env) {
   return optionIndex
 }
 
-function isNodeVisible(node, stopAt = document.body) {
+function getView(node) {
+  return node?.ownerDocument?.defaultView || globalThis.window || null
+}
+
+function scheduleFrame(fn) {
+  const view = document.defaultView || globalThis.window
+  if (typeof view?.requestAnimationFrame === 'function') {
+    return {type:'raf', id:view.requestAnimationFrame(fn), view}
+  }
+  return {type:'timeout', id:setTimeout(fn,16)}
+}
+
+function cancelFrame(handle) {
+  if (!handle) return
+  if (handle.type === 'raf' && typeof handle.view?.cancelAnimationFrame === 'function') {
+    handle.view.cancelAnimationFrame(handle.id)
+  } else {
+    clearTimeout(handle.id)
+  }
+}
+
+function isNodeVisible(node, stopAt = null) {
+  const view = getView(node)
+  const root = stopAt || node?.ownerDocument?.documentElement || null
   let cur = node
   while (cur && cur.nodeType === 1) {
     if (cur.hidden) return false
-    const style = window.getComputedStyle?.(cur)
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false
-    if (cur === stopAt) break
+    const style = view?.getComputedStyle?.(cur)
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden') return false
+      if (style.opacity !== '' && parseFloat(style.opacity) === 0) return false
+    }
+    if (cur === root) break
     cur = cur.parentElement
   }
   return true
 }
 
-function isVisibleInScrollBox(el, box) {
-  if (!el || !box || !isNodeVisible(el, box)) return false
-  const r = el.getBoundingClientRect()
-  const b = box.getBoundingClientRect()
-  if (!(r.width > 0 && r.height > 0 && b.width > 0 && b.height > 0)) return false
-  return r.bottom > b.top && r.top < b.bottom && r.right > b.left && r.left < b.right
+export function effectiveInnerRect(el, view = getView(el)) {
+  if (!el) return null
+  const rect = el.getBoundingClientRect()
+  if (!(rect.width > 0 && rect.height > 0)) return null
+  const style = view?.getComputedStyle?.(el)
+  const bl = parseFloat(style?.borderLeftWidth) || 0
+  const bt = parseFloat(style?.borderTopWidth) || 0
+  const br = parseFloat(style?.borderRightWidth) || 0
+  const bb = parseFloat(style?.borderBottomWidth) || 0
+  const hasBoxMetrics = el.clientWidth > 0 || el.clientHeight > 0 || el.offsetWidth > 0 || el.offsetHeight > 0
+  const insetL = hasBoxMetrics && el.clientLeft > 0 ? el.clientLeft : bl
+  const insetT = hasBoxMetrics && el.clientTop > 0 ? el.clientTop : bt
+  const maxW = Math.max(0, rect.width - bl - br)
+  const maxH = Math.max(0, rect.height - bt - bb)
+  const innerW = hasBoxMetrics ? Math.min(maxW, el.clientWidth) : maxW
+  const innerH = hasBoxMetrics ? Math.min(maxH, el.clientHeight) : maxH
+  if (!(innerW > 0 && innerH > 0)) return null
+  const left = rect.left + insetL
+  const top = rect.top + insetT
+  return {left, top, right:left + innerW, bottom:top + innerH, width:innerW, height:innerH}
+}
+
+function isRectContained(inner, outer, eps = 0.5) {
+  if (!inner || !outer) return false
+  if (!(inner.width > 0 && inner.height > 0 && outer.width > 0 && outer.height > 0)) return false
+  return inner.left >= outer.left - eps &&
+    inner.top >= outer.top - eps &&
+    inner.right <= outer.right + eps &&
+    inner.bottom <= outer.bottom + eps
+}
+
+function isClippingStyle(style) {
+  if (!style) return false
+  return /hidden|clip|scroll|auto/.test(style.overflow || '') ||
+    /hidden|clip|scroll|auto/.test(style.overflowX || '') ||
+    /hidden|clip|scroll|auto/.test(style.overflowY || '')
+}
+
+export function isOptionFullyVisible(optionButton, scrollBox) {
+  if (!optionButton || !scrollBox) return false
+  const doc = optionButton.ownerDocument
+  const view = getView(optionButton)
+  if (!doc || !view) return false
+  if (!isNodeVisible(optionButton, doc.documentElement) || !isNodeVisible(scrollBox, doc.documentElement)) return false
+
+  const row = optionButton.closest('.option-row')
+  const badge = optionButton.querySelector('b')
+  const labelId = optionButton.getAttribute('aria-labelledby')
+  const label = (labelId ? doc.getElementById(labelId) : null) ||
+    (row ? row.querySelector(':scope > span') : null)
+  if (!badge || !label) return false
+  if (!isNodeVisible(badge, doc.documentElement) || !isNodeVisible(label, doc.documentElement)) return false
+  if (label.clientWidth > 0 && label.scrollWidth > label.clientWidth + 1) return false
+  if (label.clientHeight > 0 && label.scrollHeight > label.clientHeight + 1) return false
+
+  const targetRects = [optionButton, badge, label].map(node=>node.getBoundingClientRect())
+  if (targetRects.some(r=>!(r.width > 0 && r.height > 0))) return false
+
+  const vw = view.innerWidth
+  const vh = view.innerHeight
+  if (!(vw > 0 && vh > 0)) return false
+  const viewportRect = {left:0, top:0, right:vw, bottom:vh, width:vw, height:vh}
+  if (targetRects.some(r=>!isRectContained(r, viewportRect))) return false
+
+  const scrollInner = effectiveInnerRect(scrollBox, view)
+  if (!scrollInner) return false
+  if (targetRects.some(r=>!isRectContained(r, scrollInner))) return false
+
+  let anc = optionButton.parentElement
+  while (anc && anc.nodeType === 1 && anc !== doc.documentElement) {
+    if (anc !== scrollBox) {
+      const style = view.getComputedStyle?.(anc)
+      if (isClippingStyle(style)) {
+        const ancInner = effectiveInnerRect(anc, view)
+        if (!ancInner) return false
+        if (targetRects.some(r=>!isRectContained(r, ancInner))) return false
+      }
+    }
+    anc = anc.parentElement
+  }
+  return true
+}
+
+export function evaluateAskCardKeydown(event, ctx, {currentMode, layoutPending}) {
+  if (!event || !ctx || !ctx.selected || !ctx.detail) return null
+  const isReactCard = Boolean(ctx.isReactCard)
+  const section = !isReactCard ? $('choices')?.querySelector(':scope > .decision') : null
+  const optionButtons = section ? [...section.querySelectorAll('.options > .option-row > button.option')] : []
+  const active = document.activeElement
+  const activeIsOptionButton = optionButtons.includes(active)
+  const keyNum = typeof event.key === 'string' && /^[1-9]$/.test(event.key) ? Number(event.key) - 1 : -1
+  const targetBtn = keyNum >= 0 ? optionButtons[keyNum] : null
+  const scrollBox = $('approvalBody')
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target]
+  const pathBlocked = path.some(n=>n?.nodeType === 1 && (
+    n.isContentEditable || n.matches?.('input,textarea,select,a,[contenteditable],[role=textbox]')
+  ))
+  const hasBlockingOverlay = !$('issues').hidden || !$('railOffer').hidden || !$('modelOptions').hidden ||
+    Boolean(document.querySelector('dialog[open]')) ||
+    Boolean(document.querySelector('#drawerGrip.dragging,#sidebarGrip.dragging')) ||
+    Boolean(layoutPending)
+  return evaluateOptionKey({
+    isTrusted:event.isTrusted,
+    defaultPrevented:event.defaultPrevented,
+    repeat:event.repeat,
+    isComposing:event.isComposing,
+    keyCode:event.keyCode,
+    shiftKey:event.shiftKey,
+    ctrlKey:event.ctrlKey,
+    metaKey:event.metaKey,
+    altKey:event.altKey,
+    key:event.key,
+    hasFocus:typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+    docHidden:Boolean(document.hidden),
+    hasBlockingOverlay,
+    pathBlocked,
+    inChatView:Boolean(ctx.inChatView),
+    dockMode:currentMode,
+    isReactCard,
+    grouped:Boolean(ctx.detail.grouped),
+    choiceCount:ctx.detail.choices?.length || 0,
+    activeIsOptionButton,
+    activeVisible:activeIsOptionButton && isOptionFullyVisible(active, scrollBox),
+    activeEnabled:activeIsOptionButton && !active.disabled && !active.hidden,
+    targetExists:Boolean(targetBtn),
+    targetVisible:Boolean(targetBtn) && isOptionFullyVisible(targetBtn, scrollBox),
+    targetEnabled:Boolean(targetBtn) && !targetBtn.disabled && !targetBtn.hidden,
+    canAct:keyNum >= 0 && Boolean(ctx.canActOnDecision?.(0, keyNum))
+  })
 }
 
 function moveIfNeeded(node, targetParent) {
@@ -335,26 +668,39 @@ export function createApprovalDock({
   let userPreference = null
   let currentMode = 'HIDDEN'
   let currentState = deriveApprovalState(null)
-  let currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, zeroSize:true}
+  let currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, unmeasured:true}
   let layoutPending = false
   let measureFrame = null
   let chatBarFrame = null
   let measuredPillHeight = null
+  let measuredPillKey = null
   let measuredHeadFoot = null
+  let measuredHeadFootKey = null
+  let unmeasuredRetries = 0
+  let disposed = false
+
+  function clearFrames() {
+    cancelFrame(measureFrame)
+    measureFrame = null
+    cancelFrame(chatBarFrame)
+    chatBarFrame = null
+    layoutPending = false
+  }
 
   function resetSelection(preserve = false) {
-    if (measureFrame) { cancelAnimationFrame(measureFrame); measureFrame = null }
-    if (chatBarFrame) { cancelAnimationFrame(chatBarFrame); chatBarFrame = null }
-    layoutPending = false
+    clearFrames()
+    unmeasuredRetries = 0
     if (!preserve) {
       selectionGen++
       prefQuestionKey = null
       prefContentHash = null
       userPreference = null
+      measuredHeadFoot = null
+      measuredHeadFootKey = null
     }
     currentMode = 'HIDDEN'
     currentState = deriveApprovalState(null)
-    currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, zeroSize:true}
+    currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, unmeasured:true}
   }
 
   function safeFocus(target) {
@@ -422,12 +768,13 @@ export function createApprovalDock({
     }
 
     // Re-measure stage height after #chatBar jump visibility toggles to prevent wrap-induced compression.
-    if (prevJumpHidden !== jump.hidden) {
-      if (chatBarFrame) cancelAnimationFrame(chatBarFrame)
+    if (prevJumpHidden !== jump.hidden && !disposed) {
+      cancelFrame(chatBarFrame)
       const gen = selectionGen
-      chatBarFrame = requestAnimationFrame(()=>{
+      chatBarFrame = scheduleFrame(()=>{
         chatBarFrame = null
-        if (gen === selectionGen) onSync?.()
+        if (disposed || gen !== selectionGen || !$('approvalDock')?.isConnected) return
+        onSync?.()
       })
     }
   }
@@ -435,38 +782,66 @@ export function createApprovalDock({
   function resetToSheet() {
     currentMode = 'HIDDEN'
     currentState = deriveApprovalState(null)
-    currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, zeroSize:true}
+    currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, unmeasured:true}
     $('approvalDock').style.removeProperty('--dock-max-h')
     syncMount('HIDDEN', {inChatView:false, hasCombined:false, showChatBarJump:false})
   }
 
-  function measureMetrics({kind, hasCombined, hasHint}) {
+  function measureMetrics({kind, hasCombined, hasHint, hintText, badgeText, stageWidth, qKey, cHash}) {
     const dock = $('approvalDock')
     const pill = $('approvalPill')
     const card = $('approvalCard')
+    const body = $('approvalBody')
     const head = card.querySelector('.approval-head')
     const foot = $('approvalFoot')
-    const dockStyle = window.getComputedStyle?.(dock)
+    const view = getView(dock)
+    const dockStyle = view?.getComputedStyle?.(dock)
+    const drawerStyle = view?.getComputedStyle?.($('drawer'))
+    const bodyStyle = view?.getComputedStyle?.(body)
+    const fontSize = drawerStyle?.fontSize || dockStyle?.fontSize || ''
     const padV = dockStyle
       ? (parseFloat(dockStyle.paddingTop) || 0) + (parseFloat(dockStyle.paddingBottom) || 0)
       : 16
+    const bodyPadV = bodyStyle
+      ? (parseFloat(bodyStyle.paddingTop) || 0) + (parseFloat(bodyStyle.paddingBottom) || 0)
+      : 12
+    const widthKey = Math.round(stageWidth || 0)
+
+    const pillKey = JSON.stringify([widthKey, fontSize, badgeText || ''])
+    if (measuredPillKey !== pillKey) {
+      measuredPillHeight = null
+      measuredPillKey = pillKey
+    }
     if (!dock.hidden && !pill.hidden) {
       const pr = pill.getBoundingClientRect().height
       if (pr > 0) measuredPillHeight = pr + padV
     }
     const pillHeight = measuredPillHeight || 56
+
+    const headFootKey = JSON.stringify([qKey, cHash, Boolean(hasCombined), hintText || '', widthKey, fontSize])
+    if (measuredHeadFootKey !== headFootKey) {
+      measuredHeadFoot = null
+      measuredHeadFootKey = headFootKey
+    }
+
     const minBody = kind === 'light-text' ? 88 : 124
     if (!dock.hidden && !card.hidden) {
       const hr = head?.getBoundingClientRect().height || 0
       const fr = foot?.getBoundingClientRect().height || 0
-      if (hr > 0) measuredHeadFoot = hr + fr + 2
+      if (hr > 0) measuredHeadFoot = hr + fr + 2 + bodyPadV + padV
     }
-    const estimatedChrome = (measuredHeadFoot || (36 + (hasCombined ? 46 : 0) + (hasHint ? 28 : 0))) + padV
-    return {pillHeight, expandedMinHeight:estimatedChrome + minBody}
+
+    const conservativeBase = kind === 'light-text' ? 160 : 196
+    const conservativeEstimate = Math.max(conservativeBase, minBody + 56 + padV) +
+      (hasCombined ? 46 : 0) + (hasHint ? 28 : 0)
+    const expandedMinHeight = measuredHeadFoot != null
+      ? measuredHeadFoot + minBody
+      : conservativeEstimate
+    return {pillHeight, expandedMinHeight}
   }
 
   function renderDockChrome(state, ctx) {
-    const {selected, detail, hasCombined, hasUnsentPicks} = ctx
+    const {selected, detail, hasUnsentPicks} = ctx
     $('approvalTitle').textContent = formatApprovalHeader(selected.number, state.kind)
     const countText = formatApprovalCount(state.remainingCount, state.totalCount)
     $('approvalMeta').textContent = countText
@@ -488,7 +863,10 @@ export function createApprovalDock({
     const hint = $('approvalHint')
     let hintText = ''
     if (state.kind === 'restricted') {
-      hintText = !detail.available ? t('部分已回复，请在原会话核对') : t('当前状态不可提交，请先核对')
+      if (state.restrictReason === 'readonly') hintText = t('只读核对，请在原会话处理')
+      else if (state.restrictReason === 'partially-answered') hintText = t('部分已回复，请在原会话核对')
+      else if (state.restrictReason === 'unavailable-question') hintText = t('请在原会话核对并作答')
+      else hintText = t('当前状态不可提交，请先核对')
     } else if (state.kind === 'issue-unknown' || state.kind === 'audit-completed') {
       hintText = t('送达待核对，请查看原会话')
     } else if (state.kind === 'issue-failed' || state.kind === 'audit-completed-failed') {
@@ -507,7 +885,7 @@ export function createApprovalDock({
     }
     hint.textContent = hintText
     hint.hidden = !hintText
-    return {hasHint:Boolean(hintText)}
+    return {hasHint:Boolean(hintText), hintText, badgeText}
   }
 
   function sync(ctx) {
@@ -521,7 +899,7 @@ export function createApprovalDock({
         ctx.detail._contextDetails.open = true
       }
       currentMode = 'HIDDEN'
-      currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, zeroSize:false}
+      currentFit = {mode:'HIDDEN', maxHeight:null, spaceConstrained:false, showChatBarJump:false, canExpand:false, unmeasured:false}
       $('approvalDock').style.removeProperty('--dock-max-h')
       syncMount('HIDDEN', {inChatView, hasCombined, showChatBarJump:false})
       return {state, mode:'HIDDEN', fit:currentFit}
@@ -534,15 +912,28 @@ export function createApprovalDock({
       prefContentHash = cHash
       userPreference = null
       measuredHeadFoot = null
+      measuredHeadFootKey = null
+      unmeasuredRetries = 0
     }
 
-    const {hasHint} = renderDockChrome(state, ctx)
+    const {hasHint, hintText, badgeText} = renderDockChrome(state, ctx)
     const stage = $('chatStage')
     const stageRect = stage.getBoundingClientRect()
+    const stageWidth = stageRect.width || stage.clientWidth || 0
     const stageHeight = stageRect.height || stage.clientHeight || 0
-    const {pillHeight, expandedMinHeight} = measureMetrics({kind:state.kind, hasCombined, hasHint})
+    const {pillHeight, expandedMinHeight} = measureMetrics({
+      kind:state.kind,
+      hasCombined,
+      hasHint,
+      hintText,
+      badgeText,
+      stageWidth,
+      qKey,
+      cHash
+    })
     const fit = computeDockFit({
       stageHeight,
+      stageWidth,
       needNativeReserve:chat.willUseNative(),
       pillHeight,
       expandedMinHeight,
@@ -551,18 +942,20 @@ export function createApprovalDock({
     })
     currentFit = fit
 
-    // Zero-size / unlaid-out stage (e.g., JSDOM without mocked stage rect):
-    // do not write userPreference; keep logical state without hiding test DOM if stage is explicitly visible with fallback size.
-    let mode = fit.mode
-    if (fit.zeroSize) {
-      mode = (userPreference === 'collapsed' || (state.readonlyConstraint && userPreference !== 'expanded'))
-        ? 'COLLAPSED'
-        : 'EXPANDED'
+    const mode = fit.mode
+    if (fit.unmeasured) {
       $('approvalDock').style.removeProperty('--dock-max-h')
-    } else if (fit.maxHeight != null && mode === 'EXPANDED') {
-      $('approvalDock').style.setProperty('--dock-max-h', fit.maxHeight + 'px')
+      if (unmeasuredRetries < 2) {
+        unmeasuredRetries++
+        scheduleMeasure()
+      }
     } else {
-      $('approvalDock').style.removeProperty('--dock-max-h')
+      unmeasuredRetries = 0
+      if (fit.maxHeight != null && mode === 'EXPANDED') {
+        $('approvalDock').style.setProperty('--dock-max-h', fit.maxHeight + 'px')
+      } else {
+        $('approvalDock').style.removeProperty('--dock-max-h')
+      }
     }
 
     // Apply compact details collapse in Dock for ordinary DOM long context (without touching React Card or detail view).
@@ -577,13 +970,13 @@ export function createApprovalDock({
   }
 
   function scheduleMeasure() {
-    if (measureFrame) return
+    if (disposed || measureFrame) return
     layoutPending = true
     const gen = selectionGen
-    measureFrame = requestAnimationFrame(()=>{
+    measureFrame = scheduleFrame(()=>{
       measureFrame = null
       layoutPending = false
-      if (gen !== selectionGen) return
+      if (disposed || gen !== selectionGen || !$('approvalDock')?.isConnected) return
       const ctx = getContext?.()
       if (ctx?.inChatView && ctx.selected && ctx.detail) onSync?.()
     })
@@ -598,7 +991,7 @@ export function createApprovalDock({
 
   $('approvalPill').onclick = ()=>{
     if (!currentState.eligible) return
-    if (!currentFit.zeroSize && !currentFit.canExpand) {
+    if (!currentFit.canExpand) {
       onOpenDetails?.()
       return
     }
@@ -613,52 +1006,7 @@ export function createApprovalDock({
 
   // Strictly scoped numeric shortcut listener on #askCard (ordinary DOM expanded Dock only).
   $('askCard').addEventListener('keydown', event=>{
-    const ctx = getContext?.()
-    if (!ctx || !ctx.selected || !ctx.detail) return
-    const isReactCard = Boolean(ctx.isReactCard)
-    const section = !isReactCard ? $('choices').querySelector(':scope > .decision') : null
-    const optionButtons = section ? [...section.querySelectorAll('.options > .option-row > button.option')] : []
-    const active = document.activeElement
-    const activeIsOptionButton = optionButtons.includes(active)
-    const keyNum = /^[1-9]$/.test(event.key) ? Number(event.key) - 1 : -1
-    const targetBtn = keyNum >= 0 ? optionButtons[keyNum] : null
-    const scrollBox = $('approvalBody')
-    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target]
-    const pathBlocked = path.some(n=>n?.nodeType === 1 && (
-      n.isContentEditable || n.matches?.('input,textarea,select,a,[contenteditable],[role=textbox]')
-    ))
-    const hasBlockingOverlay = !$('issues').hidden || !$('railOffer').hidden || !$('modelOptions').hidden ||
-      Boolean(document.querySelector('dialog[open]')) ||
-      Boolean(document.querySelector('#drawerGrip.dragging,#sidebarGrip.dragging')) ||
-      layoutPending
-    const optionIndex = evaluateOptionKey({
-      isTrusted:event.isTrusted,
-      defaultPrevented:event.defaultPrevented,
-      repeat:event.repeat,
-      isComposing:event.isComposing,
-      keyCode:event.keyCode,
-      shiftKey:event.shiftKey,
-      ctrlKey:event.ctrlKey,
-      metaKey:event.metaKey,
-      altKey:event.altKey,
-      key:event.key,
-      hasFocus:typeof document.hasFocus === 'function' ? document.hasFocus() : true,
-      docHidden:Boolean(document.hidden),
-      hasBlockingOverlay,
-      pathBlocked,
-      inChatView:Boolean(ctx.inChatView),
-      dockMode:currentMode,
-      isReactCard,
-      grouped:Boolean(ctx.detail.grouped),
-      choiceCount:ctx.detail.choices?.length || 0,
-      activeIsOptionButton,
-      activeVisible:activeIsOptionButton && isVisibleInScrollBox(active, scrollBox),
-      activeEnabled:activeIsOptionButton && !active.disabled && !active.hidden,
-      targetExists:Boolean(targetBtn),
-      targetVisible:Boolean(targetBtn) && isVisibleInScrollBox(targetBtn, scrollBox),
-      targetEnabled:Boolean(targetBtn) && !targetBtn.disabled && !targetBtn.hidden,
-      canAct:keyNum >= 0 && Boolean(ctx.canActOnDecision?.(0, keyNum))
-    })
+    const optionIndex = evaluateAskCardKeydown(event, getContext?.(), {currentMode, layoutPending})
     if (optionIndex === null) return
     event.preventDefault()
     event.stopPropagation()
@@ -666,22 +1014,41 @@ export function createApprovalDock({
   })
 
   // Path 1: Independent Dock layout observer (always active, including ticketless/fallback/paused/backoff).
-  if (window.ResizeObserver) {
-    const observer = new window.ResizeObserver(()=>scheduleMeasure())
+  let observer = null
+  const view = getView($('approvalDock'))
+  if (view?.ResizeObserver) {
+    observer = new view.ResizeObserver(()=>scheduleMeasure())
     for (const id of ['chatStage','conversation','approvalBody']) {
       const node = $(id)
       if (node) observer.observe(node)
     }
   }
 
+  function markVerified() {
+    verifiedSelections.add(selectionGen)
+    if (verifiedSelections.size > 64) {
+      for (const gen of verifiedSelections) {
+        if (gen < selectionGen - 32) verifiedSelections.delete(gen)
+      }
+    }
+  }
+
+  function dispose() {
+    disposed = true
+    clearFrames()
+    observer?.disconnect?.()
+    observer = null
+  }
+
   return {
     sync,
     resetToSheet,
     resetSelection,
-    invalidateMetrics(){ measuredHeadFoot = null; scheduleMeasure() },
+    dispose,
+    invalidateMetrics(){ measuredHeadFoot = null; measuredHeadFootKey = null; scheduleMeasure() },
     generation:()=>selectionGen,
     isVerified:()=>verifiedSelections.has(selectionGen),
-    markVerified:()=>verifiedSelections.add(selectionGen),
+    markVerified,
     mode:()=>currentMode,
     state:()=>currentState,
     fit:()=>currentFit,

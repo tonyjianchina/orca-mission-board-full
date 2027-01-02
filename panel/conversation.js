@@ -18,13 +18,30 @@ const issues={
 }
 export const verificationMessage=code=>t(issues[code] || issues.invalid)
 
+function scheduleFrame(fn) {
+  const view=document.defaultView || globalThis.window
+  if (typeof view?.requestAnimationFrame==='function') {
+    return {type:'raf',id:view.requestAnimationFrame(fn),view}
+  }
+  return {type:'timeout',id:setTimeout(fn,16)}
+}
+
+function cancelFrame(handle) {
+  if (!handle) return
+  if (handle.type==='raf' && typeof handle.view?.cancelAnimationFrame==='function') {
+    handle.view.cancelAnimationFrame(handle.id)
+  } else {
+    clearTimeout(handle.id)
+  }
+}
+
 // The guest owns the available space and fallback history. Only the host
 // can resolve a ticket and create a NativeChatView. Never place session IDs,
 // paths, RPC names or snippets of transcript in the geometry message.
 export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},getDockMode=()=>'') {
   const drawer=$('drawer'),stage=$('chatStage'),slot=$('conversation'),thread=$('thread')
   const bar=$('chatBar'),state=$('chatState'),toggle=$('chatToggle')
-  let item,sequence=0,timer,layout,retry,finalRetry,relayoutFrame,relayoutTimer
+  let item,sequence=0,timer,layout,layoutKey=null,retry,finalRetry,relayoutFrame,relayoutTimer
   function label(text,error=false) {
     const value=t(text)
     if (state.textContent!==value) state.textContent=value
@@ -76,8 +93,22 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
         thread.scrollTop=thread.scrollHeight
     })
   }
+  function clearMountTimer(owner=item) {
+    clearTimeout(timer)
+    timer=null
+    if (owner?.mountTimer) {
+      clearTimeout(owner.mountTimer)
+      owner.mountTimer=null
+    }
+  }
+  function clearLayoutTimer() {
+    clearTimeout(layout)
+    layout=null
+    layoutKey=null
+  }
   function clearRelayout() {
-    if (relayoutFrame) { cancelAnimationFrame(relayoutFrame); relayoutFrame=null }
+    cancelFrame(relayoutFrame)
+    relayoutFrame=null
     clearTimeout(relayoutTimer)
     relayoutTimer=null
   }
@@ -118,7 +149,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     })
   }
   function suspend(close=false) {
-    clearTimeout(timer)
+    clearMountTimer(item)
     clearRelayout()
     if (item?.ticket && (close || item.box)) signal(null,close)
     if (item) {
@@ -191,6 +222,18 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
       Boolean(geometry(true))
     ])
   }
+  function scheduleKey(owner) {
+    const rect=slot.getBoundingClientRect()
+    const extra=!$('compose').hidden ? $('compose').getBoundingClientRect().height : 0
+    return JSON.stringify([
+      owner.ticket,
+      window.innerWidth,window.innerHeight,
+      rect.left,rect.top,rect.width,rect.height+extra,
+      getDockMode() || '',
+      Boolean(eligible()),
+      Boolean(geometry(true))
+    ])
+  }
   function sendReadyLayout(owner,box,throttleMs) {
     const {ticket,cycle}=owner
     owner.box=box
@@ -204,22 +247,39 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
   }
   function measure() {
     if (!item || !item.ticket || item.reason || item.paused || retry || item.probing) return
-    if (item.ready && item.box) {
+    const owner=item
+    if (owner.box) {
       const box=eligible() && geometry(true)
-      if (box && box.every((n,i)=>Math.abs(n-item.box[i])<.5)) return
-      if (box) {
-        // A resize within the same visible view is geometry only. Never tear
-        // down the native editor when the header, approval or host width moves.
-        sendReadyLayout(item,box,160)
+      // Short-circuit identical geometry for BOTH ready AND pending-with-box
+      // so waiting for a slow ready never restarts the mount cycle or leaks timeouts.
+      if (box && box.every((n,i)=>Math.abs(n-owner.box[i])<.5)) return
+      if (owner.ready) {
+        if (box) {
+          // A resize within the same visible view is geometry only. Never tear
+          // down the native editor when the header, approval or host width moves.
+          sendReadyLayout(owner,box,160)
+          return
+        }
+        suspend()
+        draw()
+        changed()
         return
       }
-      suspend()
-      draw()
-      changed()
-      return
+      // Real geometry/eligibility change while pending: explicitly cancel old
+      // mount and its 8s timer before probing the replacement geometry.
+      owner.probing=true
+      try {
+        suspend()
+        draw()
+        changed()
+      } finally {
+        owner.probing=false
+      }
+      if (item!==owner) return
+      owner.pendingAttemptKey=null
+      if (!box) return
     }
-    const owner=item
-    let key=owner.pending ? (owner.pendingAttemptKey ?? stableAttemptKey(owner)) : stableAttemptKey(owner)
+    const key=owner.pending ? (owner.pendingAttemptKey ?? stableAttemptKey(owner)) : stableAttemptKey(owner)
     if (owner.blockedAttemptKey && (key===owner.blockedAttemptKey || key===owner.blockedRestoredKey)) {
       if (owner.pending || owner.box) {
         owner.probing=true
@@ -230,7 +290,6 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     if (owner.blockedAttemptKey) clearAttemptBlocks(owner)
     if (!owner.pending) {
       const box=eligible() && geometry(true)
-      if (owner.box) suspend()
       if (!box) {
         draw()
         changed()
@@ -283,14 +342,28 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     }
     clearFinalRetry()
     clearAttemptBlocks(owner)
+    clearMountTimer(owner)
     signal(final)
     const cycle=owner.cycle
-    timer=setTimeout(()=>{
+    owner.mountTimer=timer=setTimeout(()=>{
+      if (item===owner && item.cycle===cycle) owner.mountTimer=timer=null
       if (item===owner && item.cycle===cycle && !item.ready) fail('unavailable')
     },8000)
   }
   function schedule() {
     if (!item?.ticket || item.reason || item.paused || retry || item.probing) return
+    if (item.box) {
+      const box=eligible() && geometry(true)
+      if (!box) {
+        suspend()
+        draw()
+        changed()
+      } else if (!item.ready && box.every((n,i)=>Math.abs(n-item.box[i])<.5)) {
+        // Waiting for slow ready with identical box: do not queue a re-probe.
+        clearLayoutTimer()
+        return
+      }
+    }
     if (!item.ready && !item.pending) {
       const curKey=stableAttemptKey(item)
       if (item.blockedAttemptKey && (curKey===item.blockedAttemptKey || curKey===item.blockedRestoredKey)) return
@@ -303,14 +376,26 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
         clearAttemptBlocks(item)
       }
     }
-    if (item.box && (!eligible() || !geometry())) {
-      suspend()
-      draw()
-      changed()
+    if (!item.ready) {
+      // Coalesce < 80ms same-value schedule notifications before first probe or while pending.
+      const nextKey=scheduleKey(item)
+      if (layout && layoutKey===nextKey) return
+      clearLayoutTimer()
+      layoutKey=nextKey
+      layout=setTimeout(()=>{
+        layout=null
+        layoutKey=null
+        measure()
+      },80)
+      return
     }
-    clearTimeout(layout)
-    const wait=item.ready?Math.max(0,(item.nextLayout || 0)-performance.now()):80
-    layout=setTimeout(measure,wait)
+    clearLayoutTimer()
+    const wait=Math.max(0,(item.nextLayout || 0)-performance.now())
+    layout=setTimeout(()=>{
+      layout=null
+      layoutKey=null
+      measure()
+    },wait)
   }
   // Fast coalesced layoutId update exclusively for discrete Dock collapse/expand clicks.
   function relayout() {
@@ -319,7 +404,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     const run=()=>{
       relayoutFrame=null
       if (item!==owner || owner.cycle!==cycle || !owner.ready || !owner.box || owner.paused || retry) return
-      clearTimeout(layout)
+      clearLayoutTimer()
       const box=eligible() && geometry()
       if (!box) {
         suspend()
@@ -335,15 +420,15 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     if (wait>0) {
       relayoutTimer=setTimeout(()=>{
         relayoutTimer=null
-        if (item===owner && owner.cycle===cycle) relayoutFrame=requestAnimationFrame(run)
+        if (item===owner && owner.cycle===cycle) relayoutFrame=scheduleFrame(run)
       },wait)
     } else {
-      relayoutFrame=requestAnimationFrame(run)
+      relayoutFrame=scheduleFrame(run)
     }
   }
   function close() {
     if (!item) return
-    clearTimeout(layout)
+    clearLayoutTimer()
     clearTimeout(retry)
     clearFinalRetry()
     clearRelayout()
@@ -383,6 +468,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     if (item.enabled!==enabled) {
       item.enabled=enabled
       if (!enabled) {
+        clearLayoutTimer()
         clearFinalRetry()
         clearAttemptBlocks(item)
         suspend()
@@ -408,6 +494,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
   function keepReading() {
     if (!item?.pending || item.ready || thread.scrollHeight<=thread.clientHeight) return
     item.reading=true
+    clearLayoutTimer()
     clearFinalRetry()
     clearAttemptBlocks(item)
     suspend()
@@ -422,6 +509,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     if (!item || !item.chat) return
     item.reading=false
     item.chat=false
+    clearLayoutTimer()
     clearFinalRetry()
     clearAttemptBlocks(item)
     suspend()
@@ -432,6 +520,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     if (!item) return
     item.reading=false
     item.chat=!item.chat
+    clearLayoutTimer()
     clearFinalRetry()
     clearAttemptBlocks(item)
     if (!item.chat) suspend()
@@ -444,8 +533,14 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     const {phase}=event
     if (phase==='ready' || phase==='renew') {
       if (phase==='renew' && !item.ready) return
-      clearTimeout(timer)
-      timer=setTimeout(()=>fail('unavailable'),7000)
+      const owner=item,cycle=owner.cycle
+      clearMountTimer(owner)
+      owner.mountTimer=timer=setTimeout(()=>{
+        if (item===owner && item.cycle===cycle) {
+          owner.mountTimer=timer=null
+          fail('unavailable')
+        }
+      },7000)
       if (phase==='renew') return
       if (!eligible()) return schedule()
       item.ready=true
@@ -463,7 +558,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
       if (item.suspensions>3) return fail('unavailable')
       const owner=item,wait=item.suspended?920:320
       item.suspended=true
-      clearTimeout(layout)
+      clearLayoutTimer()
       clearTimeout(retry)
       clearFinalRetry()
       retry=setTimeout(()=>{
@@ -486,17 +581,28 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     const stageWidth=stage ? (stage.getBoundingClientRect().width || stage.clientWidth) : 0
     return Math.max(0,stageWidth-11)
   }
-  window.addEventListener('pagehide',()=>{if (item) {item.paused=true;clearFinalRetry();suspend();draw();changed()}})
+  window.addEventListener('pagehide',()=>{if (item) {item.paused=true;clearLayoutTimer();clearFinalRetry();suspend();draw();changed()}})
   window.addEventListener('pageshow',resume)
   document.addEventListener('visibilitychange',resume)
   window.addEventListener('resize',schedule)
   $('reply').addEventListener('blur',schedule)
   $('reply').addEventListener('input',schedule)
-  if (window.ResizeObserver) new window.ResizeObserver(()=>schedule()).observe(slot)
-  if (window.MutationObserver) {
-    const observer=new window.MutationObserver(()=>schedule())
-    for (const id of ['issues','viewer','railOffer','drawerGrip','sidebarGrip','modelOptions'])
-      observer.observe($(id),{attributes:true,attributeFilter:['open','hidden','class']})
+  const view=document.defaultView || globalThis.window
+  if (view?.ResizeObserver) {
+    const resizeObserver=new view.ResizeObserver(()=>schedule())
+    for (const node of [slot,stage,drawer,bar,drawer?.querySelector('.drawer-top'),drawer?.querySelector('.sheet')]) {
+      if (node) resizeObserver.observe(node)
+    }
+  }
+  if (view?.MutationObserver) {
+    const observer=new view.MutationObserver(()=>schedule())
+    for (const id of ['issues','viewer','railOffer','railResult','drawerGrip','sidebarGrip','modelOptions']) {
+      const node=$(id)
+      if (node) observer.observe(node,{attributes:true,attributeFilter:['open','hidden','class']})
+    }
+    if (drawer) observer.observe(drawer,{attributes:true,attributeFilter:['style','hidden']})
+    const fb=$('feedback')
+    if (fb) observer.observe(fb,{childList:true,characterData:true,subtree:true})
   }
   return {open,close,sync,relayout,showDetails,resume:()=>{if (!item?.box) resume()},
     readable:()=>!item || !!(item.chat && !item.paused && (item.ready || !item.pending && !item.suspended &&

@@ -342,8 +342,16 @@ const messages = {
   "送达待核对": "Check delivery",
   "提交失败": "Failed",
   "部分已回复，请在原会话核对": "Partially answered. Check the original chat.",
+  "只读核对，请在原会话处理": "Read-only review. Respond in the original chat.",
   "请在原会话或详情中核对": "Review in the original chat or task details.",
   "当前状态不可提交，请先核对": "Submission paused. Review current status first."
+}
+
+export function matchesMessage(text, zhKey) {
+  if (!text || !zhKey) return false
+  if (text === zhKey) return true
+  const en = Object.hasOwn(messages, zhKey) ? messages[zhKey] : null
+  return Boolean(en && text === en)
 }
 
 export function formatApprovalHeader(number, kind, useEnglish = english) {

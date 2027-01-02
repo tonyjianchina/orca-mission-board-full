@@ -13,22 +13,76 @@ const history={messages:[
   {role:'user',text:'第三问'},
   {role:'assistant',text:'第三答 <script>bad()</script>'}
 ]}
-async function fixture(t,{wide=true,width=500,firstHeight=350}={}) {
+
+function createFakeClock(t) {
+  let now=1000,nextId=1
+  const timers=new Map()
+  const mSet=t.mock.method(globalThis,'setTimeout',(fn,ms=0,...args)=>{
+    const id=nextId++
+    timers.set(id,{id,due:now+Math.max(0,Number(ms)||0),fn:()=>fn(...args)})
+    return id
+  })
+  const mClear=t.mock.method(globalThis,'clearTimeout',id=>{ timers.delete(id) })
+  const mNow=t.mock.method(performance,'now',()=>now)
+  const restore=()=>{
+    mNow.mock.restore()
+    mClear.mock.restore()
+    mSet.mock.restore()
+    timers.clear()
+  }
+  return {
+    now:()=>now,
+    pendingCount:()=>timers.size,
+    restore,
+    async advance(ms) {
+      const target=now+ms
+      while (true) {
+        let next=null
+        for (const entry of timers.values()) {
+          if (entry.due<=target && (!next || entry.due<next.due || (entry.due===next.due && entry.id<next.id))) next=entry
+        }
+        if (!next) break
+        timers.delete(next.id)
+        now=next.due
+        next.fn()
+        await Promise.resolve()
+      }
+      now=target
+      await Promise.resolve()
+    }
+  }
+}
+
+async function fixture(t,{wide=true,width=500,firstHeight=350,left=450}={}) {
   const {window}=new JSDOM(page,{pretendToBeVisual:true})
   const {document}=window
   const $=id=>document.getElementById(id)
   const calls=[],events={},keys=[]
+  const frames=new Map()
+  let nextFrame=1
+  const origRaf=window.requestAnimationFrame?.bind(window)
+  const origCaf=window.cancelAnimationFrame?.bind(window)
+  window.requestAnimationFrame=fn=>{
+    const id=origRaf ? origRaf(ts=>{frames.delete(id);fn(ts)}) : nextFrame++
+    frames.set(id,fn)
+    return id
+  }
+  window.cancelAnimationFrame=id=>{
+    frames.delete(id)
+    if (origCaf) origCaf(id)
+  }
   const api={locale:'en-US',plugin:{on:(name,fn)=>events[name]=fn},...wide&&{document:{}}}
   window.orca=api
+  // Intentionally do NOT attach requestAnimationFrame/cancelAnimationFrame to globalThis.
   Object.assign(globalThis,{window,document})
   const {conversationPanel}=await import('./conversation.js')
   $('drawer').hidden=false
   Object.defineProperty($('thread'),'scrollHeight',{get:()=>1750})
   $('compose').getBoundingClientRect=()=>({height:110})
-  const state={width,firstHeight}
+  const state={width,firstHeight,left}
   $('conversation').getBoundingClientRect=()=>{
     const height=state.firstHeight+($('compose').hidden?110:0)
-    return {left:450,top:120,width:state.width,height,right:450+state.width,bottom:120+height}
+    return {left:state.left,top:120,width:state.width,height,right:state.left+state.width,bottom:120+height}
   }
   const request=async(name,input)=>{
     calls.push({name,input})
@@ -44,7 +98,13 @@ async function fixture(t,{wide=true,width=500,firstHeight=350}={}) {
     if(input)events['drawer-state']({ticket:input.ticket,cycle:input.cycle,phase})
   }
   const resize=width=>{state.width=width;window.dispatchEvent(new window.Event('resize'))}
-  t.after(()=>{chat.close();window.close();delete globalThis.window;delete globalThis.document})
+  t.after(()=>{
+    chat.close()
+    for (const id of [...frames.keys()]) window.cancelAnimationFrame(id)
+    window.close()
+    delete globalThis.window
+    delete globalThis.document
+  })
   return {window,$,state,calls,keys,chat,open,notify,resize}
 }
 
@@ -284,8 +344,6 @@ test('observer events and a bridge heartbeat cannot bypass the suspended retry d
   await delay(120)
   notify('ready')
   notify('suspended')
-  // Showing the fallback composer resizes the slot and may fire another
-  // snapshot. Neither event should immediately hide the composer again.
   resize(495)
   chat.resume()
   await delay(170)
@@ -412,11 +470,9 @@ test('relayout sends coalesced same-cycle layoutId on discrete Dock toggles and 
   const first=calls.findLast(c=>c.name==='drawerSignal' && c.input.box).input
   notify('ready',first)
   const before=calls.length
-  // Identical geometry sends nothing
   chat.relayout()
   await delay(40)
   assert.equal(calls.length,before)
-  // Discrete collapse grows slot height -> same ticket/cycle, layoutId=1, zero extra prepare
   state.firstHeight=460
   chat.relayout()
   await delay(40)
@@ -426,7 +482,6 @@ test('relayout sends coalesced same-cycle layoutId on discrete Dock toggles and 
   assert.equal(update1.layoutId,1)
   assert.equal(update1.box[5],570)
   assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
-  // Discrete expand shrinks slot height -> layoutId=2 after 48ms cooldown
   state.firstHeight=300
   chat.relayout()
   await delay(80)
@@ -438,26 +493,78 @@ test('relayout sends coalesced same-cycle layoutId on discrete Dock toggles and 
   assert(chat.ready())
 })
 
-test('final geometry failure caps actual pending entries at initial plus one retry across compose observer churn and recovers on subpixel boundary crossing',async t=>{
+test('P1-1 slow ready with continuous same-box notifications (<80ms and >80ms) triggers only 1 prepare, 1 cycle, 0 null boxes, and cancels old 8s timeout on real change',async t=>{
+  const clock=createFakeClock(t)
+  t.after(()=>clock.restore())
+  const {window,open,chat,calls,notify,resize}=await fixture(t,{width:500,firstHeight:350})
+  open({ticket:'slow-ready'})
+  // Rapid <80ms identical notifications BEFORE initial probe must coalesce and NOT starve the 80ms probe
+  for (let i=0;i<3;i++) {
+    await clock.advance(25)
+    window.dispatchEvent(new window.Event('resize'))
+  }
+  await clock.advance(10) // total 85ms -> initial probe fires!
+  assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
+  const firstSig=calls.findLast(c=>c.name==='drawerSignal' && c.input.box)?.input
+  assert.ok(firstSig)
+
+  // Now host is slow to emit ready; identical notifications keep firing for >240ms
+  for (let i=0;i<6;i++) {
+    await clock.advance(45)
+    window.dispatchEvent(new window.Event('resize'))
+  }
+  assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1,'must NOT restart prepare on same box while pending')
+  assert.equal(calls.filter(c=>c.name==='drawerSignal' && c.input.box===null).length,0,'must NOT emit extra null box')
+  // Original ready still matches the sole cycle
+  notify('ready',firstSig)
+  assert.equal(chat.ready(),true)
+  assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
+
+  // Real geometry change while pending cancels old 8s timeout cleanly (no leaked timeout)
+  open({ticket:'pending-replace'})
+  await clock.advance(85)
+  const sig1=calls.findLast(c=>c.name==='drawerSignal' && c.input.box)?.input
+  assert.equal(sig1.ticket,'pending-replace')
+  await clock.advance(4000)
+  // Real width change while still waiting for ready -> cancels old cycle & its 8s timer, starts replacement cycle
+  resize(460)
+  await clock.advance(85)
+  const sig2=calls.findLast(c=>c.name==='drawerSignal' && c.input.box)?.input
+  assert.equal(sig2.ticket,'pending-replace')
+  assert(sig2.cycle>sig1.cycle)
+  // Advance past old 8s deadline (4000 + 85 + 4500 = 8585ms > 8000ms) while still within new 8s window (<8000ms since sig2)
+  await clock.advance(4500)
+  assert.equal(chat.connecting(),true,'old 8s timeout must have been cancelled')
+  notify('ready',sig2)
+  assert.equal(chat.ready(),true)
+})
+
+test('P1-4 & P2-E final geometry failure caps initial + 1 retry across compose churn (controlled clock) and recovers via non-resize layout source',async t=>{
   for (const mode of ['null','false']) {
+    const clock=createFakeClock(t)
     const {window}=new JSDOM(page,{pretendToBeVisual:true})
     const {document}=window
     const $=id=>document.getElementById(id)
-    const calls=[],events=[]
-    let observerCb=null
-    window.ResizeObserver=class { constructor(cb){ observerCb=cb } observe(){} }
+    const calls=[],events={}
+    const observerCbs=[]
+    window.ResizeObserver=class {
+      constructor(cb){ this.cb=cb; this.targets=[]; observerCbs.push(this) }
+      observe(el){ this.targets.push(el) }
+      disconnect(){}
+    }
     window.orca={locale:'en-US',document:{},plugin:{on:(n,fn)=>{events[n]=fn}}}
     Object.assign(globalThis,{window,document})
     const {conversationPanel}=await import('./conversation.js')
     $('drawer').hidden=false
-    let pendingEntries=0,wasPending=false,slotLeft=7.984375,slotHeight=150,composeHeight=110,blockEligibility=false
+    // Explicitly make fallback #compose visible before opening so initial geometry(true) passes!
+    $('compose').hidden=false
+    let pendingEntries=0,wasPending=false,slotLeft=450,slotHeight=150,composeHeight=110,blockEligibility=(mode==='false')
     $('compose').getBoundingClientRect=()=>({height:composeHeight})
     $('conversation').getBoundingClientRect=()=>{
-      // When compose hides during pending, geometry shrinks to 190 (<200) for mode='null'
-      // or left stays 7.984375 (<8) when mode='false' via modal/position boundary.
       const h=$('compose').hidden ? (mode==='null' ? 190 : 260) : slotHeight
       return {left:slotLeft,top:120,width:500,height:h,right:slotLeft+500,bottom:120+h}
     }
+    const fireSlotObservers=()=>{ for (const o of observerCbs) o.cb([]) }
     const request=async(name,input)=>{calls.push({name,input});return true}
     const chat=conversationPanel(window.orca,request,()=>{
       const nowPending=chat.connecting()
@@ -467,56 +574,77 @@ test('final geometry failure caps actual pending entries at initial plus one ret
       $('compose').hidden=chat.native()
       if (mode==='false' && nowPending && blockEligibility) $('issues').hidden=false
       else if (mode==='false' && !nowPending) $('issues').hidden=true
-      // Simulate delayed Observer callback firing after compose visibility toggles
-      if (prevHidden!==$('compose').hidden && observerCb) queueMicrotask(()=>observerCb([]))
+      if (prevHidden!==$('compose').hidden) queueMicrotask(fireSlotObservers)
     },()=>{})
-    if (mode==='null') slotLeft=450
-    else { slotLeft=450; blockEligibility=true }
-    chat.open({history,choices:[],ticket:'cap-'+mode})
-    chat.sync(true)
-    if (chat.connecting() && !wasPending) { pendingEntries++; wasPending=true }
-    $('compose').hidden=chat.native()
-    // Fire repeated same-value observer notifications while failing
-    for (let i=0;i<5;i++) {
-      await delay(55)
-      observerCb?.([])
-    }
-    await delay(120)
-    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,0,mode+': zero prepare')
-    assert.equal(pendingEntries,2,mode+': initial + exactly 1 controlled retry')
-    assert.equal(chat.connecting(),false,mode+': not stuck pending')
-    assert.equal($('compose').hidden,false,mode+': fallback composer restored')
-    // Further identical observer notifications produce zero extra pending entries
-    observerCb?.([])
-    await delay(140)
-    assert.equal(pendingEntries,2,mode+': blocked stable input ignores noise')
 
-    // Now simulate external change crossing critical boundary -> reconnects cleanly
-    if (mode==='null') {
-      slotLeft=7.984375
-      $('conversation').getBoundingClientRect=()=>({left:slotLeft,top:120,width:500,height:260,right:slotLeft+500,bottom:380})
-      window.dispatchEvent(new window.Event('resize'))
-      await delay(120)
-      assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,0,'7.984375 still invalid')
-      slotLeft=8
-      window.dispatchEvent(new window.Event('resize'))
-    } else {
-      blockEligibility=false
-      $('issues').hidden=true
-      slotHeight=155
-      window.dispatchEvent(new window.Event('resize'))
+    try {
+      chat.open({history,choices:[],ticket:'cap-'+mode})
+      chat.sync(true)
+      if (chat.connecting() && !wasPending) { pendingEntries++; wasPending=true }
+      $('compose').hidden=chat.native()
+
+      // Phase 1: Initial probe enters pending once (pendingEntries === 1), fails final cleanly
+      assert.equal(pendingEntries,1,mode+': initial synchronous pending entry')
+      await clock.advance(30)
+      fireSlotObservers()
+      await clock.advance(30)
+      fireSlotObservers() // identical <80ms noise must coalesce and NOT starve the 80ms probe
+      await clock.advance(55) // t=115ms: initial measure has failed final -> restores compose, schedules 1 retry
+      assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,0,mode+': zero prepare after initial failure')
+      assert.equal(pendingEntries,1,mode+': retry not yet fired')
+      assert.equal(chat.connecting(),false,mode+': restored to fallback after initial failure')
+      assert.equal($('compose').hidden,false,mode+': compose visible after initial failure')
+
+      // Phase 2: Noise during 80ms retry wait does not reset or duplicate controlled retry
+      await clock.advance(35)
+      fireSlotObservers()
+      await clock.advance(50) // retry fires -> pendingEntries === 2 -> fails final -> blocked!
+      assert.equal(pendingEntries,2,mode+': initial + exactly 1 controlled retry')
+      assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,0,mode+': still zero prepare')
+      assert.equal(chat.connecting(),false,mode+': not stuck pending')
+      assert.equal($('compose').hidden,false,mode+': fallback composer restored')
+
+      // Phase 3: Further identical observer noise produces ZERO extra pending entries
+      for (let i=0;i<5;i++) {
+        fireSlotObservers()
+        await clock.advance(100)
+      }
+      assert.equal(pendingEntries,2,mode+': blocked stable input ignores noise')
+
+      // Phase 4 (P2-E): Pure position change triggered by REAL non-resize layout source (drawer/feedback mutation + drawer-top ResizeObserver, NO window.resize!)
+      if (mode==='null') {
+        slotLeft=7.984375
+        $('conversation').getBoundingClientRect=()=>({left:slotLeft,top:120,width:500,height:260,right:slotLeft+500,bottom:380})
+        // Trigger via drawer style attribute mutation (no window.resize!)
+        $('drawer').style.setProperty('--drawer-width','520px')
+        await clock.advance(100)
+        assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,0,'7.984375 still invalid (<8)')
+        // Now cross subpixel boundary 7.984375 -> 8 via real non-resize layout source (#feedback mutation / drawer-top observer)
+        slotLeft=8
+        $('feedback').textContent=''
+        const nonSlotObs=observerCbs.find(o=>o.targets.includes($('drawer')) || o.targets.includes($('chatBar')))
+        assert.ok(nonSlotObs,'conversationPanel must observe real non-slot layout containers')
+        nonSlotObs.cb([])
+      } else {
+        blockEligibility=false
+        $('issues').hidden=true
+        slotHeight=155
+        fireSlotObservers()
+      }
+      await clock.advance(120)
+      assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1,mode+': recovers via real layout observer without window.resize')
+    } finally {
+      chat.close()
+      clock.restore()
+      window.close()
+      delete globalThis.window
+      delete globalThis.document
     }
-    await delay(130)
-    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1,mode+': recovers after real change')
-    chat.close()
-    window.close()
-    delete globalThis.window
-    delete globalThis.document
   }
 })
 
-test('real grip dragging suspends native and willUseNative checks 555/556 viewport and 379/380 slot boundaries',async t=>{
-  const {window,$,state,open,chat,calls,notify}=await fixture(t,{width:500,firstHeight:350})
+test('P1-4 out-of-bounds rejection at narrow viewport, real grip dragging recovery, and 555/556 & 379/380 willUseNative boundaries',async t=>{
+  const {window,$,state,open,chat,calls,notify}=await fixture(t,{width:500,firstHeight:350,left:450})
   open({ticket:'grip-drag'})
   await delay(120)
   const first=calls.findLast(c=>c.name==='drawerSignal' && c.input.box).input
@@ -530,6 +658,23 @@ test('real grip dragging suspends native and willUseNative checks 555/556 viewpo
   assert.equal(chat.willUseNative(),false)
   window.innerWidth=556
   assert.equal(chat.willUseNative(),true)
+
+  // Out-of-bounds rejection: innerWidth=556 with left=450, width=380 -> right=830 > 557 -> must reject (no new mounted box)
+  window.dispatchEvent(new window.Event('resize'))
+  await delay(110)
+  assert.equal(chat.ready(),false,'out-of-bounds right=830 > 557 must suspend and reject')
+  assert.equal(calls.at(-1).input.box,null)
+
+  // Restore legal coordinates (innerWidth=1024, left=450, width=500 -> right=950 <= 1024)
+  window.innerWidth=1024
+  state.width=500
+  window.dispatchEvent(new window.Event('resize'))
+  await delay(130)
+  const restored=calls.findLast(c=>c.name==='drawerSignal' && c.input.box).input
+  assert(restored.cycle>first.cycle)
+  notify('ready',restored)
+  assert.equal(chat.ready(),true)
+
   // Real grip drag adds .dragging -> suspends native; removing restores in a new cycle
   $('drawerGrip').classList.add('dragging')
   await delay(20)
@@ -537,7 +682,7 @@ test('real grip dragging suspends native and willUseNative checks 555/556 viewpo
   $('drawerGrip').classList.remove('dragging')
   await delay(130)
   const next=calls.findLast(c=>c.name==='drawerSignal' && c.input.box).input
-  assert(next.cycle>first.cycle)
+  assert(next.cycle>restored.cycle)
   notify('ready',next)
   assert.equal(chat.ready(),true)
 })

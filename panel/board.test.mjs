@@ -11,11 +11,29 @@ import {summary,conversationKey} from '../model.mjs'
 function setupPanel(t) {
   const {window} = new JSDOM(readFileSync(new URL('./index.html',import.meta.url),'utf8'),{pretendToBeVisual:true})
   const {document,Option} = window
+  const frames = new Set()
+  const origRaf = window.requestAnimationFrame?.bind(window)
+  const origCaf = window.cancelAnimationFrame?.bind(window)
+  if (origRaf && origCaf) {
+    window.requestAnimationFrame = fn=>{
+      const id = origRaf(ts=>{ frames.delete(id); fn(ts) })
+      frames.add(id)
+      return id
+    }
+    window.cancelAnimationFrame = id=>{
+      frames.delete(id)
+      origCaf(id)
+    }
+  }
   const matchMedia = ()=>({matches:false,addEventListener(){}})
-  class ResizeObserver { observe() {} }
+  class ResizeObserver { observe() {} disconnect() {} }
+  window.ResizeObserver = ResizeObserver
+  // Intentionally do NOT attach requestAnimationFrame/cancelAnimationFrame to globalThis.
   Object.assign(globalThis,{window,document,Option,matchMedia,ResizeObserver})
   t.mock.method(globalThis,'setInterval',fn=>{if(fn.name==='probeBridge') window.probe=fn})
   t.after(()=>{
+    for (const id of [...frames]) window.cancelAnimationFrame(id)
+    frames.clear()
     window.close()
     for (const key of ['window','document','Option','matchMedia','ResizeObserver']) delete globalThis[key]
   })
@@ -1109,6 +1127,8 @@ test('缺少授权 access 时所有提交入口均禁用且零发送',async t=>{
   for (let i=0;i<200 && !$('choices').querySelector('.option');i++) await delay(5)
   const opt=$('choices').querySelector('.option')
   assert.equal(opt.disabled,true)
+  assert.equal($('approvalTitle').textContent,'事项 #10 · 仅查看核对')
+  assert.equal($('approvalHint').textContent,'只读核对，请在原会话处理')
   opt.onclick({isTrusted:true})
   $('reply').value='尝试发送'
   $('reply').oninput()
@@ -1208,7 +1228,7 @@ test('会话底部停靠批复卡：展开、收起胶囊、切卡重置、保�
   $('close').click()
 })
 
-test('并发在途请求、直接成功确认、旧空重读不降级、预占撤回恢复与送达不明持续锁定',async t=>{
+test('P1-2 真实双并发两种完成顺序、A→B→A 先读后结算再回包、关闭重开、仅详情 accepted、占位空对象与延迟推送交叉',async t=>{
   const window=setupPanel(t)
   const host={id:'local',name:'本机'}
   const now=Date.now()
@@ -1216,31 +1236,51 @@ test('并发在途请求、直接成功确认、旧空重读不降级、预占�
     {id:'local/item/f1',host:host.id,lane:'needs',at:now,title:'并发一',number:51,source:'bot',botId:'b1',owner:'Bot',
       canReply:true,session:'sf1',jump:{kind:'chat',bot:'b1',session:'sf1'},question:{revision:'rf1',event:'ef1'}},
     {id:'local/item/f2',host:host.id,lane:'needs',at:now-1,title:'并发二',number:52,source:'bot',botId:'b1',owner:'Bot',
-      canReply:true,session:'sf2',jump:{kind:'chat',bot:'b1',session:'sf2'},question:{revision:'rf2',event:'ef2'}}
+      canReply:true,session:'sf2',jump:{kind:'chat',bot:'b1',session:'sf2'},question:{revision:'rf2',event:'ef2'}},
+    {id:'local/item/f3',host:host.id,lane:'needs',at:now-2,title:'撤回测试',number:53,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf3',jump:{kind:'chat',bot:'b1',session:'sf3'},question:{revision:'rf3',event:'ef3'}},
+    {id:'local/item/f4',host:host.id,lane:'needs',at:now-3,title:'详情确认',number:54,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf4',jump:{kind:'chat',bot:'b1',session:'sf4'},question:{revision:'rf4',event:'ef4'}},
+    {id:'local/item/f5',host:host.id,lane:'needs',at:now-4,title:'分组推送',number:55,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'sf5',jump:{kind:'chat',bot:'b1',session:'sf5'},question:{revision:'rf5',event:'ef5'}}
   ]
-  const gates={f1:Promise.withResolvers(),f2:Promise.withResolvers()}
-  const serverReceipts={f1:{},f2:{}}
+  const gates={
+    f1:Promise.withResolvers(),
+    f2:Promise.withResolvers(),
+    f3:Promise.withResolvers(),
+    f5:Promise.withResolvers()
+  }
+  let detailOverrides={}
+  let detailGate=null
+  const serverReceipts={f1:{},f2:{},f3:{},f4:{'0':'accepted'},f5:{}}
   const events=new Map(),sends=[]
   window.orca={plugin:{
     on:(name,fn)=>events.set(name,fn),
     async request(name,input) {
       if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
       if (name==='detail') {
-        const k=input.id.endsWith('f1')?'f1':'f2'
-        const r=rows[k==='f1'?0:1]
-        return {at:r.at,conversationKey:input.conversationKey,lane:'needs',revision:'r'+k,event:'e'+k,available:true,access:'acc-'+k,
-          history:{messages:[{role:'assistant',text:'msg '+k}]},
-          choices:[{question:'选哪个？',multi:false,replies:[{label:'一'},{label:'二'}]}],
-          receipts:{...serverReceipts[k]}}
+        const k=input.id.split('/').pop()
+        const r=rows.find(row=>row.id===input.id)
+        if (detailGate && k==='f3') {
+          const g=detailGate
+          detailGate=null
+          await g.promise
+        }
+        const choices = k==='f5'
+          ? [{question:'题一',multi:false,replies:[{label:'甲'},{label:'乙'}]},{question:'题二',multi:false,replies:[{label:'丙'},{label:'丁'}]}]
+          : [{question:'选哪个？',multi:false,replies:[{label:'一'},{label:'二'}]}]
+        const base={at:r.at,conversationKey:input.conversationKey,lane:'needs',revision:'r'+k,event:'e'+k,available:true,access:'acc-'+k,
+          history:{messages:[{role:'assistant',text:'msg '+k}]},choices,receipts:{...serverReceipts[k]}}
+        return {...base,...(detailOverrides[k] || {})}
       }
       if (name==='reply') {
-        const k=input.id.endsWith('f1')?'f1':'f2'
+        const k=input.id.split('/').pop()
         sends.push({k,input})
         return gates[k].promise
       }
     }
   }}
-  await import('./board.js?concurrent-receipts-f')
+  await import('./board.js?concurrent-receipts-f-v2')
   await delay(0)
   const $=id=>document.getElementById(id)
   $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
@@ -1250,47 +1290,269 @@ test('并发在途请求、直接成功确认、旧空重读不降级、预占�
     await delay(10)
   }
 
-  // Start reply on F1, switch to F2 while F1 in flight -> F2 is NOT locked by F1!
+  // 1. True two-in-flight concurrency: start F1, then start F2 BEFORE F1 finishes!
+  // Order A: F2 finishes FIRST while F1 is still in flight -> F1 stays locked & F2 confirmed; then complete F1.
   await openById('local/item/f1')
   $('choices').querySelector('.option').onclick({isTrusted:true})
   assert.equal($('choices').querySelector('.option').disabled,true)
-  await openById('local/item/f2')
-  assert.equal($('choices').querySelector('.option').disabled,false)
-  $('reply').value='F2 草稿'
-  $('reply').oninput()
 
-  // F1 succeeds directly without any reply-state push; must not touch F2's draft
+  await openById('local/item/f2')
+  assert.equal($('choices').querySelector('.option').disabled,false,'F2 is not blocked by F1')
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal($('choices').querySelector('.option').disabled,true)
+  assert.equal(sends.length,2,'both F1 and F2 are simultaneously in flight')
+
+  gates.f2.resolve('原会话已接收')
+  await delay(20)
+  assert.equal($('approvalDock').hidden,true,'F2 confirmed hides F2 dock')
+  await openById('local/item/f1')
+  assert.equal($('choices').querySelector('.option').disabled,true,'F1 MUST stay disabled while still in flight')
   gates.f1.resolve('原会话已接收')
   await delay(20)
-  assert.equal($('reply').value,'F2 草稿')
+  assert.equal($('approvalDock').hidden,true,'F1 confirmed after F2 hides F1 dock')
 
-  // Reopen F1 even while serverReceipts.f1 is still stale empty -> direct confirmed accepted survives and hides Dock
+  // Order B: Re-verify stale empty reload & late unknown push cannot downgrade F1 or F2,
+  // and verify opposite completion order (F1b finishes FIRST while F2b is still in flight) with draft isolation!
   await openById('local/item/f1')
   assert.equal($('approvalDock').hidden,true)
-  // Late unknown reply-state push cannot downgrade confirmed accepted
   events.get('reply-state')({id:'local/item/f1',at:now,roundId:null,conversationKey:conversationKey(rows[0]),revision:'rf1',key:'0',status:'unknown'})
   assert.equal($('approvalDock').hidden,true)
 
-  // F2 fails with confirmed pre-send rejection (authorize revoked pre-reservation)
+  // Start Order B pair on fresh revisions of f1 & f2: F1 finishes BEFORE F2 while F2 stays in flight
+  rows[0].at = now + 10
+  rows[0].question = {revision:'rf1b',event:'ef1b'}
+  rows[1].at = now + 11
+  rows[1].question = {revision:'rf2b',event:'ef2b'}
+  detailOverrides.f1 = {revision:'rf1b',event:'ef1b'}
+  detailOverrides.f2 = {revision:'rf2b',event:'ef2b'}
+  gates.f1 = Promise.withResolvers()
+  gates.f2 = Promise.withResolvers()
+  await events.get('updated')()
+  await openById('local/item/f1')
+  $('choices').querySelector('.option').onclick({isTrusted:true})
   await openById('local/item/f2')
   $('choices').querySelector('.option').onclick({isTrusted:true})
-  // Simulate mid-flight unknown push followed by pre-send authorize revocation
-  events.get('reply-state')({id:'local/item/f2',at:now-1,roundId:null,conversationKey:conversationKey(rows[1]),revision:'rf2',key:'0',status:'unknown'})
-  gates.f2.reject(new Error('会话标识已变化，请刷新'))
+  $('reply').value='F2b 草稿'
+  $('reply').oninput()
+  gates.f1.resolve('原会话已接收')
   await delay(20)
-  assert.equal($('choices').querySelector('.option').disabled,true)
-  // Subsequent authoritative empty detail reload after settlement clears revoked pre-reservation!
-  await openById('local/item/f2')
-  assert.equal($('choices').querySelector('.option').disabled,false)
+  assert.equal($('reply').value,'F2b 草稿','F1b completing first must not touch F2b draft')
+  assert.equal($('choices').querySelector('.option').disabled,true,'F2b stays locked while still in flight')
+  gates.f2.resolve('原会话已接收')
+  await delay(20)
+  assert.equal($('approvalDock').hidden,true,'F2b confirmed after F1b')
+  delete detailOverrides.f1
+  delete detailOverrides.f2
 
-  // Now simulate post-send delivery uncertainty (timeout) -> stays locked even after reopening with empty serverReceipts
-  gates.f2=Promise.withResolvers()
+  // 2. A -> B -> A + read-before-settle-returns-after-settle + close/reopen + non-authoritative placeholder reads
+  await openById('local/item/f3')
   $('choices').querySelector('.option').onclick({isTrusted:true})
-  gates.f2.reject(new Error('Request timed out'))
-  await delay(20)
+  // Mid-flight unknown arrives for F3
+  events.get('reply-state')({id:'local/item/f3',at:now-2,roundId:null,conversationKey:conversationKey(rows[2]),revision:'rf3',key:'0',status:'unknown'})
+  // Switch A(f3) -> B(f2) -> A(f3), starting detail reload BEFORE f3 settles!
   await openById('local/item/f2')
-  assert.equal($('choices').querySelector('.option').disabled,true)
-  assert.match($('approvalTitle').textContent,/送达待核对/)
+  const staleReadGate=Promise.withResolvers()
+  detailGate=staleReadGate
+  document.querySelector('.card[data-row-id="local/item/f3"] .title').click()
+  await delay(10)
+  // Now f3 rejects with pre-send authorize revocation while staleReadGate is still pending
+  gates.f3.reject(new Error('会话标识已变化，请刷新'))
+  await delay(20)
+  // Resolve stale empty read initiated BEFORE settlement -> MUST NOT clear unknown lock!
+  staleReadGate.resolve()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  await delay(10)
+  assert.equal($('choices').querySelector('.option').disabled,true,'pre-settlement empty read must NOT unlock after A->B->A')
+
+  // Close & reopen with non-authoritative placeholder empty reads (readOnly, missing access, missing receipts, canReply=false)
+  $('close').click()
+  for (const bad of [
+    {readOnly:true,access:'acc-f3',receipts:{}},
+    {readOnly:false,access:null,receipts:{}},
+    {readOnly:false,access:'acc-f3',receipts:undefined}
+  ]) {
+    detailOverrides.f3=bad
+    await openById('local/item/f3')
+    assert.equal($('choices').querySelector('.option').disabled,true,'non-authoritative read must NOT clear revocation')
+    $('close').click()
+  }
+  // Worker placeholder empty object when row.canReply=false must NOT consume the revocation
+  detailOverrides.f3={}
+  rows[2].canReply=false
+  await events.get('updated')()
+  await openById('local/item/f3')
+  assert.equal($('choices').querySelector('.option').disabled,true,'canReply=false placeholder {} must NOT clear revocation')
+  assert.match($('approvalTitle').textContent,/送达待核对/,'unknown lock remains intact after canReply=false placeholder read')
+  $('close').click()
+
+  // Fresh authoritative read after settlement with canReply=true -> consumes revocation and unlocks!
+  rows[2].canReply=true
+  await events.get('updated')()
+  await openById('local/item/f3')
+  assert.equal($('choices').querySelector('.option').disabled,false,'fresh authoritative empty read unlocks revoked pre-reservation')
+
+  // 3. Detail-only accepted survives A -> B -> A even when subsequent detail returns stale empty receipts
+  await openById('local/item/f4')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted hides dock')
+  serverReceipts.f4={}
+  await openById('local/item/f3')
+  await openById('local/item/f4')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted must survive switch and stale empty reload')
+
+  // 4. Grouped + manual & delayed reply-state push arriving while viewing another card
+  await openById('local/item/f5')
+  const f5Decisions=$('choices').querySelectorAll('.decision')
+  f5Decisions[0].querySelector('.option').onclick({isTrusted:true})
+  f5Decisions[1].querySelector('.option').onclick({isTrusted:true})
+  $('submitAll').onclick({isTrusted:true})
+  // Switch away to F3 while F5 is in flight; delayed reply-state push for F5 arrives while viewing F3!
+  await openById('local/item/f3')
+  events.get('reply-state')({id:'local/item/f5',at:now-4,roundId:null,conversationKey:conversationKey(rows[4]),revision:'rf5',receipts:{'0':'accepted','1':'accepted'}})
+  gates.f5.resolve('原会话已接收 2 项答复')
+  await delay(20)
+  await openById('local/item/f5')
+  assert.equal($('approvalDock').hidden,true,'grouped confirmation persisted across switch')
+  // Delayed manual unknown push on F5 cannot reopen or override accepted
+  events.get('reply-state')({id:'local/item/f5',at:now-4,roundId:null,conversationKey:conversationKey(rows[4]),revision:'rf5',key:'manual',status:'accepted'})
+  assert.equal($('approvalDock').hidden,true)
+  $('close').click()
+})
+
+test('P1-3 中英文发送前目的地校验拒绝恢复、同会话忙碌不锁他卡、超时仍保守锁定',async t=>{
+  for (const lang of ['zh-CN','en-US']) {
+    const dir=mkdtempSync(join(tmpdir(),'mb-p13-'+lang+'-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    cpSync(new URL('.',import.meta.url),dir,{recursive:true,filter:src=>!src.endsWith('.test.mjs')})
+    writeFileSync(join(dir,'package.json'),'{"type":"module"}\n')
+    const window=setupPanel(t)
+    const host={id:'local',name:lang==='en-US'?'Local':'本机'}
+    const now=Date.now()
+    const rows=[
+      {id:'local/item/c1',host:host.id,lane:'needs',at:now,title:'Card 1',number:81,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'shared-sess',jump:{kind:'chat',bot:'b1',session:'shared-sess'},question:{revision:'rc1',event:'ec1'}},
+      {id:'local/item/c2',host:host.id,lane:'needs',at:now-1,title:'Card 2',number:82,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'shared-sess',jump:{kind:'chat',bot:'b1',session:'shared-sess'},question:{revision:'rc2',event:'ec2'}}
+    ]
+    let nextReplyErr=null
+    const events=new Map()
+    window.orca={locale:lang,plugin:{
+      on:(name,fn)=>events.set(name,fn),
+      async request(name,input) {
+        if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+        if (name==='detail') {
+          const r=rows.find(x=>x.id===input.id)
+          return {at:r.at,conversationKey:input.conversationKey,lane:'needs',revision:r.question.revision,event:r.question.event,
+            available:true,access:'acc-'+r.number,history:{messages:[{role:'assistant',text:'hello'}]},
+            choices:[{question:'Proceed?',multi:false,replies:[{label:'Yes'},{label:'No'}]}],receipts:{}}
+        }
+        if (name==='reply') {
+          if (nextReplyErr) throw new Error(nextReplyErr)
+          return '原会话已接收'
+        }
+      }
+    }}
+    await import(pathToFileURL(join(dir,'board.js')).href)
+    await delay(0)
+    const $=id=>document.getElementById(id)
+    $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+    const openById=async id=>{
+      document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+      for (let i=0;i<200 && (['正在读取…','Loading…'].includes($('context').textContent) || !$('choices').querySelector('.option'));i++) await delay(5)
+      await delay(10)
+    }
+
+    // 1. checkDestination ambiguous pre-send rejection -> recovers on fresh authoritative reload!
+    await openById('local/item/c1')
+    nextReplyErr = lang==='en-US'
+      ? 'More than one matching chat. Check the original conversation.'
+      : '会话不唯一，送达待核对，请查看原会话'
+    $('choices').querySelector('.option').onclick({isTrusted:true})
+    await delay(20)
+    assert.equal($('choices').querySelector('.option').disabled,true,lang+': temporarily disabled after pre-send rejection')
+    // Destination recovers -> fresh authoritative reload unlocks manual action!
+    nextReplyErr=null
+    await openById('local/item/c1')
+    assert.equal($('choices').querySelector('.option').disabled,false,lang+': unlocked after destination recovery & authoritative reload')
+
+    // 2. Same-session busy rejection -> feedback only, NO synthetic failed receipt, does NOT lock C2 or sibling C1!
+    await openById('local/item/c2')
+    nextReplyErr = lang==='en-US'
+      ? 'A reply or model change is in progress. Try again shortly.'
+      : '当前会话正在发送或切换模型，请稍后重试'
+    $('choices').querySelector('.option').onclick({isTrusted:true})
+    await delay(20)
+    assert.equal($('choices').querySelector('.option').disabled,false,lang+': same-session busy must NOT lock unsent card with local failed')
+    assert.match($('feedback').textContent,lang==='en-US'?/in progress/i:/正在发送或切换模型/)
+    await openById('local/item/c1')
+    assert.equal($('choices').querySelector('.option').disabled,false,lang+': sibling unsent card on same session remains unlocked')
+    await openById('local/item/c2')
+
+    // 3. Timeout / delivery-unconfirmed -> stays conservatively locked even after authoritative empty reload
+    nextReplyErr='Request timed out'
+    $('choices').querySelector('.option').onclick({isTrusted:true})
+    await delay(20)
+    nextReplyErr=null
+    await openById('local/item/c2')
+    assert.equal($('choices').querySelector('.option').disabled,true,lang+': timeout MUST stay locked even after authoritative reload')
+    assert.match($('approvalTitle').textContent,lang==='en-US'?/Check delivery/:/送达待核对/)
+    $('close').click()
+  }
+})
+
+test('P2-H 同题同版显式重读保留折叠偏好与有效勾选，换题重读清理',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const row={id:'local/item/h1',host:host.id,lane:'needs',at:now,title:'重读测试',number:91,source:'bot',botId:'b1',owner:'Bot',
+    canReply:true,session:'sh1',jump:{kind:'chat',bot:'b1',session:'sh1'},question:{revision:'rh1',event:'eh1'}}
+  let curEvent='eh1',curRev='rh1'
+  const events=new Map()
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') return summary({hosts:[host],rows:[row],at:Date.now(),problems:[]},{})
+      if (name==='detail') return {at:row.at,conversationKey:input.conversationKey,lane:'needs',revision:curRev,event:curEvent,
+        available:true,access:'acc-'+row.at,history:{messages:[{role:'assistant',text:'选一下'}]},
+        choices:[{question:'多选题',multi:true,replies:[{label:'甲'},{label:'乙'}]}],receipts:{}}
+    }
+  }}
+  await import('./board.js?p2-h-reload-preserve')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+  document.querySelector('.card .title').click()
+  for (let i=0;i<200 && !$('choices').querySelector('.option');i++) await delay(5)
+
+  // Check option 0 and collapse Dock
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal($('choices').querySelector('.option').getAttribute('aria-pressed'),'true')
+  $('approvalCollapse').click()
+  assert.equal($('approvalPill').hidden,false)
+
+  // Same question, same revision, only row.at bumps -> explicit .review reload preserves collapse AND picks!
+  row.at++
+  await events.get('updated')()
+  const reviewBtn=$('feedback').querySelector('.review')
+  assert.ok(reviewBtn)
+  reviewBtn.click()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  await delay(15)
+  assert.equal($('approvalPill').hidden,false,'same-question same-revision explicit reload preserves collapse preference')
+  assert.equal($('choices').querySelector('.option').getAttribute('aria-pressed'),'true','same-question same-revision explicit reload preserves valid picks')
+
+  // Question / revision changes -> explicit .review reload clears collapse preference AND picks!
+  row.at++
+  curRev='rh2'
+  curEvent='eh2'
+  row.question={revision:curRev,event:curEvent}
+  await events.get('updated')()
+  const reviewBtn2=$('feedback').querySelector('.review')
+  assert.ok(reviewBtn2)
+  reviewBtn2.click()
+  for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+  await delay(15)
+  assert.equal($('approvalCard').hidden,false,'changed question clears collapse preference')
+  assert.equal($('choices').querySelector('.option').getAttribute('aria-pressed'),'false','changed question clears previous picks')
   $('close').click()
 })
 
@@ -1447,4 +1709,102 @@ export function mount(node, props) {
   assert.deepEqual(sends[1].choice,{index:1,picks:[0]})
   assert.equal($('approvalTitle').textContent,'事项 #72 · 请文字回复')
   $('close').click()
+})
+
+test('P2-D 双渲染器集成：首题已答剩多选、混合单选及混合题数字键零发送',async t=>{
+  for (const useReact of [false,true]) {
+    const dir=mkdtempSync(join(tmpdir(),'mb-p2d-'+(useReact?'react':'dom')+'-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    cpSync(new URL('.',import.meta.url),dir,{recursive:true,filter:src=>!src.endsWith('.test.mjs')})
+    writeFileSync(join(dir,'package.json'),'{"type":"module"}\n')
+    if (useReact) {
+      writeFileSync(join(dir,'native-detail.js'),`
+export function mount(node, props) {
+  globalThis.__p2dReact = { node, props, updates: [] }
+  node.innerHTML = '<div data-item-activity-card><div class="bot-options"></div></div>'
+  return { update(u) { globalThis.__p2dReact.updates.push(u) }, image() {}, destroy() { node.replaceChildren() } }
+}
+`)
+    }
+    const window=setupPanel(t)
+    const host={id:'local',name:'本机'}
+    const now=Date.now()
+    const rows=[
+      {id:'local/item/d1',host:host.id,lane:'needs',at:now,title:'首题已答剩多选',number:95,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'sd1',jump:{kind:'chat',bot:'b1',session:'sd1'},question:{revision:'rd1',event:'ed1'}},
+      {id:'local/item/d2',host:host.id,lane:'needs',at:now-1,title:'混合单选',number:96,source:'bot',botId:'b1',owner:'Bot',
+        canReply:true,session:'sd2',jump:{kind:'chat',bot:'b1',session:'sd2'},question:{revision:'rd2',event:'ed2'}}
+    ]
+    const events=new Map(),sends=[]
+    window.orca={plugin:{
+      on:(name,fn)=>events.set(name,fn),
+      async request(name,input) {
+        if (name==='snapshot') return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+        if (name==='detail') {
+          if (input.id==='local/item/d1') {
+            return {at:rows[0].at,conversationKey:input.conversationKey,lane:'needs',revision:'rd1',event:'ed1',available:true,access:'acc-d1',
+              history:{messages:[{role:'assistant',text:'部分已答'}]},
+              choices:[
+                {question:'第一题',multi:false,replies:[{label:'好'}]},
+                {question:'第二题多选',multi:true,replies:[{label:'A'},{label:'B'}]}
+              ],receipts:{'0':'accepted'}}
+          }
+          return {at:rows[1].at,conversationKey:input.conversationKey,lane:'needs',revision:'rd2',event:'ed2',available:true,access:'acc-d2',
+            history:{messages:[{role:'assistant',text:'混合单选'}]},
+            choices:[
+              {question:'文字说明',multi:false,replies:[]},
+              {question:'是否继续',multi:false,replies:[{label:'继续'},{label:'暂缓'}]}
+            ],receipts:{}}
+        }
+        if (name==='reply') { sends.push(input); return '原会话已接收' }
+      }
+    }}
+    t.after(()=>{ delete globalThis.__p2dReact })
+    await import(pathToFileURL(join(dir,'board.js')).href)
+    await delay(0)
+    const $=id=>document.getElementById(id)
+    $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+    const openById=async id=>{
+      globalThis.__p2dReact=null
+      document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+      for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+      await delay(10)
+    }
+
+    // 1. Q0 already accepted + Q1 multi-select -> header 勾选后提交, picking does not send, submit sends choice.index===1
+    await openById('local/item/d1')
+    assert.equal($('approvalTitle').textContent,'事项 #95 · 勾选后提交')
+    if (useReact) {
+      const u=globalThis.__p2dReact.updates.at(-1)
+      u.onPick(1,0)
+      assert.equal(sends.length,0)
+      u.onSubmit(1)
+    } else {
+      const q1=$('choices').querySelectorAll('.decision')[1]
+      q1.querySelector('.option').onclick({isTrusted:true})
+      assert.equal(sends.length,0)
+      q1.querySelector('.submit-picks').onclick({isTrusted:true})
+    }
+    await delay(20)
+    assert.equal(sends.length,1)
+    assert.deepEqual(sends[0].choice,{index:1,picks:[0]})
+
+    // 2. Mixed [text Q0 + single-choice Q1] -> header 选项直接发送, numeric keydown produces 0 sends (choices.length===2), click sends choice.index===1
+    await openById('local/item/d2')
+    assert.equal($('approvalTitle').textContent,'事项 #96 · 选项直接发送')
+    if (!useReact) {
+      const q1Opt=$('choices').querySelectorAll('.decision')[1].querySelector('.option')
+      q1Opt.focus()
+      q1Opt.dispatchEvent(new window.KeyboardEvent('keydown',{key:'1',bubbles:true}))
+      assert.equal(sends.length,1,'numeric shortcut must NOT fire on mixed choices.length===2')
+      q1Opt.onclick({isTrusted:true})
+    } else {
+      globalThis.__p2dReact.updates.at(-1).onPick(1,0)
+    }
+    await delay(20)
+    assert.equal(sends.length,2)
+    assert.deepEqual(sends[1].choice,{index:1,picks:[0]})
+    assert.equal($('approvalTitle').textContent,'事项 #96 · 请文字回复')
+    $('close').click()
+  }
 })
