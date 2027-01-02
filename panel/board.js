@@ -53,11 +53,35 @@ let approvalDock
 const inFlight = new Map()
 const inFlightScopes = new Map()
 const tokenScopes = new Map()
+const hostLiveScopes = new Map()
 const receiptStore = createReceiptStore()
 let settleSequence = 0
 const isInFlight = key => (inFlight.get(key)?.size || 0) > 0
 const isScopeInFlight = scope => Boolean(scope && (inFlightScopes.get(scope) || 0) > 0)
 const hasAnyInFlight = () => inFlight.size > 0
+function refreshLiveBoardScopes() {
+  if (!board || lastError) return
+  const byHost = new Map()
+  for (const row of board.rows || []) {
+    const scope = receiptScopeFor(row, row.revision ?? null)
+    if (!scope) continue
+    let set = byHost.get(row.host)
+    if (!set) { set = new Set(); byHost.set(row.host, set) }
+    set.add(scope)
+  }
+  for (const host of board.hosts || []) {
+    // Never shrink live scopes for a host with incomplete or stale snapshot data.
+    if (!taskDataReady(board, host.id)) continue
+    hostLiveScopes.set(host.id, byHost.get(host.id) || new Set())
+  }
+}
+function isLiveBoardScope(scope) {
+  if (!scope) return false
+  for (const set of hostLiveScopes.values()) {
+    if (set.has(scope)) return true
+  }
+  return false
+}
 function addInFlight(key, token, scope = null) {
   let set = inFlight.get(key)
   if (!set) { set = new Set(); inFlight.set(key, set) }
@@ -89,7 +113,8 @@ function receiptScopeFor(row, revision) {
 function isProtectedScope(scope) {
   if (!scope) return false
   if (isScopeInFlight(scope)) return true
-  return Boolean(selected && detail && receiptScopeFor(selected, detail.revision) === scope)
+  if (selected && detail && receiptScopeFor(selected, detail.revision) === scope) return true
+  return isLiveBoardScope(scope)
 }
 function isAuthoritativeDetailReceipts(row, data) {
   if (!row || !data) return false
@@ -540,6 +565,7 @@ function render(reset=false) {
     }
   }
   $('updated').textContent = english ? 'Updated '+time(board.at) : time(board.at)+' 更新'
+  refreshLiveBoardScopes()
   health()
   syncDetail()
 }
@@ -587,9 +613,13 @@ async function fetchBoard(refresh=false,reset=refresh,wait=false) {
 }
 
 function feedback(text,error=false,sync=false) {
-  $('feedback').classList.toggle('error',error)
-  $('feedback').classList.toggle('sync',sync)
-  $('feedback').textContent = text
+  const node = $('feedback')
+  node.classList.toggle('error',error)
+  node.classList.toggle('sync',sync)
+  const value = text == null ? '' : String(text)
+  if (!node.firstElementChild && node.textContent === value &&
+      node.childNodes.length === (value ? 1 : 0)) return
+  node.textContent = value
 }
 
 function updatePreview(row) {
@@ -899,7 +929,10 @@ function syncDetail() {
       review=el('button','review')
       status.append(review)
     }
-    if (!review.disabled) review.textContent=t(draft?'重读并保留草稿':moved?'查看最新进展':'重新读取详情')
+    if (!review.disabled) {
+      const label = t(draft?'重读并保留草稿':moved?'查看最新进展':'重新读取详情')
+      if (review.textContent!==label) review.textContent=label
+    }
     review.onclick=()=>{
       if (!board.rows.includes(row) || selected?.id!==row.id || isInFlight(draftKey(selected)) || modelControls.busy()) return
       if (canKeepDraft) void reviewDetail(row,review)

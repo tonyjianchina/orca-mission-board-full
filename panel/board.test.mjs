@@ -1789,14 +1789,52 @@ export function mount(node, props) {
     assert.equal(sends.length,1)
     assert.deepEqual(sends[0].choice,{index:1,picks:[0]})
 
-    // 2. Mixed [text Q0 + single-choice Q1] -> header 选项直接发送, numeric keydown produces 0 sends (choices.length===2), click sends choice.index===1
+    // 2. Mixed [text Q0 + single-choice Q1] -> header 选项直接发送, direct evaluateAskCardKeydown rejects mixed & React with valid geometry, click sends choice.index===1
     await openById('local/item/d2')
     assert.equal($('approvalTitle').textContent,'事项 #96 · 选项直接发送')
+    const {evaluateAskCardKeydown} = await import(pathToFileURL(join(dir,'approval-dock.js')).href)
     if (!useReact) {
       const q1Opt=$('choices').querySelectorAll('.decision')[1].querySelector('.option')
       q1Opt.focus()
       q1Opt.dispatchEvent(new window.KeyboardEvent('keydown',{key:'1',bubbles:true}))
-      assert.equal(sends.length,1,'numeric shortcut must NOT fire on mixed choices.length===2')
+      assert.equal(sends.length,1,'untrusted keydown must not send')
+      // Direct trusted evaluator check with valid geometry: 1-choice plain DOM allows key '1';
+      // flipping ONLY choiceCount to 2 (mixed) or ONLY isReactCard to true MUST return null!
+      const rect=(l,t,w,h)=>({left:l,top:t,width:w,height:h,right:l+w,bottom:t+h})
+      const setBox=(el,r)=>{
+        el.getBoundingClientRect=()=>r
+        Object.defineProperty(el,'clientWidth',{configurable:true,get:()=>r.width})
+        Object.defineProperty(el,'clientHeight',{configurable:true,get:()=>r.height})
+      }
+      setBox(document.body,rect(0,0,1024,768))
+      setBox($('drawer'),rect(564,0,460,768))
+      setBox($('approvalCard'),rect(576,200,412,260))
+      setBox($('approvalBody'),rect(580,240,400,180))
+      const firstDecision=$('choices').querySelector(':scope > .decision')
+      const tempRow=document.createElement('div')
+      tempRow.className='options'
+      tempRow.innerHTML='<div class="option-row"><button class="option" aria-labelledby="mix-l0"><b>1</b></button><span id="mix-l0">继续</span></div>'
+      firstDecision.append(tempRow)
+      const btn=tempRow.querySelector('.option'),badge=tempRow.querySelector('b'),lbl=tempRow.querySelector('span')
+      setBox(btn,rect(588,260,360,35))
+      setBox(badge,rect(596,268,18,18))
+      setBox(lbl,rect(624,267,120,20))
+      document.hasFocus=()=>true
+      btn.focus()
+      const trustedEv={isTrusted:true,defaultPrevented:false,repeat:false,isComposing:false,keyCode:49,
+        shiftKey:false,ctrlKey:false,metaKey:false,altKey:false,key:'1',target:btn,composedPath:()=>[btn,$('askCard')]}
+      const baseEvalCtx={
+        inChatView:true,
+        selected:{id:'local/item/d2',number:96,canReply:true},
+        detail:{grouped:false,choices:[{question:'单题',multi:false,replies:[{label:'继续'}]}]},
+        isReactCard:false,
+        canActOnDecision:()=>true
+      }
+      assert.equal(evaluateAskCardKeydown(trustedEv,baseEvalCtx,{currentMode:'EXPANDED',layoutPending:false}),0,'baseline valid 1-choice plain DOM allows trusted key')
+      assert.equal(evaluateAskCardKeydown(trustedEv,{...baseEvalCtx,detail:{grouped:false,choices:[{question:'文字',replies:[]},{question:'单选',replies:[{label:'继续'}]}]}},{currentMode:'EXPANDED',layoutPending:false}),null,'mixed choices.length===2 MUST return null even with valid geometry and trusted key')
+      assert.equal(evaluateAskCardKeydown(trustedEv,{...baseEvalCtx,isReactCard:true},{currentMode:'EXPANDED',layoutPending:false}),null,'React flag MUST return null even with valid geometry and trusted key')
+      tempRow.remove()
+
       q1Opt.onclick({isTrusted:true})
     } else {
       globalThis.__p2dReact.updates.at(-1).onPick(1,0)
@@ -1807,4 +1845,141 @@ export function mount(node, props) {
     assert.equal($('approvalTitle').textContent,'事项 #96 · 请文字回复')
     $('close').click()
   }
+})
+
+test('P1-B 容量压满不解除同题送达不明/撤销预占/存活详情确认锁，及独立 manual 成功与延迟 unknown+空读保护',async t=>{
+  const window=setupPanel(t)
+  const host={id:'local',name:'本机'}
+  const now=Date.now()
+  const rows=[
+    {id:'local/item/cap-unc',host:host.id,lane:'needs',at:now,title:'超时卡',number:101,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s101',jump:{kind:'chat',bot:'b1',session:'s101'},question:{revision:'r101',event:'e101'}},
+    {id:'local/item/cap-rev',host:host.id,lane:'needs',at:now-1,title:'撤回卡',number:102,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s102',jump:{kind:'chat',bot:'b1',session:'s102'},question:{revision:'r102',event:'e102'}},
+    {id:'local/item/cap-acc',host:host.id,lane:'needs',at:now-2,title:'详情确认卡',number:103,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s103',jump:{kind:'chat',bot:'b1',session:'s103'},question:{revision:'r103',event:'e103'}},
+    {id:'local/item/cap-fill',host:host.id,lane:'needs',at:now-3,title:'压容卡',number:104,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s104',jump:{kind:'chat',bot:'b1',session:'s104'},question:{revision:'r104',event:'e104'}},
+    {id:'local/item/man-solo',host:host.id,lane:'needs',at:now-4,title:'手动回复卡',number:105,source:'bot',botId:'b1',owner:'Bot',
+      canReply:true,session:'s105',jump:{kind:'chat',bot:'b1',session:'s105'},question:{revision:'r105',event:'e105'}}
+  ]
+  const serverReceipts={'local/item/cap-acc':{'0':'accepted'}}
+  let detailOverride={}
+  let nextErrById={}
+  let snapFail=false
+  const events=new Map(),sends=[]
+  window.orca={plugin:{
+    on:(name,fn)=>events.set(name,fn),
+    async request(name,input) {
+      if (name==='snapshot') {
+        if (snapFail) throw new Error('offline')
+        return summary({hosts:[host],rows,at:Date.now(),problems:[]},{})
+      }
+      if (name==='detail') {
+        const r=rows.find(x=>x.id===input.id)
+        const base={at:r.at,conversationKey:input.conversationKey,lane:'needs',revision:r.question.revision,event:r.question.event,
+          available:true,access:'acc-'+r.number,history:{messages:[{role:'assistant',text:'msg'}]},
+          choices:[{question:'确认吗？',multi:false,replies:[{label:'好'},{label:'否'}]}],
+          receipts:{...(serverReceipts[r.id] || {})}}
+        return {...base,...(detailOverride[r.id] || {})}
+      }
+      if (name==='reply') {
+        sends.push(input)
+        if (nextErrById[input.id]) throw new Error(nextErrById[input.id])
+        return '原会话已接收'
+      }
+    }
+  }}
+  await import('./board.js?p1b-capacity-and-manual')
+  await delay(0)
+  const $=id=>document.getElementById(id)
+  $('chatStage').getBoundingClientRect=()=>({left:0,top:0,width:460,height:560,right:460,bottom:560})
+  const openById=async id=>{
+    document.querySelector(`.card[data-row-id="${id}"] .title`).click()
+    for (let i=0;i<200 && $('context').textContent==='正在读取…';i++) await delay(5)
+    await delay(10)
+  }
+
+  // 1. Put cap-unc into uncertain (timeout), cap-rev into revocable pre-send rejection, cap-acc into detail-only accepted
+  await openById('local/item/cap-unc')
+  nextErrById['local/item/cap-unc']='Request timed out'
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  await delay(20)
+  const sendsAfterUnc=sends.length
+
+  await openById('local/item/cap-rev')
+  nextErrById['local/item/cap-rev']='会话不唯一，送达待核对，请查看原会话'
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  await delay(20)
+
+  await openById('local/item/cap-acc')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted hides dock')
+  serverReceipts['local/item/cap-acc']={}
+
+  // Switch away and overflow the production receiptStore (maxScopes=128) with 132 distinct confirmed scopes on cap-fill!
+  await openById('local/item/cap-fill')
+  for (let i=1;i<=132;i++) {
+    rows[3].at=now+100+i
+    rows[3].question={revision:'rf-'+i,event:'ef-'+i}
+    await events.get('updated')()
+    events.get('reply-state')({
+      id:rows[3].id,at:rows[3].at,roundId:null,
+      conversationKey:conversationKey(rows[3]),revision:'rf-'+i,key:'0',status:'accepted'
+    })
+  }
+  // Even an incomplete/failed snapshot or lane switch must NOT drop live scopes
+  snapFail=true
+  await events.get('updated')()
+  snapFail=false
+  await events.get('updated')()
+
+  // Verify cap-unc STILL locked as unknown and zero new sends on click
+  await openById('local/item/cap-unc')
+  assert.equal($('choices').querySelector('.option').disabled,true,'uncertain survives >128 scope overflow')
+  assert.match($('approvalTitle').textContent,/送达待核对/)
+  const sendsBeforeClick=sends.length
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal(sends.length,sendsBeforeClick,'must NOT resend locked uncertain item')
+  assert.ok(sendsBeforeClick>=sendsAfterUnc)
+
+  // Verify cap-rev STILL locked on non-authoritative placeholder after overflow, then unlocks ONLY on fresh authoritative empty read
+  detailOverride['local/item/cap-rev']={readOnly:true,receipts:{}}
+  await openById('local/item/cap-rev')
+  assert.equal($('choices').querySelector('.option').disabled,true,'revocable lock survives >128 overflow + readOnly placeholder')
+  assert.match($('approvalTitle').textContent,/提交失败/,'revocable failed lock remains active after readOnly placeholder')
+  detailOverride['local/item/cap-rev']={}
+  await openById('local/item/cap-rev')
+  assert.equal($('choices').querySelector('.option').disabled,false,'fresh authoritative empty read unlocks revocable lock')
+
+  // Verify cap-acc (detail-only accepted on live board) STILL accepted on stale empty read after >128 overflow
+  await openById('local/item/cap-acc')
+  assert.equal($('approvalDock').hidden,true,'detail-only accepted on live board survives >128 overflow + stale empty read')
+
+  // 2. P2: Independent manual reply success -> delayed manual unknown push -> subsequent empty reload
+  await openById('local/item/man-solo')
+  assert.equal($('approvalCard').hidden,false,'manual card starts with visible expanded dock')
+  const sendsBeforeManual=sends.length
+  $('reply').value='手动文字答复'
+  $('reply').oninput()
+  $('send').onclick({isTrusted:true})
+  await delay(20)
+  assert.equal(sends.length,sendsBeforeManual+1,'manual reply sent once')
+  assert.equal($('approvalDock').hidden,true,'manual accepted hides dock')
+  assert.equal($('choices').querySelector('.option').disabled,true,'options disabled after manual accepted')
+
+  // Delayed manual unknown push cannot downgrade accepted
+  events.get('reply-state')({
+    id:'local/item/man-solo',at:rows[4].at,roundId:null,
+    conversationKey:conversationKey(rows[4]),revision:'r105',key:'manual',status:'unknown'
+  })
+  assert.equal($('approvalDock').hidden,true,'delayed manual unknown cannot reopen dock')
+  assert.equal($('choices').querySelector('.option').disabled,true)
+
+  // Subsequent empty detail reload still preserves manual accepted, options disabled, zero extra sends
+  await openById('local/item/man-solo')
+  assert.equal($('approvalDock').hidden,true,'subsequent empty read preserves manual accepted')
+  assert.equal($('choices').querySelector('.option').disabled,true)
+  $('choices').querySelector('.option').onclick({isTrusted:true})
+  assert.equal(sends.length,sendsBeforeManual+1,'zero extra sends after manual accepted + empty read')
+  $('close').click()
 })

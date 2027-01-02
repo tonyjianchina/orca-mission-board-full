@@ -290,11 +290,7 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
     if (owner.blockedAttemptKey) clearAttemptBlocks(owner)
     if (!owner.pending) {
       const box=eligible() && geometry(true)
-      if (!box) {
-        draw()
-        changed()
-        return
-      }
+      if (!box) return
       owner.pendingAttemptKey=key
     }
     let final
@@ -374,6 +370,13 @@ export function conversationPanel(api,request,changed,shortcut,recheck=()=>{},ge
       if (finalRetry) {
         clearFinalRetry()
         clearAttemptBlocks(item)
+      }
+      // When unmounted, non-pending and currently ineligible or out-of-bounds
+      // (disabled, task details view, narrow viewport, modal, draft, etc.),
+      // stop without scheduling a no-op 80ms loop.
+      if (!item.box && (!eligible() || !geometry(true))) {
+        clearLayoutTimer()
+        return
       }
     }
     if (!item.ready) {

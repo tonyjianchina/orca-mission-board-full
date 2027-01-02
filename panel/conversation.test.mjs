@@ -19,7 +19,8 @@ function createFakeClock(t) {
   const timers=new Map()
   const mSet=t.mock.method(globalThis,'setTimeout',(fn,ms=0,...args)=>{
     const id=nextId++
-    timers.set(id,{id,due:now+Math.max(0,Number(ms)||0),fn:()=>fn(...args)})
+    const delayMs=Math.max(0,Number(ms)||0)
+    timers.set(id,{id,ms:delayMs,due:now+delayMs,fn:()=>fn(...args)})
     return id
   })
   const mClear=t.mock.method(globalThis,'clearTimeout',id=>{ timers.delete(id) })
@@ -33,6 +34,7 @@ function createFakeClock(t) {
   return {
     now:()=>now,
     pendingCount:()=>timers.size,
+    countByDelay:ms=>[...timers.values()].filter(e=>e.ms===ms).length,
     restore,
     async advance(ms) {
       const target=now+ms
@@ -525,6 +527,7 @@ test('P1-1 slow ready with continuous same-box notifications (<80ms and >80ms) t
   await clock.advance(85)
   const sig1=calls.findLast(c=>c.name==='drawerSignal' && c.input.box)?.input
   assert.equal(sig1.ticket,'pending-replace')
+  assert.equal(clock.countByDelay(8000),1,'exactly 1 active 8s mount timer for sig1')
   await clock.advance(4000)
   // Real width change while still waiting for ready -> cancels old cycle & its 8s timer, starts replacement cycle
   resize(460)
@@ -532,11 +535,152 @@ test('P1-1 slow ready with continuous same-box notifications (<80ms and >80ms) t
   const sig2=calls.findLast(c=>c.name==='drawerSignal' && c.input.box)?.input
   assert.equal(sig2.ticket,'pending-replace')
   assert(sig2.cycle>sig1.cycle)
+  assert.equal(clock.countByDelay(8000),1,'old 8s timer handle was cancelled; still exactly 1 active 8s timer for sig2')
   // Advance past old 8s deadline (4000 + 85 + 4500 = 8585ms > 8000ms) while still within new 8s window (<8000ms since sig2)
   await clock.advance(4500)
   assert.equal(chat.connecting(),true,'old 8s timeout must have been cancelled')
   notify('ready',sig2)
   assert.equal(chat.ready(),true)
+  assert.equal(clock.countByDelay(8000),0,'8s mount timer cleared on ready')
+  assert.equal(clock.countByDelay(7000),1,'7s heartbeat timer armed on ready')
+  chat.close()
+  assert.equal(clock.countByDelay(8000),0,'0 active 8s timers after close')
+  assert.equal(clock.countByDelay(7000),0,'0 active 7s timers after close')
+  assert.equal(clock.pendingCount(),0,'0 pending timers remaining after close')
+})
+
+test('P1-A feedback MutationObserver converges without 80ms redraw loop on snapshot failure and details stale, and recovers once',async t=>{
+  const clock=createFakeClock(t)
+  const {window}=new JSDOM(page,{pretendToBeVisual:true})
+  const {document}=window
+  const $=id=>document.getElementById(id)
+  const calls=[],events={}
+  window.orca={locale:'en-US',document:{},plugin:{on:(n,fn)=>{events[n]=fn}}}
+  Object.assign(globalThis,{window,document})
+  const {conversationPanel}=await import('./conversation.js')
+  $('drawer').hidden=false
+  $('compose').hidden=false
+  let slotLeft=450,snapshotFailed=false,staleInDetails=false,changedCalls=0,feedbackMutations=0
+  $('compose').getBoundingClientRect=()=>({height:110})
+  $('conversation').getBoundingClientRect=()=>{
+    const h=350+($('compose').hidden?110:0)
+    return {left:slotLeft,top:120,width:500,height:h,right:slotLeft+500,bottom:120+h}
+  }
+  const fbObserver=new window.MutationObserver(records=>{ feedbackMutations+=records.length })
+  fbObserver.observe($('feedback'),{childList:true,characterData:true,subtree:true})
+
+  const writeFeedback=(text,clearChildren=true)=>{
+    const node=$('feedback')
+    if (clearChildren && !node.firstElementChild && node.textContent===text && node.childNodes.length===(text?1:0)) return
+    node.textContent=text
+  }
+  const request=async(name,input)=>{calls.push({name,input});return true}
+  const chat=conversationPanel(window.orca,request,()=>{
+    changedCalls++
+    $('compose').hidden=chat.native()
+    if (snapshotFailed) {
+      // Simulate board.js syncDetail writing error text on every syncDetail call (even raw textContent)
+      $('feedback').textContent='数据不完整，请刷新后再答复'
+    } else if (staleInDetails) {
+      let review=$('feedback').querySelector('.review')
+      if (!review) {
+        $('feedback').textContent='任务已更新'
+        review=document.createElement('button')
+        review.className='review'
+        $('feedback').append(review)
+      }
+      // Deliberately write .review textContent even without board.js guard to prove conversation.js itself breaks the loop
+      review.textContent='重新读取详情'
+    } else {
+      writeFeedback('')
+    }
+  },()=>{})
+  const notify=(phase,input=calls.findLast(c=>c.name==='drawerSignal' && c.input.box)?.input)=>{
+    if (input) events['drawer-state']({ticket:input.ticket,cycle:input.cycle,phase})
+  }
+
+  try {
+    chat.open({history,choices:[],ticket:'p1a-ticket'})
+    chat.sync(true)
+    $('compose').hidden=chat.native()
+    await clock.advance(85)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
+    notify('ready')
+    assert.equal(chat.ready(),true)
+
+    // Scenario 1: Snapshot failure disables native chat + writes #feedback error
+    snapshotFailed=true
+    chat.sync(false)
+    $('feedback').textContent='数据不完整，请刷新后再答复'
+    await Promise.resolve()
+    await Promise.resolve()
+    const changedBefore1=changedCalls,mutsBefore1=feedbackMutations
+    for (let i=0;i<6;i++) {
+      await clock.advance(80)
+      await Promise.resolve()
+    }
+    assert.equal(changedCalls,changedBefore1,'snapshot failure must NOT loop changed() every 80ms')
+    assert.equal(feedbackMutations,mutsBefore1,'snapshot failure must NOT keep mutating #feedback')
+    assert.equal(clock.pendingCount(),0,'no cycling layout timer while disabled')
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,1)
+
+    // Recover snapshot -> prepares ONCE and becomes ready
+    snapshotFailed=false
+    writeFeedback('')
+    chat.sync(true)
+    $('compose').hidden=chat.native()
+    await clock.advance(85)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,2,'exactly 1 new prepare after snapshot recovery')
+    notify('ready')
+    assert.equal(chat.ready(),true)
+
+    // Scenario 2: Switch to Task details (!item.chat) + stale .review button inside #feedback
+    staleInDetails=true
+    $('chatToggle').click()
+    await Promise.resolve()
+    await Promise.resolve()
+    const changedBefore2=changedCalls,mutsBefore2=feedbackMutations
+    for (let i=0;i<6;i++) {
+      await clock.advance(80)
+      await Promise.resolve()
+    }
+    assert.equal(changedCalls,changedBefore2,'details stale must NOT loop changed() every 80ms')
+    assert.equal(feedbackMutations,mutsBefore2,'details stale must NOT keep mutating .review/#feedback')
+    assert.equal(clock.pendingCount(),0,'no cycling layout timer in Task details view')
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,2)
+
+    // Switch back to chat -> prepares ONCE and becomes ready
+    staleInDetails=false
+    writeFeedback('')
+    $('chatToggle').click()
+    await clock.advance(85)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,3,'exactly 1 new prepare returning from details')
+    notify('ready')
+    assert.equal(chat.ready(),true)
+
+    // Scenario 3: Feedback-only real position recovery (no ResizeObserver, no window.resize) converges cleanly
+    chat.open({history,choices:[],ticket:'p1a-pos'})
+    slotLeft=7.984375
+    chat.sync(true)
+    await clock.advance(160)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,3,'out-of-bounds left=7.984375 does not prepare')
+    slotLeft=8
+    $('feedback').textContent='已恢复布局'
+    await Promise.resolve()
+    await clock.advance(85)
+    assert.equal(calls.filter(c=>c.name==='drawerPrepare').length,4,'pure #feedback MutationObserver recovers position crossing')
+    notify('ready')
+    const changedBefore3=changedCalls
+    await clock.advance(480)
+    assert.equal(changedCalls,changedBefore3,'converges to complete silence after feedback-triggered recovery')
+  } finally {
+    fbObserver.disconnect()
+    chat.close()
+    clock.restore()
+    window.close()
+    delete globalThis.window
+    delete globalThis.document
+  }
 })
 
 test('P1-4 & P2-E final geometry failure caps initial + 1 retry across compose churn (controlled clock) and recovers via non-resize layout source',async t=>{

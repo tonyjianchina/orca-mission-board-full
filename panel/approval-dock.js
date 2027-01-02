@@ -55,49 +55,69 @@ export function mergeScopedReceipts(current, incoming, {
 }
 
 export function createReceiptStore({maxScopes = 128} = {}) {
-  const scopes = new Map()
+  // Tier 1: Unresolved safety locks (uncertain delivery & unconsumed pending/revocable locks).
+  // Never evicted by LRU capacity so UI can never silently reopen a locked item.
+  const safetyLocks = new Map()
+  // Tier 2: Confirmed (accepted) receipt cache, LRU-bounded for inactive scopes only;
+  // scopes protected by isProtectedScope (e.g. live board rows, selected, in-flight) are never evicted.
+  const confirmedCache = new Map()
 
-  function touch(scope, create = true) {
+  function getSafety(scope, create = false) {
     if (!scope) return null
-    let entry = scopes.get(scope)
-    if (entry) {
-      scopes.delete(scope)
-      scopes.set(scope, entry)
-      return entry
+    let lock = safetyLocks.get(scope)
+    if (!lock && create) {
+      lock = {uncertain:new Set(), pending:new Map()}
+      safetyLocks.set(scope, lock)
     }
-    if (!create) return null
-    entry = {
-      confirmed:new Set(),
-      uncertain:new Set(),
-      pending:new Map()
-    }
-    scopes.set(scope, entry)
-    return entry
+    return lock || null
   }
 
-  function snapshot(entry, incoming = {}) {
+  function cleanupSafety(scope) {
+    const lock = safetyLocks.get(scope)
+    if (lock && !lock.uncertain.size && !lock.pending.size) safetyLocks.delete(scope)
+  }
+
+  function touchConfirmed(scope, create = false) {
+    if (!scope) return null
+    let set = confirmedCache.get(scope)
+    if (set) {
+      confirmedCache.delete(scope)
+      confirmedCache.set(scope, set)
+      return set
+    }
+    if (!create) return null
+    set = new Set()
+    confirmedCache.set(scope, set)
+    return set
+  }
+
+  function snapshot(scope, incoming = {}) {
     const out = {}
-    if (entry) {
-      for (const [k,rec] of entry.pending.entries()) out[k] = rec.status
+    const lock = safetyLocks.get(scope)
+    const confirmed = confirmedCache.get(scope)
+    if (lock) {
+      for (const [k,rec] of lock.pending.entries()) out[k] = rec.status
     }
     for (const [k,status] of Object.entries(incoming)) {
       if ((RECEIPT_RANK[status] || 0) >= (RECEIPT_RANK[out[k]] || 0)) out[k] = status
     }
-    if (entry) {
-      for (const k of entry.uncertain) {
+    if (lock) {
+      for (const k of lock.uncertain) {
         if ((RECEIPT_RANK[out[k]] || 0) < RECEIPT_RANK.unknown) out[k] = 'unknown'
       }
-      for (const k of entry.confirmed) out[k] = 'accepted'
+    }
+    if (confirmed) {
+      for (const k of confirmed) out[k] = 'accepted'
     }
     return out
   }
 
   function prune(isProtectedScope) {
-    if (scopes.size <= maxScopes) return
-    for (const key of [...scopes.keys()]) {
-      if (scopes.size <= maxScopes) break
-      if (isProtectedScope?.(key)) continue
-      scopes.delete(key)
+    if (confirmedCache.size <= maxScopes) return
+    for (const key of [...confirmedCache.keys()]) {
+      if (confirmedCache.size <= maxScopes) break
+      if (safetyLocks.has(key) || isProtectedScope?.(key)) continue
+      confirmedCache.delete(key)
     }
   }
 
@@ -114,55 +134,64 @@ export function createReceiptStore({maxScopes = 128} = {}) {
       return mergeScopedReceipts(currentReceipts, incoming, {authoritative})
     }
     const prev = normalizeReceipts(currentReceipts)
-    const needsEntry = Boolean(
-      scopes.has(scope) ||
-      Object.keys(incoming).length ||
-      Object.keys(prev).length
-    )
-    const entry = touch(scope, needsEntry)
-    if (!entry) return {}
 
     for (const [k,status] of Object.entries(prev)) {
       if (status === 'accepted') {
-        entry.confirmed.add(k)
-        entry.uncertain.delete(k)
-        entry.pending.delete(k)
+        touchConfirmed(scope, true).add(k)
+        const lock = getSafety(scope, false)
+        if (lock) {
+          lock.uncertain.delete(k)
+          lock.pending.delete(k)
+          cleanupSafety(scope)
+        }
       }
     }
 
     for (const [k,status] of Object.entries(incoming)) {
       if (status === 'accepted') {
-        entry.confirmed.add(k)
-        entry.uncertain.delete(k)
-        entry.pending.delete(k)
+        touchConfirmed(scope, true).add(k)
+        const lock = getSafety(scope, false)
+        if (lock) {
+          lock.uncertain.delete(k)
+          lock.pending.delete(k)
+          cleanupSafety(scope)
+        }
       } else if (status === 'unknown') {
-        if (entry.confirmed.has(k)) continue
-        const existing = entry.pending.get(k)
+        if (confirmedCache.get(scope)?.has(k)) continue
+        const lock = getSafety(scope, true)
+        const existing = lock.pending.get(k)
         if (inFlight) {
-          entry.pending.set(k, {status:'unknown', seq:existing?.seq ?? 0, revocable:false})
+          lock.pending.set(k, {status:'unknown', seq:existing?.seq ?? 0, revocable:false})
         } else if (!existing) {
-          entry.pending.set(k, {status:'unknown', seq:0, revocable:false})
+          lock.pending.set(k, {status:'unknown', seq:0, revocable:false})
         } else if (existing.status !== 'unknown') {
-          entry.pending.set(k, {status:'unknown', seq:existing.seq, revocable:existing.revocable})
+          lock.pending.set(k, {status:'unknown', seq:existing.seq, revocable:existing.revocable})
         }
       } else if (status === 'failed') {
-        if (entry.confirmed.has(k) || entry.uncertain.has(k)) continue
-        if (!entry.pending.has(k)) {
-          entry.pending.set(k, {status:'failed', seq:0, revocable:true})
+        if (confirmedCache.get(scope)?.has(k)) continue
+        const lock = getSafety(scope, true)
+        if (lock.uncertain.has(k)) continue
+        if (!lock.pending.has(k)) {
+          lock.pending.set(k, {status:'failed', seq:0, revocable:true})
         }
       }
     }
 
     if (authoritative && !inFlight && typeof detailSeq === 'number') {
-      for (const [k,rec] of [...entry.pending.entries()]) {
-        if (Object.hasOwn(incoming, k)) continue
-        if (rec.revocable && !entry.uncertain.has(k) && detailSeq >= rec.seq) {
-          entry.pending.delete(k)
+      const lock = getSafety(scope, false)
+      if (lock) {
+        for (const [k,rec] of [...lock.pending.entries()]) {
+          if (Object.hasOwn(incoming, k)) continue
+          if (rec.revocable && !lock.uncertain.has(k) && detailSeq >= rec.seq) {
+            lock.pending.delete(k)
+          }
         }
+        cleanupSafety(scope)
       }
     }
 
-    const out = snapshot(entry, incoming)
+    if (confirmedCache.has(scope)) touchConfirmed(scope, false)
+    const out = snapshot(scope, incoming)
     prune(isProtectedScope)
     return out
   }
@@ -175,32 +204,36 @@ export function createReceiptStore({maxScopes = 128} = {}) {
 
   function recordPreSendRejection(scope, keys, seq, isProtectedScope = null) {
     if (!scope || !keys?.length) return {}
-    const entry = touch(scope, true)
+    const confirmed = confirmedCache.get(scope)
+    const lock = getSafety(scope, true)
     for (const rawKey of keys) {
       const k = normalizeReceiptKey(rawKey)
-      if (entry.confirmed.has(k) || entry.uncertain.has(k)) continue
-      const existing = entry.pending.get(k)
-      entry.pending.set(k, {
+      if (confirmed?.has(k) || lock.uncertain.has(k)) continue
+      const existing = lock.pending.get(k)
+      lock.pending.set(k, {
         status:existing?.status === 'unknown' ? 'unknown' : 'failed',
         seq,
         revocable:true
       })
     }
+    cleanupSafety(scope)
     prune(isProtectedScope)
-    return snapshot(entry)
+    return snapshot(scope)
   }
 
   function recordUncertain(scope, keys, isProtectedScope = null) {
     if (!scope || !keys?.length) return {}
-    const entry = touch(scope, true)
+    const confirmed = confirmedCache.get(scope)
+    const lock = getSafety(scope, true)
     for (const rawKey of keys) {
       const k = normalizeReceiptKey(rawKey)
-      if (entry.confirmed.has(k)) continue
-      entry.uncertain.add(k)
-      entry.pending.delete(k)
+      if (confirmed?.has(k)) continue
+      lock.uncertain.add(k)
+      lock.pending.delete(k)
     }
+    cleanupSafety(scope)
     prune(isProtectedScope)
-    return snapshot(entry)
+    return snapshot(scope)
   }
 
   return {
@@ -208,7 +241,9 @@ export function createReceiptStore({maxScopes = 128} = {}) {
     recordConfirmed,
     recordPreSendRejection,
     recordUncertain,
-    size:()=>scopes.size
+    size:()=>new Set([...safetyLocks.keys(),...confirmedCache.keys()]).size,
+    safetyLockCount:()=>safetyLocks.size,
+    confirmedCount:()=>confirmedCache.size
   }
 }
 
@@ -570,8 +605,12 @@ export function isOptionFullyVisible(optionButton, scrollBox) {
     (row ? row.querySelector(':scope > span') : null)
   if (!badge || !label) return false
   if (!isNodeVisible(badge, doc.documentElement) || !isNodeVisible(label, doc.documentElement)) return false
-  if (label.clientWidth > 0 && label.scrollWidth > label.clientWidth + 1) return false
-  if (label.clientHeight > 0 && label.scrollHeight > label.clientHeight + 1) return false
+  const labelStyle = view.getComputedStyle?.(label)
+  const labelClipsX = /hidden|clip|scroll|auto/.test(labelStyle?.overflowX || labelStyle?.overflow || '') ||
+    labelStyle?.textOverflow === 'ellipsis'
+  const labelClipsY = /hidden|clip|scroll|auto/.test(labelStyle?.overflowY || labelStyle?.overflow || '')
+  if (label.clientWidth > 0 && label.scrollWidth > label.clientWidth + (labelClipsX ? 0 : 1)) return false
+  if (label.clientHeight > 0 && label.scrollHeight > label.clientHeight + (labelClipsY ? 0 : 1)) return false
 
   const targetRects = [optionButton, badge, label].map(node=>node.getBoundingClientRect())
   if (targetRects.some(r=>!(r.width > 0 && r.height > 0))) return false

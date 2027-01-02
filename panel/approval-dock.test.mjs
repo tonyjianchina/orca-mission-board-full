@@ -426,14 +426,24 @@ test('P0-1 real DOM geometry rejects 1px top/bottom edges, clipped labels, scrol
   opt1.dispatchEvent(new window.KeyboardEvent('keydown',{key:'2',bubbles:true}))
   assert.equal(replies, 0)
 
-  // 2. Bottom edge 1px exposed: scrollBox [100,280], opt2 [279,314] -> MUST reject (reply===0)
+  // 2a. Only 1px exposed at bottom: scrollBox [100,280], opt2 [279,314] -> MUST reject (reply===0)
   placeOption(opt1, badge1, label1, 110, 35)
   placeOption(opt2, badge2, label2, 279, 35)
   assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
   assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
 
-  // 3. Top edge 1px exposed: scrollBox [100,280], opt2 [66,101] -> MUST reject
+  // 2b. Only 1px clipped at bottom: scrollBox [100,280], opt2 [246,281] -> MUST reject
+  placeOption(opt2, badge2, label2, 246, 35)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 3a. Only 1px exposed at top: scrollBox [100,280], opt2 [66,101] -> MUST reject
   placeOption(opt2, badge2, label2, 66, 35)
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+  assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 3b. Only 1px clipped at top: scrollBox [100,280], opt2 [99,134] -> MUST reject
+  placeOption(opt2, badge2, label2, 99, 35)
   assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
   assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
 
@@ -442,12 +452,49 @@ test('P0-1 real DOM geometry rejects 1px top/bottom edges, clipped labels, scrol
   assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
   assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
 
-  // 5. Text label clipped vertically below scrollBox bottom even when button box fits -> MUST reject
-  setBoxMetrics(opt2, rect(588, 240, 370, 35))
-  setBoxMetrics(badge2, rect(596, 248, 18, 18))
-  setBoxMetrics(label2, rect(624, 260, 200, 25)) // bottom=285 > 280
+  // 5a. Only button out by 1px (badge & label inside) -> MUST reject
+  setBoxMetrics(opt2, rect(588, 246, 370, 35)) // bottom=281 > 280
+  setBoxMetrics(badge2, rect(596, 250, 18, 18)) // bottom=268 <= 280
+  setBoxMetrics(label2, rect(624, 250, 200, 20)) // bottom=270 <= 280
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+
+  // 5b. Only badge out by 1px (button & label inside) -> MUST reject
+  setBoxMetrics(opt2, rect(588, 240, 370, 35)) // bottom=275 <= 280
+  setBoxMetrics(badge2, rect(596, 263, 18, 18)) // bottom=281 > 280
+  setBoxMetrics(label2, rect(624, 248, 200, 20)) // bottom=268 <= 280
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
+
+  // 5c. Only label out by 1px (button & badge inside) -> MUST reject
+  setBoxMetrics(opt2, rect(588, 240, 370, 35)) // bottom=275 <= 280
+  setBoxMetrics(badge2, rect(596, 248, 18, 18)) // bottom=266 <= 280
+  setBoxMetrics(label2, rect(624, 261, 200, 20)) // bottom=281 > 280
   assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false)
   assert.equal(evaluateAskCardKeydown(trustedKey('2', opt1), stateCtx, {currentMode:'EXPANDED', layoutPending:false}), null)
+
+  // 5d. Internal label overflow by 1px on a clipped label (overflow:hidden, scrollWidth=101 > clientWidth=100) -> MUST reject
+  placeOption(opt2, badge2, label2, 155, 35)
+  label2.style.overflow = 'hidden'
+  Object.defineProperty(label2,'clientWidth',{configurable:true,get:()=>100})
+  Object.defineProperty(label2,'scrollWidth',{configurable:true,get:()=>101})
+  Object.defineProperty(label2,'clientHeight',{configurable:true,get:()=>20})
+  Object.defineProperty(label2,'scrollHeight',{configurable:true,get:()=>20})
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false,'1px horizontal internal clip on label must reject')
+  Object.defineProperty(label2,'scrollWidth',{configurable:true,get:()=>100})
+  Object.defineProperty(label2,'scrollHeight',{configurable:true,get:()=>21})
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false,'1px vertical internal clip on label must reject')
+  label2.style.overflow = ''
+  Object.defineProperty(label2,'scrollHeight',{configurable:true,get:()=>20})
+
+  // 5e. Viewport boundary 1px breach (contained in scrollBox/card, but right=1025 > innerWidth=1024) -> MUST reject
+  setBoxMetrics($('approvalCard'), rect(576, 60, 460, 240))
+  setBoxMetrics($('approvalBody'), rect(580, 100, 456, 180), {clientWidth:456, clientHeight:180})
+  setBoxMetrics(opt2, rect(655, 155, 370, 35)) // right=1025 > 1024
+  setBoxMetrics(badge2, rect(663, 163, 18, 18))
+  setBoxMetrics(label2, rect(691, 162, 300, 21))
+  assert.equal(isOptionFullyVisible(opt2, $('approvalBody')), false,'1px viewport right breach must reject')
+  // Restore scrollBox/card for remaining checks
+  setBoxMetrics($('approvalCard'), rect(576, 60, 412, 240))
+  setBoxMetrics($('approvalBody'), rect(580, 100, 400, 180), {clientWidth:386, clientHeight:180})
 
   // 6. Focused button partially clipped at top (opt1 [95,130]), while target opt2 is fully visible -> MUST reject
   placeOption(opt1, badge1, label1, 95, 35)
@@ -494,25 +541,46 @@ test('mergeScopedReceipts and createReceiptStore preserve accepted, enforce deta
     {'0':'accepted'}
   )
 
-  // Scoped store: detail-only accepted survives cross-card switch and stale empty read
-  const store = createReceiptStore({maxScopes:2})
-  assert.deepEqual(store.reconcile('scope-A', {'0':'accepted'}, {authoritative:true, detailSeq:0}), {'0':'accepted'})
-  assert.deepEqual(store.reconcile('scope-A', {}, {authoritative:true, detailSeq:1}), {'0':'accepted'})
+  // P1-B: Small-capacity stress test (maxScopes = 2)
+  // 1. Unresolved uncertain lock on A MUST survive LRU pressure from B & C WITHOUT any isProtectedScope callback!
+  const capStore = createReceiptStore({maxScopes:2})
+  capStore.recordUncertain('scope-A-timeout', ['0'])
+  capStore.recordConfirmed('scope-B', ['0'])
+  capStore.recordConfirmed('scope-C', ['0'])
+  capStore.recordConfirmed('scope-D', ['0'])
+  assert.equal(capStore.confirmedCount(), 2, 'ordinary confirmed LRU stays bounded at maxScopes')
+  assert.deepEqual(
+    capStore.reconcile('scope-A-timeout', {}, {authoritative:true, detailSeq:99, inFlight:false}),
+    {'0':'unknown'},
+    'unresolved uncertain lock MUST NOT be evicted by LRU capacity'
+  )
 
-  // Revocable pre-reservation & local failed require detailSeq >= seq and authoritative=true
-  store.reconcile('scope-B', {'0':'unknown'}, {inFlight:true})
-  store.recordPreSendRejection('scope-B', ['0'], 5)
-  // Stale empty read (detailSeq 4 < 5) must NOT clear
-  assert.deepEqual(store.reconcile('scope-B', {}, {authoritative:true, detailSeq:4, inFlight:false}), {'0':'unknown'})
-  // Non-authoritative read (detailSeq 5, authoritative=false) must NOT clear
-  assert.deepEqual(store.reconcile('scope-B', {}, {authoritative:false, detailSeq:5, inFlight:false}), {'0':'unknown'})
-  // Fresh authoritative read (detailSeq 5, authoritative=true, !inFlight) consumes revocation
-  assert.deepEqual(store.reconcile('scope-B', {}, {authoritative:true, detailSeq:5, inFlight:false}), {})
+  // 2. Unconsumed revocable pre-reservation on R MUST survive LRU pressure until fresh authoritative empty read >= seq
+  capStore.reconcile('scope-R-revoke', {'0':'unknown'}, {inFlight:true})
+  capStore.recordPreSendRejection('scope-R-revoke', ['0'], 5)
+  capStore.recordConfirmed('scope-E', ['0'])
+  capStore.recordConfirmed('scope-F', ['0'])
+  // Stale empty read (detailSeq 4 < 5) and non-authoritative read must still keep lock
+  assert.deepEqual(capStore.reconcile('scope-R-revoke', {}, {authoritative:true, detailSeq:4, inFlight:false}), {'0':'unknown'})
+  assert.deepEqual(capStore.reconcile('scope-R-revoke', {}, {authoritative:false, detailSeq:5, inFlight:false}), {'0':'unknown'})
+  // Only fresh authoritative empty read >= 5 consumes the revocation lock
+  assert.deepEqual(capStore.reconcile('scope-R-revoke', {}, {authoritative:true, detailSeq:5, inFlight:false}), {})
 
-  // Bounded LRU pruning never evicts a protected scope
-  store.recordConfirmed('scope-C', ['0'], s=>s === 'scope-A')
-  assert.equal(store.size(), 2)
-  assert.deepEqual(store.reconcile('scope-A', {}, {authoritative:true, detailSeq:2}), {'0':'accepted'})
+  // 3. Detail-only accepted on a live scope survives LRU pressure when protected as a live board scope
+  const liveScopes = new Set(['scope-live-detail'])
+  const isLive = s => liveScopes.has(s)
+  assert.deepEqual(
+    capStore.reconcile('scope-live-detail', {'0':'accepted'}, {authoritative:true, detailSeq:1, isProtectedScope:isLive}),
+    {'0':'accepted'}
+  )
+  capStore.recordConfirmed('scope-G', ['0'], isLive)
+  capStore.recordConfirmed('scope-H', ['0'], isLive)
+  capStore.recordConfirmed('scope-I', ['0'], isLive)
+  assert.deepEqual(
+    capStore.reconcile('scope-live-detail', {}, {authoritative:true, detailSeq:2, isProtectedScope:isLive}),
+    {'0':'accepted'},
+    'detail-only accepted on live board scope must not downgrade under LRU pressure'
+  )
 })
 
 test('contentFingerprint includes ordered image names and bilingual formatters cover all modes',()=>{
